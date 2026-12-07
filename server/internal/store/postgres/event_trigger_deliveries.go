@@ -15,7 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const eventTriggerDeliveryColumns = `i.receipt_id,i.owner_id,i.trigger_id,i.external_delivery_id,i.payload_sha256,
+const eventTriggerDeliveryColumns = `i.receipt_id,i.owner_id,i.trigger_id,d.webhook_protocol,i.external_delivery_id,i.payload_sha256,
 d.trigger_revision,d.secret_version,d.event_type,d.status,d.attempts,d.lease_owner,d.lease_version,d.lease_until,
 d.available_at,d.payload_expires_at,d.error_code,i.received_at,d.created_at,d.updated_at,d.dispatched_at`
 
@@ -29,11 +29,11 @@ func scanEventTriggerDelivery(row eventTriggerDeliveryScanner) (app.EventTrigger
 
 func scanEventTriggerDeliveryWithPayload(row eventTriggerDeliveryScanner, withPayload bool) (app.EventTriggerDeliveryRecord, error) {
 	var value eventtrigger.Delivery
-	var triggerID, status string
+	var triggerID, protocol, status string
 	var leaseUntil, payloadExpiresAt, dispatchedAt pgtype.Timestamptz
 	var record app.EventTriggerDeliveryRecord
 	args := []any{
-		&value.ReceiptID, &value.OwnerID, &triggerID, &value.ExternalDeliveryID, &value.PayloadSHA256,
+		&value.ReceiptID, &value.OwnerID, &triggerID, &protocol, &value.ExternalDeliveryID, &value.PayloadSHA256,
 		&value.TriggerRevision, &value.SecretVersion, &value.EventType, &status, &value.Attempts,
 		&value.LeaseOwner, &value.LeaseVersion, &leaseUntil, &value.AvailableAt, &payloadExpiresAt,
 		&value.ErrorCode, &value.ReceivedAt, &value.CreatedAt, &value.UpdatedAt, &dispatchedAt,
@@ -45,6 +45,7 @@ func scanEventTriggerDeliveryWithPayload(row eventTriggerDeliveryScanner, withPa
 		return app.EventTriggerDeliveryRecord{}, err
 	}
 	value.TriggerID = eventtrigger.ID(triggerID)
+	value.Protocol = eventtrigger.WebhookProtocol(protocol)
 	value.Status = eventtrigger.DeliveryStatus(status)
 	if leaseUntil.Valid {
 		at := leaseUntil.Time.UTC()
@@ -166,11 +167,11 @@ VALUES ($1,$2,$3,$4,$5,$6::timestamptz,$6::timestamptz+($7::double precision * i
 			payloadExpiry = now.Add(params.Policy.PayloadRetention)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO event_trigger_delivery_outbox
-(receipt_id,trigger_id,owner_id,trigger_revision,secret_version,event_type,status,payload_ciphertext,payload_expires_at,
+(receipt_id,trigger_id,owner_id,trigger_revision,secret_version,event_type,status,webhook_protocol,payload_ciphertext,payload_expires_at,
  attempts,lease_owner,lease_version,available_at,error_code,received_at,created_at,updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,0,'',0,$10,'',$10,$10,$10)`,
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,'',0,$11,'',$11,$11,$11)`,
 			delivery.ReceiptID, delivery.TriggerID, delivery.OwnerID, delivery.TriggerRevision, delivery.SecretVersion,
-			delivery.EventType, status, payloadCipher, payloadExpiry, now); err != nil {
+			delivery.EventType, status, delivery.Protocol.Normalize(), payloadCipher, payloadExpiry, now); err != nil {
 			return fmt.Errorf("create webhook delivery outbox record: %w", err)
 		}
 		row, err := findEventTriggerDelivery(ctx, tx, delivery.TriggerID, delivery.ExternalDeliveryID)

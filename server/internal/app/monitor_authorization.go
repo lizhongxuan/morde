@@ -188,8 +188,8 @@ func monitorHostReadable(state host.State) bool {
 
 func (service *MonitorAuthorizationService) authorizeTask(ctx context.Context, ownerID, conversationID,
 	taskID string, revision int64) (TaskDetails, int64, error) {
-	if !domain.ValidTaskID(taskID) || revision < 1 {
-		return TaskDetails{}, 0, domain.InvalidArgument("task_revision", "monitor Task revision must be positive")
+	if !domain.ValidTaskID(taskID) || revision < 0 {
+		return TaskDetails{}, 0, domain.InvalidArgument("task_revision", "monitor Task revision must be nonnegative")
 	}
 	details, err := service.tasks.GetTask(ctx, taskID, ownerID)
 	if err != nil {
@@ -199,7 +199,7 @@ func (service *MonitorAuthorizationService) authorizeTask(ctx context.Context, o
 	if current.ID != taskID || current.OwnerID != ownerID || current.ConversationID != conversationID {
 		return TaskDetails{}, 0, monitorTargetNotFound("Task")
 	}
-	if current.CurrentRevision == nil || current.DesiredRevision == nil || *current.CurrentRevision < 1 ||
+	if current.CurrentRevision == nil || current.DesiredRevision == nil || *current.CurrentRevision < 0 ||
 		*current.CurrentRevision != revision || *current.DesiredRevision != revision {
 		return TaskDetails{}, 0, domain.NewError(domain.CodeConflict, "monitor Task revision is no longer current")
 	}

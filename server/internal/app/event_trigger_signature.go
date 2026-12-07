@@ -69,6 +69,12 @@ type EventTriggerWebhookVerificationInput struct {
 	Now       time.Time
 }
 
+type GitHubWebhookVerificationInput struct {
+	Secret    []byte
+	Body      []byte
+	Signature string
+}
+
 // SignEventTriggerWebhook returns the canonical sha256= HMAC header value.
 // The body is hashed as received; callers must not decode and re-encode it.
 func SignEventTriggerWebhook(input EventTriggerWebhookSigningInput) (string, error) {
@@ -104,6 +110,46 @@ func VerifyEventTriggerWebhook(input EventTriggerWebhookVerificationInput) error
 	expected := eventTriggerWebhookMAC(input.EventTriggerWebhookSigningInput)
 	if !hmac.Equal(expected, provided) {
 		return eventTriggerWebhookSignatureError(EventTriggerWebhookSignatureMismatch)
+	}
+	return nil
+}
+
+// SignGitHubWebhookPayload returns GitHub's X-Hub-Signature-256 value. The
+// secret and body are used exactly as supplied; GitHub signs only the raw body.
+func SignGitHubWebhookPayload(secret, body []byte) (string, error) {
+	if err := validateGitHubWebhookSigningInput(secret, body); err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write(body)
+	return eventTriggerWebhookSignaturePrefix + hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+// VerifyGitHubWebhookPayload validates X-Hub-Signature-256 against the exact
+// raw body with constant-time HMAC comparison. Delivery identity is checked
+// separately because GitHub does not include headers in this signature.
+func VerifyGitHubWebhookPayload(input GitHubWebhookVerificationInput) error {
+	if err := validateGitHubWebhookSigningInput(input.Secret, input.Body); err != nil {
+		return err
+	}
+	provided, ok := decodeEventTriggerWebhookSignature(input.Signature)
+	if !ok {
+		return eventTriggerWebhookSignatureError(EventTriggerWebhookSignatureInvalidFormat)
+	}
+	mac := hmac.New(sha256.New, input.Secret)
+	_, _ = mac.Write(input.Body)
+	if !hmac.Equal(mac.Sum(nil), provided) {
+		return eventTriggerWebhookSignatureError(EventTriggerWebhookSignatureMismatch)
+	}
+	return nil
+}
+
+func validateGitHubWebhookSigningInput(secret, body []byte) error {
+	if len(secret) == 0 || len(secret) > EventTriggerWebhookMaxSecretBytes {
+		return eventTriggerWebhookSignatureError(EventTriggerWebhookSignatureInvalidSecret)
+	}
+	if len(body) > EventTriggerWebhookMaxBodyBytes {
+		return eventTriggerWebhookSignatureError(EventTriggerWebhookSignatureBodyTooLarge)
 	}
 	return nil
 }

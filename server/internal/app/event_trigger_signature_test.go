@@ -190,6 +190,25 @@ func TestEventTriggerWebhookPayloadLimitIncludesBoundary(t *testing.T) {
 	}
 }
 
+func TestGitHubWebhookSignatureMatchesOfficialRawBodyVector(t *testing.T) {
+	secret := []byte("It's a Secret to Everybody")
+	body := []byte("Hello, World!")
+	const want = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+	signature, err := SignGitHubWebhookPayload(secret, body)
+	if err != nil || signature != want {
+		t.Fatalf("GitHub signature = %q, %v; want %q", signature, err, want)
+	}
+	if err := VerifyGitHubWebhookPayload(GitHubWebhookVerificationInput{Secret: secret, Body: body, Signature: want}); err != nil {
+		t.Fatalf("official GitHub signature rejected: %v", err)
+	}
+	if err := VerifyGitHubWebhookPayload(GitHubWebhookVerificationInput{Secret: secret, Body: []byte("Hello, World! "), Signature: want}); !hasSignatureErrorCode(err, EventTriggerWebhookSignatureMismatch) {
+		t.Fatalf("modified raw body error = %v, want signature mismatch", err)
+	}
+	if err := VerifyGitHubWebhookPayload(GitHubWebhookVerificationInput{Secret: secret, Body: body, Signature: "sha1=" + strings.Repeat("0", 40)}); !hasSignatureErrorCode(err, EventTriggerWebhookSignatureInvalidFormat) {
+		t.Fatalf("legacy SHA-1 header error = %v, want invalid format", err)
+	}
+}
+
 func TestVerifyEventTriggerWebhookRejectsZeroClock(t *testing.T) {
 	input := validWebhookSigningInput()
 	signature, err := SignEventTriggerWebhook(input)

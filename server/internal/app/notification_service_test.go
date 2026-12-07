@@ -167,24 +167,28 @@ func TestNotificationServiceConsumesUnsubscribedEventsWithoutCreatingNotice(t *t
 	}
 }
 
-func TestNotificationServiceConsumesGoalAndProjectSourceEventsWithoutCopyingContent(t *testing.T) {
+func TestNotificationServiceConsumesGoalProjectAndMonitorSourceEventsWithoutCopyingContent(t *testing.T) {
 	created := time.Now().UTC()
 	store := &notificationStoreFake{sourceEvents: []notification.SourceEvent{
 		{ID: 1, RecipientID: "u1234567", SourceKind: notification.SourceGoal, SourceID: "goal-1", SourceVersion: 2,
 			Kind: notification.KindGoalStepBlocked, CreatedAt: created},
 		{ID: 2, RecipientID: "u2234567", SourceKind: notification.SourceProjectWorkItem, SourceID: "j9234567", SourceVersion: 4,
 			ProjectID: "j1234567", Kind: notification.KindProjectItemDelivered, CreatedAt: created},
+		{ID: 3, RecipientID: "u1234567", SourceKind: notification.SourceMonitor, SourceID: "n1234567", SourceVersion: 5,
+			Kind: notification.KindMonitorSatisfied, CreatedAt: created},
 	}}
 	service, err := NewNotificationService(store)
 	if err != nil {
 		t.Fatal(err)
 	}
-	processed, err := service.ProcessPending(context.Background(), 2)
-	if err != nil || processed != 2 || len(store.sourceNotices) != 2 {
+	processed, err := service.ProcessPending(context.Background(), 3)
+	if err != nil || processed != 3 || len(store.sourceNotices) != 3 {
 		t.Fatalf("ProcessPending() = %d, %v; notices=%#v", processed, err, store.sourceNotices)
 	}
 	if store.sourceNotices[0].Summary != "目标步骤遇到阻塞" || store.sourceNotices[1].Summary != "项目工作项已交付" ||
 		store.sourceNotices[0].SourceID != "goal-1" || store.sourceNotices[1].ProjectID != "j1234567" ||
+		store.sourceNotices[2].Summary != "条件监控已满足" || store.sourceNotices[2].SourceKind != notification.SourceMonitor ||
+		store.sourceNotices[2].OwnerID != "u1234567" || store.sourceNotices[2].TaskID != "" ||
 		store.sourceNotices[0].TaskID != "" || store.sourceNotices[1].TaskID != "" {
 		t.Fatalf("source notifications contain incorrect identity or content: %#v", store.sourceNotices)
 	}

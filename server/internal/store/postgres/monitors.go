@@ -116,6 +116,13 @@ RETURNING `+monitorColumns, value.ID, value.OwnerID, value.ConversationID, strin
 		if err != nil {
 			return fmt.Errorf("create monitor: %w", err)
 		}
+		if value.Action.Kind == monitor.ActionResume {
+			if _, err := tx.Exec(ctx, `INSERT INTO task_wait_event_sources
+(owner_id,source_kind,source_id,authorization_version,enabled) VALUES ($1,'monitor',$2,$3,true)`,
+				value.OwnerID, value.ID, value.Generation); err != nil {
+				return fmt.Errorf("register monitor Task wait authorization: %w", err)
+			}
+		}
 		return nil
 	})
 	return result, replayed, err
@@ -220,6 +227,29 @@ RETURNING `+monitorColumns, id, ownerID, expectedVersion, string(updated.Status)
 			}
 			return fmt.Errorf("update monitor control: %w", err)
 		}
+		if current.Action.Kind == monitor.ActionResume {
+			enabled := updated.Status == monitor.StatusEnabled || updated.Status == monitor.StatusSatisfied
+			tag, err := tx.Exec(ctx, `UPDATE task_wait_event_sources SET authorization_version=$4,enabled=$5,
+updated_at=clock_timestamp() WHERE owner_id=$1 AND source_kind='monitor' AND source_id=$2 AND authorization_version=$3`,
+				ownerID, id, current.Generation, updated.Generation, enabled)
+			if err != nil {
+				return fmt.Errorf("update monitor Task wait authorization: %w", err)
+			}
+			if tag.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeConflict, "monitor Task wait authorization changed")
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE monitor_action_outbox SET status='cancelled',completed_at=clock_timestamp(),
+last_error_code='monitor_changed',claim_owner=NULL,claim_expires_at=NULL
+WHERE monitor_id=$1 AND owner_id=$2 AND status='pending' AND generation<>$3
+  AND NOT EXISTS (SELECT 1 FROM task_external_wait_events event WHERE event.event_id=monitor_action_outbox.id
+    AND event.owner_id=monitor_action_outbox.owner_id AND event.task_id=monitor_action_outbox.target_task_id
+    AND event.task_revision=monitor_action_outbox.target_task_revision AND event.wait_seq=monitor_action_outbox.target_wait_sequence
+    AND event.event_type=monitor_action_outbox.target_event_type AND event.source_kind='monitor'
+    AND event.source_id=monitor_action_outbox.monitor_id AND event.source_authorization_version=monitor_action_outbox.generation)`,
+			id, ownerID, updated.Generation); err != nil {
+			return fmt.Errorf("cancel stale monitor actions after control: %w", err)
+		}
 		return nil
 	})
 	return result, err
@@ -234,11 +264,30 @@ func (s *Store) ClaimDueMonitors(ctx context.Context, limit int32, workerID stri
 	}
 	values := make([]monitor.Record, 0)
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE monitors SET status='expired',version=version+1,generation=generation+1,
-next_check_at=NULL,lease_owner=NULL,lease_generation=NULL,lease_expires_at=NULL,updated_at=clock_timestamp()
-WHERE status IN ('enabled','paused') AND expires_at<=clock_timestamp()
-  AND version<9223372036854775807 AND generation<9223372036854775807`); err != nil {
+		if _, err := tx.Exec(ctx, `WITH expired AS (
+ UPDATE monitors SET status='expired',version=version+1,generation=generation+1,
+   next_check_at=NULL,lease_owner=NULL,lease_generation=NULL,lease_expires_at=NULL,updated_at=clock_timestamp()
+ WHERE (status IN ('enabled','paused') OR
+     (status='satisfied' AND EXISTS (SELECT 1 FROM monitor_action_outbox pending
+       WHERE pending.monitor_id=monitors.id AND pending.owner_id=monitors.owner_id AND pending.status='pending')))
+   AND expires_at<=clock_timestamp()
+   AND version<9223372036854775807 AND generation<9223372036854775807
+ RETURNING id,owner_id,generation
+)
+UPDATE task_wait_event_sources source SET authorization_version=expired.generation,enabled=false,updated_at=clock_timestamp()
+FROM expired WHERE source.owner_id=expired.owner_id AND source.source_kind='monitor' AND source.source_id=expired.id`); err != nil {
 			return fmt.Errorf("expire due monitors: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE monitor_action_outbox outbox SET status='cancelled',completed_at=clock_timestamp(),
+last_error_code='monitor_expired',claim_owner=NULL,claim_expires_at=NULL
+FROM monitors current WHERE current.id=outbox.monitor_id AND current.owner_id=outbox.owner_id
+  AND outbox.status='pending' AND (current.status='expired' OR current.generation<>outbox.generation)
+  AND NOT EXISTS (SELECT 1 FROM task_external_wait_events event WHERE event.event_id=outbox.id
+    AND event.owner_id=outbox.owner_id AND event.task_id=outbox.target_task_id
+    AND event.task_revision=outbox.target_task_revision AND event.wait_seq=outbox.target_wait_sequence
+    AND event.event_type=outbox.target_event_type AND event.source_kind='monitor'
+    AND event.source_id=outbox.monitor_id AND event.source_authorization_version=outbox.generation)`); err != nil {
+			return fmt.Errorf("cancel monitor actions for expired monitors: %w", err)
 		}
 		rows, err := tx.Query(ctx, `WITH due AS (
  SELECT id,owner_id FROM monitors
@@ -334,10 +383,330 @@ VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8)`, id, ownerID, lease.Generation, lease.V
 )`, id); err != nil {
 			return fmt.Errorf("prune monitor observations: %w", err)
 		}
+		priorWasSatisfied := current.LastObservation != nil && current.LastObservation.Outcome == monitor.OutcomeSatisfied
+		if observation.Outcome == monitor.OutcomeSatisfied && !priorWasSatisfied {
+			receiptID, err := domain.NewOperationID()
+			if err != nil {
+				return fmt.Errorf("generate monitor action receipt ID: %w", err)
+			}
+			digest := app.MonitorActionConfigDigest(current.Monitor)
+			if len(digest) != sha256.Size {
+				return domain.NewError(domain.CodeInvalidState, "monitor action configuration digest is unavailable")
+			}
+			var taskID, eventType any
+			var taskRevision, waitSequence any
+			if updated.Action.Kind == monitor.ActionResume {
+				taskID, taskRevision, waitSequence, eventType = updated.Action.TaskID, updated.Action.TaskRevision,
+					updated.Action.WaitSequence, updated.Action.EventType
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO monitor_action_outbox
+(id,monitor_id,owner_id,generation,monitor_version,authorization_version,observation_lease,action_kind,
+target_task_id,target_task_revision,target_wait_sequence,target_event_type,config_digest)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, receiptID, id, ownerID,
+				updated.Generation, updated.Version, updated.AuthorizationVersion, lease.Version, string(updated.Action.Kind),
+				taskID, taskRevision, waitSequence, eventType, digest); err != nil {
+				return fmt.Errorf("persist monitor action receipt: %w", err)
+			}
+		}
 		committed = true
 		return nil
 	})
 	return result, committed, err
+}
+
+func (s *Store) ClaimMonitorActions(ctx context.Context, workerID string, limit int32,
+	leaseDuration time.Duration) ([]app.MonitorActionClaim, error) {
+	if !monitorWorkerIDPattern.MatchString(workerID) || limit < 1 || limit > 100 ||
+		leaseDuration < 10*time.Second || leaseDuration > 10*time.Minute {
+		return nil, domain.InvalidArgument("monitor_action_claim", "monitor action claim fields are invalid")
+	}
+	claims := make([]app.MonitorActionClaim, 0)
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `WITH due AS (
+ SELECT id FROM monitor_action_outbox
+ WHERE status='pending' AND next_attempt_at<=clock_timestamp()
+   AND (claim_expires_at IS NULL OR claim_expires_at<=clock_timestamp())
+   AND claim_version<9223372036854775807
+ ORDER BY next_attempt_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT $1
+)
+UPDATE monitor_action_outbox action SET claim_owner=$2,claim_version=action.claim_version+1,
+claim_expires_at=clock_timestamp()+$3::double precision*interval '1 second',attempts=action.attempts+1
+FROM due WHERE action.id=due.id
+RETURNING action.id,action.owner_id,action.monitor_id,action.generation,action.monitor_version,
+action.authorization_version,action.observation_lease,action.action_kind,COALESCE(action.target_task_id,''),
+COALESCE(action.target_task_revision,0),COALESCE(action.target_wait_sequence,0),COALESCE(action.target_event_type,''),
+action.config_digest,action.claim_owner,action.claim_version,action.attempts,action.claim_expires_at`,
+			limit, workerID, leaseDuration.Seconds())
+		if err != nil {
+			return fmt.Errorf("claim pending monitor actions: %w", err)
+		}
+		for rows.Next() {
+			var claim app.MonitorActionClaim
+			var actionKind string
+			if err := rows.Scan(&claim.ID, &claim.OwnerID, &claim.MonitorID, &claim.Generation, &claim.MonitorVersion,
+				&claim.AuthorizationVersion, &claim.ObservationLease, &actionKind, &claim.TaskID, &claim.TaskRevision,
+				&claim.WaitSequence, &claim.EventType, &claim.ConfigDigest, &claim.ClaimOwner, &claim.ClaimVersion,
+				&claim.Attempts, &claim.ClaimExpiresAt); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan claimed monitor action: %w", err)
+			}
+			claim.ActionKind = monitor.ActionKind(actionKind)
+			claims = append(claims, claim)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("iterate claimed monitor actions: %w", err)
+		}
+		rows.Close()
+		return nil
+	})
+	return claims, err
+}
+
+func (s *Store) IsCurrentMonitorAction(ctx context.Context, claim app.MonitorActionClaim) (bool, error) {
+	if err := validateMonitorActionClaim(claim); err != nil {
+		return false, err
+	}
+	return isCurrentMonitorActionQuery(ctx, s.pool, claim)
+}
+
+func (s *Store) HasAcceptedMonitorWaitEvent(ctx context.Context, claim app.MonitorActionClaim) (bool, error) {
+	if err := validateMonitorActionClaim(claim); err != nil || claim.ActionKind != monitor.ActionResume {
+		return false, domain.InvalidArgument("monitor_action_claim", "monitor wait action claim is invalid")
+	}
+	var accepted bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (
+ SELECT 1 FROM monitor_action_outbox action
+ JOIN task_external_wait_events event ON event.event_id=action.id
+ WHERE action.id=$1 AND action.owner_id=$2 AND action.monitor_id=$3
+   AND action.action_kind='resume_wait' AND event.owner_id=action.owner_id
+   AND event.task_id=action.target_task_id AND event.task_revision=action.target_task_revision
+   AND event.wait_seq=action.target_wait_sequence AND event.event_type=action.target_event_type
+   AND event.source_kind='monitor' AND event.source_id=action.monitor_id
+   AND event.source_authorization_version=action.generation
+)`, claim.ID, claim.OwnerID, claim.MonitorID).Scan(&accepted)
+	if err != nil {
+		return false, fmt.Errorf("check stable monitor wait event receipt: %w", err)
+	}
+	return accepted, nil
+}
+
+func (s *Store) EnqueueMonitorNotification(ctx context.Context, claim app.MonitorActionClaim) error {
+	if err := validateMonitorActionClaim(claim); err != nil || claim.ActionKind != monitor.ActionNotify {
+		return domain.InvalidArgument("monitor_action_claim", "monitor notification action claim is invalid")
+	}
+	return s.WithTx(ctx, func(tx pgx.Tx) error {
+		current, err := loadMonitor(ctx, tx, claim.OwnerID, claim.MonitorID, true)
+		if err != nil {
+			return err
+		}
+		if !monitorActionRecordMatches(current, claim) {
+			return domain.NewError(domain.CodeConflict, "monitor action configuration changed")
+		}
+		latest, err := isCurrentMonitorActionQuery(ctx, tx, claim)
+		if err != nil {
+			return err
+		}
+		if !latest {
+			return domain.NewError(domain.CodeConflict, "monitor action observation was superseded")
+		}
+		var conversationID string
+		if err := tx.QueryRow(ctx, `SELECT id FROM conversations WHERE id=$1 AND owner_id=$2 FOR SHARE`,
+			current.ConversationID, current.OwnerID).Scan(&conversationID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.NewError(domain.CodeForbidden, "monitor notification conversation is unavailable")
+			}
+			return fmt.Errorf("recheck monitor notification conversation: %w", err)
+		}
+		var insertedID int64
+		err = tx.QueryRow(ctx, `INSERT INTO notification_source_events
+(source_kind,source_id,source_version,event_kind,recipient_id)
+VALUES ('monitor',$1,$2,'monitor_satisfied',$3)
+ON CONFLICT DO NOTHING RETURNING id`, claim.MonitorID, claim.ObservationLease, claim.OwnerID).Scan(&insertedID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			var existing bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM notification_source_events
+WHERE source_kind='monitor' AND source_id=$1 AND source_version=$2 AND event_kind='monitor_satisfied' AND recipient_id=$3)`,
+				claim.MonitorID, claim.ObservationLease, claim.OwnerID).Scan(&existing); err != nil {
+				return fmt.Errorf("verify monitor notification receipt replay: %w", err)
+			}
+			if !existing {
+				return domain.NewError(domain.CodeConflict, "monitor notification identity conflicts with another event")
+			}
+		} else if err != nil {
+			return fmt.Errorf("enqueue monitor notification source event: %w", err)
+		}
+		if err := completeMonitorActionTx(ctx, tx, claim, false); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func (s *Store) CompleteMonitorAction(ctx context.Context, claim app.MonitorActionClaim) error {
+	if err := validateMonitorActionClaim(claim); err != nil || claim.ActionKind != monitor.ActionResume {
+		return domain.InvalidArgument("monitor_action_claim", "monitor wait action claim is invalid")
+	}
+	return s.WithTx(ctx, func(tx pgx.Tx) error {
+		current, err := loadMonitor(ctx, tx, claim.OwnerID, claim.MonitorID, true)
+		if err != nil {
+			return err
+		}
+		if err := completeMonitorActionTx(ctx, tx, claim, true); err != nil {
+			return err
+		}
+		if current.Policy.Mode == monitor.ModeOnce && current.Generation == claim.Generation && current.Status == monitor.StatusSatisfied {
+			if _, err := tx.Exec(ctx, `UPDATE task_wait_event_sources SET enabled=false,updated_at=clock_timestamp()
+WHERE owner_id=$1 AND source_kind='monitor' AND source_id=$2 AND authorization_version=$3`,
+				claim.OwnerID, claim.MonitorID, claim.Generation); err != nil {
+				return fmt.Errorf("disable completed one-time monitor Task wait grant: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+func completeMonitorActionTx(ctx context.Context, tx pgx.Tx, claim app.MonitorActionClaim, requireWaitEvent bool) error {
+	var status, claimOwner string
+	var claimVersion int64
+	err := tx.QueryRow(ctx, `SELECT status,COALESCE(claim_owner,''),claim_version
+FROM monitor_action_outbox WHERE id=$1 AND owner_id=$2 AND monitor_id=$3 FOR UPDATE`,
+		claim.ID, claim.OwnerID, claim.MonitorID).Scan(&status, &claimOwner, &claimVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeNotFound, "monitor action receipt not found")
+	}
+	if err != nil {
+		return fmt.Errorf("lock monitor action receipt: %w", err)
+	}
+	if status == "dispatched" {
+		return nil
+	}
+	if status != "pending" || claimOwner != claim.ClaimOwner || claimVersion != claim.ClaimVersion {
+		return domain.NewError(domain.CodeConflict, "monitor action receipt lease changed")
+	}
+	if requireWaitEvent {
+		var accepted bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+ SELECT 1 FROM task_external_wait_events event JOIN monitor_action_outbox action ON action.id=$1
+ WHERE event.event_id=action.id AND event.owner_id=action.owner_id AND event.task_id=action.target_task_id
+   AND event.task_revision=action.target_task_revision AND event.wait_seq=action.target_wait_sequence
+   AND event.event_type=action.target_event_type AND event.source_kind='monitor'
+   AND event.source_id=action.monitor_id AND event.source_authorization_version=action.generation
+)`, claim.ID).Scan(&accepted); err != nil {
+			return fmt.Errorf("verify accepted monitor Task wait event: %w", err)
+		}
+		if !accepted {
+			return domain.NewError(domain.CodeConflict, "monitor Task wait event receipt is missing")
+		}
+	}
+	tag, err := tx.Exec(ctx, `UPDATE monitor_action_outbox SET status='dispatched',completed_at=clock_timestamp(),
+claim_owner=NULL,claim_expires_at=NULL,last_error_code=NULL
+WHERE id=$1 AND owner_id=$2 AND monitor_id=$3 AND status='pending' AND claim_owner=$4 AND claim_version=$5`,
+		claim.ID, claim.OwnerID, claim.MonitorID, claim.ClaimOwner, claim.ClaimVersion)
+	if err != nil {
+		return fmt.Errorf("complete monitor action receipt: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return domain.NewError(domain.CodeConflict, "monitor action receipt lease changed")
+	}
+	return nil
+}
+
+func (s *Store) CancelMonitorAction(ctx context.Context, claim app.MonitorActionClaim, code string) error {
+	if err := validateMonitorActionClaim(claim); err != nil || !monitorActionErrorCodePattern.MatchString(code) {
+		return domain.InvalidArgument("monitor_action_claim", "monitor action cancellation is invalid")
+	}
+	tag, err := s.pool.Exec(ctx, `UPDATE monitor_action_outbox SET status='cancelled',completed_at=clock_timestamp(),
+claim_owner=NULL,claim_expires_at=NULL,last_error_code=$6
+WHERE id=$1 AND owner_id=$2 AND monitor_id=$3 AND status='pending' AND claim_owner=$4 AND claim_version=$5`,
+		claim.ID, claim.OwnerID, claim.MonitorID, claim.ClaimOwner, claim.ClaimVersion, code)
+	if err != nil {
+		return fmt.Errorf("cancel monitor action receipt: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		var status string
+		if err := s.pool.QueryRow(ctx, `SELECT status FROM monitor_action_outbox
+WHERE id=$1 AND owner_id=$2 AND monitor_id=$3`, claim.ID, claim.OwnerID, claim.MonitorID).Scan(&status); err == nil &&
+			(status == "cancelled" || status == "dispatched") {
+			return nil
+		} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("read monitor action receipt after cancellation race: %w", err)
+		}
+		return domain.NewError(domain.CodeConflict, "monitor action receipt lease changed")
+	}
+	return nil
+}
+
+func (s *Store) RetryMonitorAction(ctx context.Context, claim app.MonitorActionClaim, code string, delay time.Duration) error {
+	if err := validateMonitorActionClaim(claim); err != nil || !monitorActionErrorCodePattern.MatchString(code) ||
+		delay < time.Second || delay > 5*time.Minute {
+		return domain.InvalidArgument("monitor_action_claim", "monitor action retry is invalid")
+	}
+	tag, err := s.pool.Exec(ctx, `UPDATE monitor_action_outbox SET next_attempt_at=clock_timestamp()+$6::double precision*interval '1 second',
+claim_owner=NULL,claim_expires_at=NULL,last_error_code=$7
+WHERE id=$1 AND owner_id=$2 AND monitor_id=$3 AND status='pending' AND claim_owner=$4 AND claim_version=$5`,
+		claim.ID, claim.OwnerID, claim.MonitorID, claim.ClaimOwner, claim.ClaimVersion, delay.Seconds(), code)
+	if err != nil {
+		return fmt.Errorf("schedule monitor action retry: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return domain.NewError(domain.CodeConflict, "monitor action receipt lease changed")
+	}
+	return nil
+}
+
+var monitorActionErrorCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+func validateMonitorActionClaim(claim app.MonitorActionClaim) error {
+	return claim.Validate()
+}
+
+func isCurrentMonitorActionQuery(ctx context.Context, queryer monitorQueryer, claim app.MonitorActionClaim) (bool, error) {
+	query := `SELECT EXISTS (
+ SELECT 1 FROM monitor_action_outbox action JOIN monitors current
+   ON current.id=action.monitor_id AND current.owner_id=action.owner_id
+ WHERE action.id=$1 AND action.owner_id=$2 AND action.monitor_id=$3 AND action.status='pending'
+   AND action.claim_owner=$4 AND action.claim_version=$5
+   AND action.generation=$6 AND action.monitor_version=$7 AND action.authorization_version=$8
+   AND action.observation_lease=$9 AND action.action_kind=$10 AND action.config_digest=$11
+   AND current.generation=action.generation AND current.version=action.monitor_version
+   AND current.authorization_version=action.authorization_version AND current.status IN ('enabled','satisfied')
+   AND current.expires_at>clock_timestamp()
+   AND current.action_json->>'Kind'=action.action_kind
+   AND EXISTS (SELECT 1 FROM monitor_observations observation WHERE observation.monitor_id=action.monitor_id
+     AND observation.owner_id=action.owner_id AND observation.generation=action.generation
+     AND observation.lease_version=action.observation_lease AND observation.outcome='satisfied')
+   AND NOT EXISTS (SELECT 1 FROM monitor_observations newer WHERE newer.monitor_id=action.monitor_id
+     AND newer.owner_id=action.owner_id AND (newer.generation,newer.lease_version)>(action.generation,action.observation_lease))
+   AND ((action.action_kind='resume_wait' AND current.action_json->>'TaskID'=action.target_task_id
+       AND (current.action_json->>'TaskRevision')::bigint=action.target_task_revision
+       AND (current.action_json->>'WaitSequence')::bigint=action.target_wait_sequence
+       AND current.action_json->>'EventType'=action.target_event_type)
+     OR (action.action_kind<>'resume_wait' AND action.target_task_id IS NULL))
+)`
+	var current bool
+	err := queryer.QueryRow(ctx, query, claim.ID, claim.OwnerID, claim.MonitorID,
+		claim.ClaimOwner, claim.ClaimVersion, claim.Generation, claim.MonitorVersion, claim.AuthorizationVersion,
+		claim.ObservationLease, string(claim.ActionKind), claim.ConfigDigest).Scan(&current)
+	if err != nil {
+		return false, fmt.Errorf("check current monitor action occurrence: %w", err)
+	}
+	return current, nil
+}
+
+func monitorActionRecordMatches(record monitor.Record, claim app.MonitorActionClaim) bool {
+	if record.ID != claim.MonitorID || record.OwnerID != claim.OwnerID || record.Generation != claim.Generation ||
+		record.Version != claim.MonitorVersion || record.AuthorizationVersion != claim.AuthorizationVersion ||
+		record.Action.Kind != claim.ActionKind || !bytes.Equal(app.MonitorActionConfigDigest(record.Monitor), claim.ConfigDigest) ||
+		(record.Status != monitor.StatusEnabled && record.Status != monitor.StatusSatisfied) ||
+		record.LastObservation == nil || record.LastObservation.Outcome != monitor.OutcomeSatisfied {
+		return false
+	}
+	if claim.ActionKind == monitor.ActionResume {
+		return record.Action.TaskID == claim.TaskID && record.Action.TaskRevision == claim.TaskRevision &&
+			record.Action.WaitSequence == claim.WaitSequence && record.Action.EventType == claim.EventType
+	}
+	return true
 }
 
 func loadMonitor(ctx context.Context, queryer monitorQueryer, ownerID, id string, forUpdate bool) (monitor.Record, error) {

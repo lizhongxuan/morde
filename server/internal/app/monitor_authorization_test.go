@@ -162,16 +162,34 @@ func TestMonitorAuthorizationRejectsMissingForeignAndMismatchedTasks(t *testing.
 	}
 }
 
-func TestMonitorAuthorizationRequiresPositiveExactRevision(t *testing.T) {
+func TestMonitorAuthorizationRejectsNegativeRevision(t *testing.T) {
 	fixture := newMonitorAuthorizationFixture(t)
 	fixture.tasks.details = monitorAuthorizationTaskDetails("u1234567", "c1234567", 3, 8)
 	value := monitorAuthorizationBase()
-	value.Condition.Task.TaskRevision = 0
+	value.Condition.Task.TaskRevision = -1
 	if _, err := fixture.service.AuthorizeMonitor(context.Background(), "u1234567", value); domain.CodeOf(err) != domain.CodeInvalidArgument {
-		t.Fatalf("zero revision error = %v, want invalid argument", err)
+		t.Fatalf("negative revision error = %v, want invalid argument", err)
 	}
 	if fixture.tasks.calls != 0 {
-		t.Fatalf("TaskReader called %d times for invalid revision", fixture.tasks.calls)
+		t.Fatalf("TaskReader called %d times for negative revision", fixture.tasks.calls)
+	}
+}
+
+func TestMonitorAuthorizationAllowsInitialTaskWaitRevisionZero(t *testing.T) {
+	fixture := newMonitorAuthorizationFixture(t)
+	fixture.tasks.details = monitorAuthorizationTaskDetails("u1234567", "c1234567", 0, 12)
+	fixture.tasks.details.Task.Status = task.StatusQueued
+	fixture.tasks.details.Task.WaitingReason = task.WaitingReasonExternalConditions
+	fixture.tasks.details.ExternalWait = &TaskExternalWaitOutcome{
+		TaskRevision: 0, WaitSequence: 1, State: task.WaitStateActive, WakeEventTypes: []string{"workspace_changed"},
+	}
+	value := monitorAuthorizationBase()
+	value.Condition.Task.TaskRevision = 0
+	value.Condition.Task.ExpectedTaskState = task.StatusQueued
+	value.Action = monitor.Action{Kind: monitor.ActionResume, TaskID: "q1234567", TaskRevision: 0,
+		WaitSequence: 1, EventType: "workspace_changed"}
+	if version, err := fixture.service.AuthorizeMonitor(context.Background(), "u1234567", value); err != nil || version != 12 {
+		t.Fatalf("initial Task wait authorization = (%d, %v), want (12, nil)", version, err)
 	}
 }
 

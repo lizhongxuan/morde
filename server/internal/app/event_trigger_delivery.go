@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"strings"
 	"time"
@@ -95,6 +96,7 @@ type EventTriggerDeliveryStore interface {
 }
 
 type ReceiveEventTriggerDeliveryCommand struct {
+	Protocol   eventtrigger.WebhookProtocol
 	EventType  string
 	Timestamp  string
 	DeliveryID string
@@ -130,7 +132,8 @@ func (s *EventTriggerDeliveryService) Accept(ctx context.Context, triggerID stri
 	if s == nil || s.store == nil || s.sealer == nil {
 		return EventTriggerDeliveryReceipt{}, domain.NewError(domain.CodeUnsupported, "event trigger delivery is unavailable")
 	}
-	if !eventtrigger.ValidID(triggerID) || !eventtrigger.ValidExternalDeliveryID(command.DeliveryID) || !eventtrigger.ValidEventType(command.EventType) {
+	protocol := command.Protocol.Normalize()
+	if !protocol.Valid() || !eventtrigger.ValidID(triggerID) || !eventtrigger.ValidExternalDeliveryID(command.DeliveryID) || !eventtrigger.ValidEventType(command.EventType) {
 		return EventTriggerDeliveryReceipt{}, domain.InvalidArgument("delivery", "webhook delivery identity or event type is invalid")
 	}
 	now := command.Now
@@ -154,13 +157,25 @@ func (s *EventTriggerDeliveryService) Accept(ctx context.Context, triggerID stri
 		return EventTriggerDeliveryReceipt{}, domain.NewError(domain.CodeInvalidState, "event trigger secret integrity check failed")
 	}
 	defer clear(secret)
-	if err := VerifyEventTriggerWebhook(EventTriggerWebhookVerificationInput{
-		EventTriggerWebhookSigningInput: EventTriggerWebhookSigningInput{
-			Secret: secret, Timestamp: command.Timestamp, DeliveryID: command.DeliveryID, Body: command.Body,
-		},
-		Signature: command.Signature, Now: now,
-	}); err != nil {
-		return EventTriggerDeliveryReceipt{}, err
+	switch protocol {
+	case eventtrigger.WebhookProtocolGeneric:
+		if err := VerifyEventTriggerWebhook(EventTriggerWebhookVerificationInput{
+			EventTriggerWebhookSigningInput: EventTriggerWebhookSigningInput{
+				Secret: secret, Timestamp: command.Timestamp, DeliveryID: command.DeliveryID, Body: command.Body,
+			},
+			Signature: command.Signature, Now: now,
+		}); err != nil {
+			return EventTriggerDeliveryReceipt{}, err
+		}
+	case eventtrigger.WebhookProtocolGitHub:
+		// The one-time secret is displayed as base64url text. GitHub treats its
+		// configured secret as UTF-8 text, so verify using those displayed bytes.
+		githubSecret := []byte(base64.RawURLEncoding.EncodeToString(secret))
+		if err := VerifyGitHubWebhookPayload(GitHubWebhookVerificationInput{
+			Secret: githubSecret, Body: command.Body, Signature: command.Signature,
+		}); err != nil {
+			return EventTriggerDeliveryReceipt{}, err
+		}
 	}
 	receiptID, err := domain.NewOperationID()
 	if err != nil {
@@ -179,7 +194,7 @@ func (s *EventTriggerDeliveryService) Accept(ctx context.Context, triggerID stri
 		}
 	}
 	delivery := eventtrigger.Delivery{
-		ReceiptID: receiptID, OwnerID: config.OwnerID, TriggerID: config.ID, ExternalDeliveryID: command.DeliveryID,
+		ReceiptID: receiptID, OwnerID: config.OwnerID, TriggerID: config.ID, Protocol: protocol, ExternalDeliveryID: command.DeliveryID,
 		PayloadSHA256: payloadDigest[:], TriggerRevision: config.Revision, SecretVersion: config.SecretVersion,
 		EventType: command.EventType, Status: status, AvailableAt: now.UTC(),
 	}

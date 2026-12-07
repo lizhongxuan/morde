@@ -100,6 +100,8 @@ type Deps struct {
 	PersonalDataQuota            AdminPersonalDataQuotaService
 	PersonalAttachments          *app.PersonalAttachmentService
 	PersonalHistoryImport        *app.PersonalHistoryImportService
+	SkillImports                 *app.SkillImportService
+	Vault                        *app.VaultService
 	EventTriggers                *app.EventTriggerService
 	EventTriggerDeliveries       *app.EventTriggerDeliveryService
 	Monitors                     *app.MonitorService
@@ -111,6 +113,7 @@ type Deps struct {
 	AdminOperations              AdminOperationsService
 	Observability                AdminObservabilityDeps
 	ConversationDeliveryReceipts conversationDeliveryReceiptRecorder
+	ResultReadReceipts           conversationResultReadReceiptService
 	DeliveryReceiptTraceOrigin   app.TaskObservabilityContextReader
 	AdminModelBudgetDefaults     AdminModelBudgetDefaultService
 	AdminModelDefaults           AdminModelDefaultService
@@ -227,6 +230,9 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	if deps.ConversationDeliveryReceipts != nil {
 		group.POST("/conversation-delivery-receipts", h.recordConversationDeliveryReceipt)
 	}
+	if deps.ResultReadReceipts != nil {
+		group.POST("/conversation-result-read-receipts", h.recordConversationResultReadReceipt)
+	}
 	registerCodexRoutes(group, deps.Codex)
 	RegisterProjectRoutes(group, deps.Projects)
 	RegisterProjectHostUsageRoutes(group, deps.HostUsage)
@@ -277,6 +283,8 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	RegisterPersonalAttachmentRoutes(personalDataGroup, deps.PersonalAttachments)
 	RegisterPersonalOfficePreviewRoute(personalDataGroup)
 	RegisterPersonalHistoryImportRoutes(personalDataGroup, deps.PersonalHistoryImport)
+	RegisterSkillImportRoutes(group, deps.SkillImports)
+	RegisterVaultRoutes(group, deps.Vault)
 	RegisterEventTriggerRoutes(group, deps.EventTriggers)
 	RegisterEventTriggerDeliveryRoutes(group, deps.EventTriggerDeliveries)
 	RegisterMonitorRoutes(group, deps.Monitors)
@@ -674,7 +682,7 @@ func clientCredentialRoute(method, path string) bool {
 			"/api/tasks/:id/workspace-view-deletions", "/api/hub", "/api/personal-data/:type/:id", "/api/personal-data/:type/:id/history", "/api/personal-data/quota",
 			"/api/personal-data/attachments/:attachment_id",
 			"/api/goals", "/api/goals/:id",
-			"/api/schedules", "/api/schedules/:id", "/api/schedules/:id/runs",
+			"/api/schedules", "/api/schedules/:id", "/api/schedules/:id/runs", "/api/skills", "/api/vault/secrets",
 			"/api/sync/snapshot", "/api/sync/changes",
 			"/api/notifications", "/api/notifications/:id", "/api/available-models", "/api/model-connections", "/api/model-connections/:id":
 			return true
@@ -683,7 +691,8 @@ func clientCredentialRoute(method, path string) bool {
 		switch path {
 		case "/api/auth/client-web-session", "/api/auth/client-logout", "/api/auth/client-schedule-grant":
 			return true
-		case "/api/conversations", "/api/conversations/:id/messages", "/api/tasks", "/api/tasks/:id/actions",
+		case "/api/conversations", "/api/conversations/:id/messages", "/api/tasks", "/api/tasks/:id/actions", "/api/vault/secrets",
+			"/api/skill-imports/preview", "/api/skill-imports", "/api/skills/:id/actions",
 			"/api/tasks/:id/skill-candidates", "/api/tasks/:id/steps/:step_id/retries",
 			"/api/conversations/:id/message-uploads/:client_message_id/commit",
 			"/api/conversations/:id/messages/:message_id/retry-processing", "/api/conversations/:id/messages/:message_id/variants",
@@ -718,6 +727,7 @@ func clientCredentialRoute(method, path string) bool {
 		}
 	case http.MethodPut:
 		return path == "/api/notifications/push/ios" || path == "/api/personal-data/:type/:id" || path == "/api/personal-data/uploads/:upload_id/chunks/:sequence" ||
+			path == "/api/vault/secrets/:id" ||
 			path == "/api/codex/connections/:profile_key/session-discovery-status" ||
 			path == "/api/conversations/:id/message-uploads/:client_message_id" ||
 			path == "/api/conversations/:id/message-uploads/:client_message_id/chunks/:sequence" ||
@@ -732,6 +742,7 @@ func clientCredentialRoute(method, path string) bool {
 		return path == "/api/devices/:id" || path == "/api/goals/:id"
 	case http.MethodDelete:
 		return path == "/api/notifications/push/ios" || path == "/api/clients/:id" || path == "/api/devices/:id" || path == "/api/personal-data/:type/:id" ||
+			path == "/api/vault/secrets/:id" ||
 			path == "/api/goals/:id" || path == "/api/auth/client-schedule-grant" ||
 			path == "/api/codex/connections/:profile_key" ||
 			path == "/api/personal-data/uploads/:upload_id" || path == "/api/model-connections/:id"

@@ -432,6 +432,79 @@ func TestCloudDSHScheduleToolsUseScheduleServiceIdempotencyAndActionFlow(t *test
 	}
 }
 
+func TestCloudDSHScheduleToolCreatesOnlyExactRootTaskFollowup(t *testing.T) {
+	broker, taskStore, claimed, _, store := cloudDSHGoalScheduleTaskFixture(t)
+	revision := int64(1)
+	claimed.CurrentRevision, claimed.DesiredRevision = &revision, &revision
+	taskStore.details.Task.CurrentRevision, taskStore.details.Task.DesiredRevision = &revision, &revision
+	claimed.AgentInstanceID, claimed.AgentGeneration = "agent_schedule_followup", 1
+	taskStore.details.Task.AgentInstanceID, taskStore.details.Task.AgentGeneration = claimed.AgentInstanceID, claimed.AgentGeneration
+	call := ModelToolCall{CallID: "schedule-followup-call", Name: cloudDSHScheduleCreateToolName,
+		TaskFence: cloudDSHMonitorFence(claimed),
+		Arguments: fmt.Sprintf(`{"title":"稍后继续","objective":"检查等待的任务","followup":{"task_id":"q7654321","task_revision":0,"wait_sequence":2,"event_type":"external_confirmation"},"timing":{"kind":"once","run_at":%q,"starts_on":"","local_time":"","time_zone":"UTC","weekdays":[],"interval_hours":0,"anchor_at":""}}`, time.Now().UTC().Add(time.Hour).Format(time.RFC3339))}
+	result, err := broker.execute(context.Background(), claimed, call, false, nil)
+	if err != nil || len(store.values) != 1 {
+		t.Fatalf("follow-up schedule create err=%v schedules=%d", err, len(store.values))
+	}
+	var created schedule.Schedule
+	for _, value := range store.values {
+		created = value
+	}
+	if created.Followup == nil || created.Followup.TaskID != "q7654321" || created.Followup.TaskRevision != 0 ||
+		created.Followup.WaitSequence != 2 || created.Followup.EventType != "external_confirmation" ||
+		created.Followup.ConversationID != claimed.ConversationID || created.OriginConversationID != "" {
+		t.Fatalf("created schedule follow-up = %#v", created.Followup)
+	}
+	if result.Status != AgentToolSucceeded || strings.Contains(result.Output, "q7654321") {
+		t.Fatalf("follow-up output exposed target identity or failed: %#v", result)
+	}
+
+	definitions, err := broker.Definitions(context.Background(), claimed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var createDefinition *AgentToolDefinition
+	for index := range definitions {
+		if definitions[index].Name == cloudDSHScheduleCreateToolName {
+			createDefinition = &definitions[index]
+			break
+		}
+	}
+	if createDefinition == nil || !strings.Contains(string(createDefinition.Parameters), `"followup"`) {
+		t.Fatal("schedule create tool schema does not expose exact wait follow-up")
+	}
+}
+
+func TestCloudDSHScheduleFollowupRejectsChildAndIncompatibleDelivery(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mutate func(*ModelToolCall)
+		args   string
+	}{
+		{name: "child", mutate: func(call *ModelToolCall) { call.TaskFence.AgentSessionID = "child_agent_session" }},
+		{name: "current chat delivery", args: `,"result_delivery":"current_chat"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			broker, taskStore, claimed, _, store := cloudDSHGoalScheduleTaskFixture(t)
+			revision := int64(1)
+			claimed.CurrentRevision, claimed.DesiredRevision = &revision, &revision
+			taskStore.details.Task.CurrentRevision, taskStore.details.Task.DesiredRevision = &revision, &revision
+			claimed.AgentInstanceID, claimed.AgentGeneration = "agent_schedule_followup", 1
+			taskStore.details.Task.AgentInstanceID, taskStore.details.Task.AgentGeneration = claimed.AgentInstanceID, claimed.AgentGeneration
+			runAt := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+			call := ModelToolCall{CallID: "schedule-followup-reject", Name: cloudDSHScheduleCreateToolName,
+				TaskFence: cloudDSHMonitorFence(claimed),
+				Arguments: fmt.Sprintf(`{"objective":"continue","followup":{"task_id":"q7654321","task_revision":3,"wait_sequence":2,"event_type":"external_confirmation"}%s,"timing":{"kind":"once","run_at":%q,"time_zone":"UTC"}}`, test.args, runAt)}
+			if test.mutate != nil {
+				test.mutate(&call)
+			}
+			if _, err := broker.execute(context.Background(), claimed, call, false, nil); domain.CodeOf(err) == "" || len(store.values) != 0 {
+				t.Fatalf("invalid follow-up accepted: schedules=%d err=%v", len(store.values), err)
+			}
+		})
+	}
+}
+
 func TestCloudDSHGoalAndScheduleToolsFailClosedWhenUnassembledOrProjectScoped(t *testing.T) {
 	broker, store, claimed, goalStore, scheduleStore := cloudDSHGoalScheduleTaskFixture(t)
 	goalService, scheduleService := broker.goals, broker.schedules
@@ -618,7 +691,7 @@ func TestCloudDSHScheduleWeeklyObservationRequiresExplicitOriginAndHost(t *testi
 				Arguments: fmt.Sprintf(`{"title":"weekly release watch","objective":"Check weekly","result_delivery":%q,"observation":{"url":"https://example.test/weekly","selector":"#release","field":"text"},"timing":{"kind":%q,"run_at":"","starts_on":%q,"local_time":"09:00","time_zone":"UTC","weekdays":[1],"interval_hours":0,"anchor_at":""}}`,
 					test.delivery, test.kind, time.Now().UTC().AddDate(0, 0, 1).Format("2006-01-02"))}
 			_, _, err := broker.executeScheduleServiceTool(context.Background(), claimed, create.Name, json.RawMessage(create.Arguments),
-				identity.Principal{UserID: claimed.OwnerID, Kind: identity.KindSession, TokenID: claimed.Authorization.TokenID}, "weekly-watch-idempotency")
+				identity.Principal{UserID: claimed.OwnerID, Kind: identity.KindSession, TokenID: claimed.Authorization.TokenID}, "weekly-watch-idempotency", nil)
 			if !test.valid {
 				if domain.CodeOf(err) != domain.CodeInvalidArgument || store.createCalls != 0 {
 					t.Fatalf("invalid watch reached store: calls=%d err=%v", store.createCalls, err)

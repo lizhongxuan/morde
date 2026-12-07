@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"morde/server/internal/domain"
+	domainmonitor "morde/server/internal/domain/monitor"
 	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/project"
 	"morde/server/internal/domain/task"
@@ -28,11 +29,13 @@ const (
 	KindGoalCompleted        Kind = "goal_completed"
 	KindProjectItemBlocked   Kind = "project_work_item_blocked"
 	KindProjectItemDelivered Kind = "project_work_item_delivered"
+	KindMonitorSatisfied     Kind = "monitor_satisfied"
 )
 
 const (
 	SourceGoal            = "goal"
 	SourceProjectWorkItem = "project_work_item"
+	SourceMonitor         = "monitor"
 )
 
 type TaskEvent struct {
@@ -197,9 +200,10 @@ func Validate(value Notification) error {
 			return errors.New("task notification source is invalid")
 		}
 	} else if value.EventSequence != 0 || value.SourceEventID < 1 || value.SourceVersion < 1 || !value.Kind.sourceKind() ||
-		value.SourceID == "" || (value.SourceKind != SourceGoal && value.SourceKind != SourceProjectWorkItem) ||
+		value.SourceID == "" || (value.SourceKind != SourceGoal && value.SourceKind != SourceProjectWorkItem && value.SourceKind != SourceMonitor) ||
 		(value.SourceKind == SourceProjectWorkItem && (!project.ValidID(value.ProjectID) || !project.ValidID(value.SourceID))) ||
-		(value.SourceKind == SourceGoal && (value.ProjectID != "" || personal.ValidateObjectIdentifier(personal.ObjectTypeGoal, value.SourceID) != nil)) {
+		(value.SourceKind == SourceGoal && (value.ProjectID != "" || personal.ValidateObjectIdentifier(personal.ObjectTypeGoal, value.SourceID) != nil)) ||
+		(value.SourceKind == SourceMonitor && (value.ProjectID != "" || !domainmonitor.ValidID(value.SourceID))) {
 		return errors.New("source notification identity is invalid")
 	}
 	if value.Summary != value.Kind.summary() {
@@ -235,6 +239,10 @@ func ValidateSourceEvent(value SourceEvent) error {
 		if !project.ValidID(value.ProjectID) || !project.ValidID(value.SourceID) || !value.Kind.projectKind() {
 			return errors.New("project notification source event is invalid")
 		}
+	case SourceMonitor:
+		if value.ProjectID != "" || !domainmonitor.ValidID(value.SourceID) || !value.Kind.monitorKind() {
+			return errors.New("monitor notification source event is invalid")
+		}
 	default:
 		return errors.New("notification source kind is invalid")
 	}
@@ -261,7 +269,7 @@ func (value Notification) IsHandled() bool { return value.HandledAt != nil }
 func (kind Kind) valid() bool {
 	switch kind {
 	case KindCompleted, KindFailed, KindApprovalRequired, KindClarification, KindAttentionRequired,
-		KindGoalStepBlocked, KindGoalCompleted, KindProjectItemBlocked, KindProjectItemDelivered:
+		KindGoalStepBlocked, KindGoalCompleted, KindProjectItemBlocked, KindProjectItemDelivered, KindMonitorSatisfied:
 		return true
 	default:
 		return false
@@ -272,7 +280,11 @@ func (kind Kind) taskKind() bool {
 	return kind == KindCompleted || kind == KindFailed || kind == KindApprovalRequired || kind == KindClarification || kind == KindAttentionRequired
 }
 
-func (kind Kind) sourceKind() bool { return kind.goalKind() || kind.projectKind() }
+func (kind Kind) sourceKind() bool {
+	return kind.goalKind() || kind.projectKind() || kind.monitorKind()
+}
+
+func (kind Kind) monitorKind() bool { return kind == KindMonitorSatisfied }
 
 func (kind Kind) goalKind() bool { return kind == KindGoalStepBlocked || kind == KindGoalCompleted }
 
@@ -300,6 +312,8 @@ func (kind Kind) summary() string {
 		return "项目工作项遇到阻塞"
 	case KindProjectItemDelivered:
 		return "项目工作项已交付"
+	case KindMonitorSatisfied:
+		return "条件监控已满足"
 	default:
 		return ""
 	}

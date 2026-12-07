@@ -40,6 +40,95 @@ func TestEventTriggerDeliveryDispatcherRecordsExactWaitWithStableReceipt(t *test
 	}
 }
 
+func TestGitHubRepositoryDispatchUsesStrictClientPayloadAndConfiguredWaitEvent(t *testing.T) {
+	payload := []byte(`{"action":"finish-build","client_payload":{"task_id":"q1234567","task_revision":4,"wait_sequence":2}}`)
+	trigger := dispatchTriggerRecord()
+	trigger.Config.EventTypes = []string{"repository_dispatch"}
+	triggers := &deliveryDispatchTriggerReaderStub{record: trigger}
+	authorizer := &deliveryDispatchAuthorizerStub{taskAuthorizationVersion: 9}
+	waitStore := &deliveryDispatchWaitStoreStub{}
+	dispatcher := newTestEventTriggerDeliveryDispatcher(t, triggers, authorizer, waitStore)
+	record := dispatchableEventTriggerDelivery(payload)
+	record.Delivery.Protocol = eventtrigger.WebhookProtocolGitHub
+	record.Delivery.EventType = "repository_dispatch"
+	if err := dispatcher.Dispatch(context.Background(), record, payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(authorizer.requests) != 1 || len(waitStore.events) != 1 {
+		t.Fatalf("GitHub ingress calls = %d/%d", len(authorizer.requests), len(waitStore.events))
+	}
+	request := authorizer.requests[0]
+	if request.TaskID != "q1234567" || request.TaskRevision != 4 || request.WaitSequence != 2 || request.EventID != record.Delivery.ReceiptID || request.EventType != "external_event" {
+		t.Fatalf("GitHub repository_dispatch wait target = %#v", request)
+	}
+}
+
+func TestGitHubDeliveryFailsClosedOutsideRepositoryDispatchOrWithAmbiguousClientPayload(t *testing.T) {
+	t.Run("unsupported event", func(t *testing.T) {
+		payload := []byte(`{"action":"opened","client_payload":{"task_id":"q1234567","task_revision":4,"wait_sequence":2}}`)
+		trigger := dispatchTriggerRecord()
+		trigger.Config.EventTypes = []string{"issues"}
+		triggers := &deliveryDispatchTriggerReaderStub{record: trigger}
+		waitStore := &deliveryDispatchWaitStoreStub{}
+		dispatcher := newTestEventTriggerDeliveryDispatcher(t, triggers, &deliveryDispatchAuthorizerStub{}, waitStore)
+		record := dispatchableEventTriggerDelivery(payload)
+		record.Delivery.Protocol = eventtrigger.WebhookProtocolGitHub
+		record.Delivery.EventType = "issues"
+		if err := dispatcher.Dispatch(context.Background(), record, payload); dispatchErrorCode(err) != "github_event_unsupported" {
+			t.Fatalf("non-repository_dispatch error = %v, code %q", err, dispatchErrorCode(err))
+		}
+		if len(waitStore.events) != 0 {
+			t.Fatal("unsupported GitHub event reached Task wait ingress")
+		}
+	})
+
+	t.Run("missing exact wait field", func(t *testing.T) {
+		payload := []byte(`{"action":"finish-build","client_payload":{"task_id":"q1234567","task_revision":4}}`)
+		trigger := dispatchTriggerRecord()
+		trigger.Config.EventTypes = []string{"repository_dispatch"}
+		triggers := &deliveryDispatchTriggerReaderStub{record: trigger}
+		waitStore := &deliveryDispatchWaitStoreStub{}
+		dispatcher := newTestEventTriggerDeliveryDispatcher(t, triggers, &deliveryDispatchAuthorizerStub{}, waitStore)
+		record := dispatchableEventTriggerDelivery(payload)
+		record.Delivery.Protocol = eventtrigger.WebhookProtocolGitHub
+		record.Delivery.EventType = "repository_dispatch"
+		if err := dispatcher.Dispatch(context.Background(), record, payload); dispatchErrorCode(err) != "payload_invalid" {
+			t.Fatalf("missing wait_sequence error = %v, code %q", err, dispatchErrorCode(err))
+		}
+		if len(waitStore.events) != 0 {
+			t.Fatal("incomplete GitHub client_payload reached Task wait ingress")
+		}
+	})
+
+	for _, action := range []eventtrigger.Action{eventtrigger.ActionCreateTask, eventtrigger.ActionPostOnly} {
+		t.Run("unsupported action "+string(action), func(t *testing.T) {
+			payload := []byte(`{"action":"finish-build","client_payload":{"task_id":"q1234567","task_revision":4,"wait_sequence":2}}`)
+			trigger := dispatchTriggerRecord()
+			trigger.Config.EventTypes = []string{"repository_dispatch"}
+			trigger.Config.Action = action
+			triggers := &deliveryDispatchTriggerReaderStub{record: trigger}
+			waitStore := &deliveryDispatchWaitStoreStub{}
+			dispatcher := newTestEventTriggerDeliveryDispatcher(t, triggers, &deliveryDispatchAuthorizerStub{}, waitStore)
+			record := dispatchableEventTriggerDelivery(payload)
+			record.Delivery.Protocol = eventtrigger.WebhookProtocolGitHub
+			record.Delivery.EventType = "repository_dispatch"
+			if err := dispatcher.Dispatch(context.Background(), record, payload); dispatchErrorCode(err) != "action_not_supported" {
+				t.Fatalf("unsupported action error = %v, code %q", err, dispatchErrorCode(err))
+			}
+			if len(waitStore.events) != 0 {
+				t.Fatal("unsupported GitHub action reached Task wait ingress")
+			}
+		})
+	}
+
+	t.Run("duplicate client payload key", func(t *testing.T) {
+		payload := []byte(`{"action":"finish-build","client_payload":{"task_id":"q1234567","task_id":"q7654321","task_revision":4,"wait_sequence":2}}`)
+		if _, err := parseGitHubRepositoryDispatchWaitTarget(payload, "repository_dispatch"); err == nil {
+			t.Fatal("ambiguous GitHub client_payload was accepted")
+		}
+	})
+}
+
 func TestEventTriggerDeliveryDispatcherFailsStaleConfigurationAndUnsupportedActions(t *testing.T) {
 	payload := []byte(`{"event_type":"build.completed","task_id":"q1234567","task_revision":4,"wait_sequence":2}`)
 	cases := []struct {

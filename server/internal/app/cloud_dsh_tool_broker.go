@@ -38,12 +38,14 @@ type CloudDSHToolBroker struct {
 	builtinSearchCache       *cloudDSHBuiltinSearchCache
 	hub                      *HubService
 	personalData             *PersonalMutationService
+	personalSkillImports     *SkillImportService
 	personalFiles            *PersonalAttachmentService
 	workspaceTools           *cloudDSHWorkspaceTools
 	personalSync             cloudDSHPersonalSnapshotReader
 	scheduledPersonalContext cloudDSHScheduledPersonalContextReader
 	goals                    *GoalService
 	schedules                *ScheduleService
+	monitors                 *MonitorService
 	projectContext           *ProjectService
 	stepDetailSealer         *Sealer
 	stepOutputCaptureEnabled bool
@@ -307,6 +309,19 @@ func (b *CloudDSHToolBroker) SetTaskStepDetailSealer(sealer *Sealer) error {
 		return domain.NewError(domain.CodeInvalidState, "task step detail sealer cannot be replaced")
 	}
 	b.stepDetailSealer = sealer
+	return nil
+}
+
+// SetPersonalSkillImportService enables read access to exact active Skill
+// versions. The service grants no Task or tool permissions.
+func (b *CloudDSHToolBroker) SetPersonalSkillImportService(service *SkillImportService) error {
+	if b == nil || service == nil {
+		return domain.NewError(domain.CodeInvalidArgument, "personal Skill import service is required")
+	}
+	if b.personalSkillImports != nil && b.personalSkillImports != service {
+		return domain.NewError(domain.CodeInvalidState, "personal Skill import service cannot be replaced")
+	}
+	b.personalSkillImports = service
 	return nil
 }
 
@@ -591,7 +606,20 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		}
 		if b.authorizeSkillTask(ctx, details.Task) == nil {
 			hostAvailable := domain.ValidHostID(claimed.HostID) || routed && !target.Unavailable && domain.ValidHostID(target.HostID)
-			definitions = append(definitions, cloudDSHSkillReadDefinition(hostAvailable))
+			var importedSkills []SkillImportView
+			if b.personalSkillImports != nil && cloudDSHPersonalContextEligible(details.Task) {
+				principal, ok := cloudDSHPersonalPrincipal(details.Task)
+				if ok {
+					importedSkills, err = b.personalSkillImports.ListActive(ctx, principal)
+					if err != nil {
+						return nil, err
+					}
+					if len(importedSkills) > maxCloudDSHPersonalSkillsInDefinition {
+						return nil, domain.NewError(domain.CodeResultTooLarge, "too many active personal Skills for the dsh tool definition")
+					}
+				}
+			}
+			definitions = append(definitions, cloudDSHSkillReadDefinitionWithPersonal(hostAvailable, importedSkills))
 		}
 		if b.personalData != nil && cloudDSHPersonalContextEligible(details.Task) {
 			definitions = append(definitions, cloudDSHPersonalUpdateDefinition())
@@ -612,6 +640,9 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		}
 		if b.schedules != nil && cloudDSHScheduleContextEligible(details.Task) {
 			definitions = append(definitions, cloudDSHScheduleToolDefinitions()...)
+		}
+		if b.monitors != nil && cloudDSHPersonalContextEligible(details.Task) {
+			definitions = append(definitions, cloudDSHMonitorToolDefinitions()...)
 		}
 		attachments, err := b.currentTaskAttachments(ctx, details.Task)
 		if err != nil {
@@ -2288,6 +2319,9 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 			})
 		}
 		return b.executeGoalScheduleTool(ctx, claimed, call, recovering, checkpointOutput)
+	}
+	if cloudDSHMonitorToolName(call.Name) {
+		return b.executeMonitorTool(ctx, claimed, call, recovering, checkpointOutput)
 	}
 	if call.Name == cloudDSHTaskAttachmentReadToolName {
 		return b.executePlanStepRead(ctx, claimed, call, planStepMetadata, func() (AgentToolResult, error) {
@@ -4184,6 +4218,12 @@ func (b *CloudDSHToolBroker) pauseForApproval(ctx context.Context, current task.
 		if ok {
 			deferredToolName, deferredHash = activity.call.Name, activity.digest
 		}
+	} else if strings.HasPrefix(request.Call.Name, "morde_hub_command_") {
+		activity, ok := cloudDSHToolActivityFromContext(ctx)
+		if !ok || activity.call.CallID != request.Call.CallID || activity.call.Name != request.Call.Name || len(activity.digest) != sha256.Size {
+			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "Hub command approval has no exact DSH tool call")
+		}
+		deferredToolName, deferredHash = activity.call.Name, activity.digest
 	}
 	step.Status, step.Summary = task.StepWaitingUser, preparation.Approval.Content
 	if !strings.HasPrefix(step.Title, "Run cloud dsh MCP tool: ") {

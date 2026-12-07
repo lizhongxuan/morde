@@ -99,12 +99,20 @@ type cloudDSHScheduleListArguments struct {
 }
 
 type cloudDSHScheduleCreateArguments struct {
-	Title              string                    `json:"title"`
-	Objective          string                    `json:"objective"`
-	FileDeliveryIntent json.RawMessage           `json:"file_delivery_intent"`
-	Timing             schedule.Timing           `json:"timing"`
-	ResultDelivery     string                    `json:"result_delivery"`
-	Observation        *schedule.ObservationSpec `json:"observation"`
+	Title              string                             `json:"title"`
+	Objective          string                             `json:"objective"`
+	FileDeliveryIntent json.RawMessage                    `json:"file_delivery_intent"`
+	Timing             schedule.Timing                    `json:"timing"`
+	ResultDelivery     string                             `json:"result_delivery"`
+	Observation        *schedule.ObservationSpec          `json:"observation"`
+	Followup           *cloudDSHScheduleFollowupArguments `json:"followup"`
+}
+
+type cloudDSHScheduleFollowupArguments struct {
+	TaskID       string `json:"task_id"`
+	TaskRevision int64  `json:"task_revision"`
+	WaitSequence int64  `json:"wait_sequence"`
+	EventType    string `json:"event_type"`
 }
 
 type cloudDSHScheduleUpdateArguments struct {
@@ -148,7 +156,7 @@ func cloudDSHGoalToolDefinitions() []AgentToolDefinition {
 }
 
 func cloudDSHScheduleToolDefinitions() []AgentToolDefinition {
-	return []AgentToolDefinition{
+	definitions := []AgentToolDefinition{
 		cloudDSHScheduleTool(cloudDSHScheduleListToolName,
 			"List this user's schedules. Use status all to include enabled, disabled, and completed schedules.",
 			`{"type":"object","properties":{"status":{"type":"string","enum":["all","enabled","disabled","completed"]},"limit":{"type":"integer","minimum":1,"maximum":20},"cursor":{"type":"string","maxLength":1024}},"required":["status","limit","cursor"],"additionalProperties":false}`, identity.ScopeScheduleRead),
@@ -165,6 +173,55 @@ func cloudDSHScheduleToolDefinitions() []AgentToolDefinition {
 			"Read run history for a schedule owned by the current user.",
 			`{"type":"object","properties":{"schedule_id":{"type":"string","minLength":8,"maxLength":8},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","maxLength":1024}},"required":["schedule_id","limit","cursor"],"additionalProperties":false}`, identity.ScopeScheduleRead),
 	}
+	definitions[1] = cloudDSHAddScheduleFollowupArgument(definitions[1])
+	definitions[1].Description += " Use followup only when an authorized current-conversation Task is already waiting and its exact Task ID, revision, wait sequence, and allowed event type are known. A followup is one-time and only wakes that exact wait; never invent identifiers or combine it with current_chat delivery or observation."
+	return definitions
+}
+
+func cloudDSHAddScheduleFollowupArgument(definition AgentToolDefinition) AgentToolDefinition {
+	var schema map[string]json.RawMessage
+	if json.Unmarshal(definition.Parameters, &schema) != nil {
+		return definition
+	}
+	var properties map[string]json.RawMessage
+	if json.Unmarshal(schema["properties"], &properties) != nil {
+		return definition
+	}
+	followup, err := json.Marshal(map[string]any{
+		"type": []string{"object", "null"},
+		"properties": map[string]any{
+			"task_id":       map[string]any{"type": "string", "minLength": 8, "maxLength": 8},
+			"task_revision": map[string]any{"type": "integer", "minimum": 0},
+			"wait_sequence": map[string]any{"type": "integer", "minimum": 1},
+			"event_type":    map[string]any{"type": "string", "enum": []string{"connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed"}},
+		},
+		"required":             []string{"task_id", "task_revision", "wait_sequence", "event_type"},
+		"additionalProperties": false,
+	})
+	if err != nil {
+		return definition
+	}
+	properties["followup"] = followup
+	propertiesJSON, err := json.Marshal(properties)
+	if err != nil {
+		return definition
+	}
+	schema["properties"] = propertiesJSON
+	var required []string
+	if json.Unmarshal(schema["required"], &required) != nil {
+		return definition
+	}
+	required = append(required, "followup")
+	requiredJSON, err := json.Marshal(required)
+	if err != nil {
+		return definition
+	}
+	schema["required"] = requiredJSON
+	parameters, err := json.Marshal(schema)
+	if err == nil {
+		definition.Parameters = parameters
+	}
+	return definition
 }
 
 func cloudDSHGoalTool(name, description, schema string, scope identity.Scope) AgentToolDefinition {
@@ -268,7 +325,7 @@ func (b *CloudDSHToolBroker) executeGoalScheduleTool(ctx context.Context, claime
 		if !ok {
 			return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "schedule tools are unavailable for this Task")
 		}
-		result, stepTitle, err = b.executeScheduleServiceTool(ctx, current, call.Name, arguments, principal, mutationID)
+		result, stepTitle, err = b.executeScheduleServiceTool(ctx, current, call.Name, arguments, principal, mutationID, call.TaskFence)
 		if err != nil {
 			return AgentToolResult{}, err
 		}
@@ -479,7 +536,7 @@ func (b *CloudDSHToolBroker) executeGoalServiceTool(ctx context.Context, current
 }
 
 func (b *CloudDSHToolBroker) executeScheduleServiceTool(ctx context.Context, current task.Task, name string, raw json.RawMessage,
-	principal identity.Principal, idempotencyKey string) (any, string, error) {
+	principal identity.Principal, idempotencyKey string, taskFence *ModelTaskFence) (any, string, error) {
 	switch name {
 	case cloudDSHScheduleListToolName:
 		var args cloudDSHScheduleListArguments
@@ -512,12 +569,29 @@ func (b *CloudDSHToolBroker) executeScheduleServiceTool(ctx context.Context, cur
 		switch args.ResultDelivery {
 		case "", "isolated":
 		case "current_chat":
+			if args.Followup != nil {
+				return nil, "", domain.InvalidArgument("schedule.followup", "an exact-wait follow-up cannot also deliver to the current chat")
+			}
 			if !cloudDSHScheduleContextEligible(current) || !domain.ValidConversationID(current.ConversationID) {
 				return nil, "", domain.NewError(domain.CodeForbidden, "schedule result delivery requires the current private conversation")
 			}
 			originConversationID = current.ConversationID
 		default:
 			return nil, "", domain.InvalidArgument("schedule.result_delivery", "schedule result delivery must be isolated or current_chat")
+		}
+		var followup *schedule.FollowupSpec
+		if args.Followup != nil {
+			if args.Observation != nil || args.Timing.Kind != schedule.TimingOnce ||
+				!cloudDSHScheduleContextEligible(current) || !cloudDSHRootTaskFenceMatches(current, taskFence) ||
+				!domain.ValidConversationID(current.ConversationID) {
+				return nil, "", domain.NewError(domain.CodeForbidden, "schedule follow-up requires the current root private-conversation Task")
+			}
+			value := schedule.FollowupSpec{ConversationID: current.ConversationID, TaskID: args.Followup.TaskID,
+				TaskRevision: args.Followup.TaskRevision, WaitSequence: args.Followup.WaitSequence, EventType: args.Followup.EventType}
+			if err := value.Validate(); err != nil {
+				return nil, "", domain.InvalidArgument("schedule.followup", "exact Task wait target is invalid")
+			}
+			followup = &value
 		}
 		if args.Observation != nil && (originConversationID == "" || args.Timing.Kind != schedule.TimingWeekly || current.HostID == "") {
 			return nil, "", domain.InvalidArgument("schedule.observation", "a weekly change-only update requires the current private chat and an authorized host")
@@ -534,11 +608,18 @@ func (b *CloudDSHToolBroker) executeScheduleServiceTool(ctx context.Context, cur
 		if strings.TrimSpace(args.Title) != "" {
 			title = &args.Title
 		}
-		value, err := b.schedules.Create(ctx, principal, CreateScheduleCommand{
+		command := CreateScheduleCommand{
 			HostID: current.HostID, ModelID: current.ModelID, Title: title, Objective: args.Objective,
 			FileDeliveryIntent: fileDeliveryIntent, Timing: args.Timing, Budget: budget, MisfirePolicy: schedule.MisfireSkip,
 			OriginConversationID: originConversationID, Observation: args.Observation,
-		}, idempotencyKey)
+		}
+		var value schedule.Schedule
+		var err error
+		if followup == nil {
+			value, err = b.schedules.Create(ctx, principal, command, idempotencyKey)
+		} else {
+			value, err = b.schedules.CreateFollowup(ctx, principal, command, *followup, idempotencyKey)
+		}
 		if err != nil {
 			return nil, "", err
 		}
@@ -593,7 +674,7 @@ func (b *CloudDSHToolBroker) executeScheduleServiceTool(ctx context.Context, cur
 }
 
 func cloudDSHScheduleSummary(value schedule.Schedule) map[string]any {
-	return map[string]any{
+	result := map[string]any{
 		"id": value.ID, "version": value.Version, "status": value.Status,
 		"details_path": ScheduleDetailPath(value.ID),
 		"title":        cloudDSHClipText(value.Title, cloudDSHScheduleTextLimit),
@@ -605,6 +686,15 @@ func cloudDSHScheduleSummary(value schedule.Schedule) map[string]any {
 		"origin_result_delivery":      value.OriginConversationID != "",
 		"change_only_origin_delivery": value.OriginConversationID != "" && value.Observation != nil,
 	}
+	if value.Followup != nil {
+		followup := map[string]any{"enabled": value.Followup.Enabled}
+		if receipt := value.Followup.LastReceipt; receipt != nil {
+			followup["last_receipt_status"] = string(receipt.Status)
+			followup["last_failure_code"] = receipt.FailureCode
+		}
+		result["followup"] = followup
+	}
+	return result
 }
 
 // ScheduleDetailPath links to an authenticated Morde PC screen. The path

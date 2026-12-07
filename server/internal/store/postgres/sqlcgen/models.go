@@ -557,6 +557,18 @@ type ConversationResultBatch struct {
 	RetryAttempt         int64              `json:"retry_attempt"`
 }
 
+type ConversationResultReadReceipt struct {
+	ActorID         string             `json:"actor_id"`
+	OwnerID         string             `json:"owner_id"`
+	TaskID          string             `json:"task_id"`
+	ConversationID  string             `json:"conversation_id"`
+	TaskRevision    int64              `json:"task_revision"`
+	PublicationKind string             `json:"publication_kind"`
+	MessageID       string             `json:"message_id"`
+	ContentSha256   []byte             `json:"content_sha256"`
+	ReadAt          pgtype.Timestamptz `json:"read_at"`
+}
+
 type ConversationResultSource struct {
 	BatchMessageID       string             `json:"batch_message_id"`
 	OwnerID              string             `json:"owner_id"`
@@ -760,6 +772,7 @@ type EventTriggerDeliveryOutbox struct {
 	DispatchedAt      pgtype.Timestamptz `json:"dispatched_at"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	WebhookProtocol   string             `json:"webhook_protocol"`
 }
 
 type EventTriggerDeliveryQuotaGuard struct {
@@ -1352,6 +1365,31 @@ type Monitor struct {
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 }
 
+type MonitorActionOutbox struct {
+	ID                   string             `json:"id"`
+	MonitorID            string             `json:"monitor_id"`
+	OwnerID              string             `json:"owner_id"`
+	Generation           int64              `json:"generation"`
+	MonitorVersion       int64              `json:"monitor_version"`
+	AuthorizationVersion int64              `json:"authorization_version"`
+	ObservationLease     int64              `json:"observation_lease"`
+	ActionKind           string             `json:"action_kind"`
+	TargetTaskID         pgtype.Text        `json:"target_task_id"`
+	TargetTaskRevision   pgtype.Int8        `json:"target_task_revision"`
+	TargetWaitSequence   pgtype.Int8        `json:"target_wait_sequence"`
+	TargetEventType      pgtype.Text        `json:"target_event_type"`
+	ConfigDigest         []byte             `json:"config_digest"`
+	Status               string             `json:"status"`
+	Attempts             int32              `json:"attempts"`
+	NextAttemptAt        pgtype.Timestamptz `json:"next_attempt_at"`
+	ClaimOwner           pgtype.Text        `json:"claim_owner"`
+	ClaimVersion         int64              `json:"claim_version"`
+	ClaimExpiresAt       pgtype.Timestamptz `json:"claim_expires_at"`
+	LastErrorCode        pgtype.Text        `json:"last_error_code"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	CompletedAt          pgtype.Timestamptz `json:"completed_at"`
+}
+
 type MonitorObservation struct {
 	MonitorID    string             `json:"monitor_id"`
 	OwnerID      string             `json:"owner_id"`
@@ -1608,6 +1646,91 @@ type PersonalObject struct {
 	Body              []byte             `json:"body"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
+type PersonalSecret struct {
+	ID                       string             `json:"id"`
+	OwnerID                  string             `json:"owner_id"`
+	Name                     string             `json:"name"`
+	TargetKind               string             `json:"target_kind"`
+	TargetID                 string             `json:"target_id"`
+	Capability               string             `json:"capability"`
+	Purpose                  string             `json:"purpose"`
+	Version                  int64              `json:"version"`
+	SecretCiphertext         []byte             `json:"secret_ciphertext"`
+	FingerprintKeyCiphertext []byte             `json:"fingerprint_key_ciphertext"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+	RevokedAt                pgtype.Timestamptz `json:"revoked_at"`
+}
+
+type PersonalSecretEvent struct {
+	OwnerID        string             `json:"owner_id"`
+	IdempotencyKey string             `json:"idempotency_key"`
+	SecretID       string             `json:"secret_id"`
+	Action         string             `json:"action"`
+	Name           string             `json:"name"`
+	TargetKind     string             `json:"target_kind"`
+	TargetID       string             `json:"target_id"`
+	Capability     string             `json:"capability"`
+	Purpose        string             `json:"purpose"`
+	Version        int64              `json:"version"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
+type PersonalSecretMutation struct {
+	OwnerID            string             `json:"owner_id"`
+	IdempotencyKey     string             `json:"idempotency_key"`
+	SecretID           string             `json:"secret_id"`
+	MutationKind       string             `json:"mutation_kind"`
+	ExpectedVersion    int64              `json:"expected_version"`
+	ResultVersion      int64              `json:"result_version"`
+	RequestFingerprint []byte             `json:"request_fingerprint"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+}
+
+type PersonalSkill struct {
+	ServiceInstanceID pgtype.UUID        `json:"service_instance_id"`
+	OwnerID           string             `json:"owner_id"`
+	SkillID           string             `json:"skill_id"`
+	CurrentVersion    int64              `json:"current_version"`
+	Enabled           bool               `json:"enabled"`
+	Revision          int64              `json:"revision"`
+	Name              string             `json:"name"`
+	Description       string             `json:"description"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
+type PersonalSkillImportPreview struct {
+	ServiceInstanceID pgtype.UUID        `json:"service_instance_id"`
+	OwnerID           string             `json:"owner_id"`
+	PreviewID         string             `json:"preview_id"`
+	IdempotencyKey    string             `json:"idempotency_key"`
+	ManifestSha256    []byte             `json:"manifest_sha256"`
+	FileManifest      []byte             `json:"file_manifest"`
+	FileCount         int32              `json:"file_count"`
+	TotalBytes        int64              `json:"total_bytes"`
+	PackageCiphertext []byte             `json:"package_ciphertext"`
+	State             string             `json:"state"`
+	ExpiresAt         pgtype.Timestamptz `json:"expires_at"`
+	ConfirmKey        pgtype.Text        `json:"confirm_key"`
+	SkillID           pgtype.Text        `json:"skill_id"`
+	SkillVersion      pgtype.Int8        `json:"skill_version"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
+type PersonalSkillVersion struct {
+	ServiceInstanceID pgtype.UUID        `json:"service_instance_id"`
+	OwnerID           string             `json:"owner_id"`
+	SkillID           string             `json:"skill_id"`
+	Version           int64              `json:"version"`
+	ManifestSha256    []byte             `json:"manifest_sha256"`
+	PackageCiphertext []byte             `json:"package_ciphertext"`
+	Name              string             `json:"name"`
+	Description       string             `json:"description"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 }
 
 type Project struct {
@@ -2015,6 +2138,43 @@ type Schedule struct {
 	BudgetProtectionMaxActiveSeconds   pgtype.Int8        `json:"budget_protection_max_active_seconds"`
 	BudgetProtectionMaxToolCalls       pgtype.Int8        `json:"budget_protection_max_tool_calls"`
 	BudgetProtectionMaxModelTokens     pgtype.Int8        `json:"budget_protection_max_model_tokens"`
+}
+
+type ScheduleFollowup struct {
+	ScheduleID           string             `json:"schedule_id"`
+	OwnerID              string             `json:"owner_id"`
+	ConversationID       string             `json:"conversation_id"`
+	TaskID               string             `json:"task_id"`
+	TaskRevision         int64              `json:"task_revision"`
+	WaitSequence         int64              `json:"wait_sequence"`
+	EventType            string             `json:"event_type"`
+	AuthorizationVersion int64              `json:"authorization_version"`
+	Enabled              bool               `json:"enabled"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+}
+
+type ScheduleFollowupReceipt struct {
+	ID                         string             `json:"id"`
+	RunID                      string             `json:"run_id"`
+	ScheduleID                 string             `json:"schedule_id"`
+	OwnerID                    string             `json:"owner_id"`
+	OccurrenceKey              string             `json:"occurrence_key"`
+	ConversationID             string             `json:"conversation_id"`
+	TaskID                     string             `json:"task_id"`
+	TaskRevision               int64              `json:"task_revision"`
+	WaitSequence               int64              `json:"wait_sequence"`
+	EventType                  string             `json:"event_type"`
+	SourceAuthorizationVersion int64              `json:"source_authorization_version"`
+	Status                     string             `json:"status"`
+	Attempt                    int32              `json:"attempt"`
+	FailureCode                string             `json:"failure_code"`
+	NextAttemptAt              pgtype.Timestamptz `json:"next_attempt_at"`
+	LeaseOwner                 string             `json:"lease_owner"`
+	LeaseUntil                 pgtype.Timestamptz `json:"lease_until"`
+	CreatedAt                  pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                  pgtype.Timestamptz `json:"updated_at"`
+	DispatchedAt               pgtype.Timestamptz `json:"dispatched_at"`
 }
 
 type ScheduleOriginDeliveryReceipt struct {

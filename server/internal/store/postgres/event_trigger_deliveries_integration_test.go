@@ -234,6 +234,75 @@ EXISTS(SELECT 1 FROM event_trigger_delivery_outbox WHERE receipt_id=$1)`, receip
 	}
 }
 
+func TestPostgresGitHubRepositoryDispatchStoresProtocolAndKeepsFingerprintReview(t *testing.T) {
+	requireLocalEventTriggerTestDatabase(t)
+	store, pool := newTemporaryStore(t)
+	ctx := context.Background()
+	owner := createTestUser(t, store, 4, 20_000, 40_000)
+	conversationValue := createMainConversationForTest(t, store, owner.ID)
+	sealer, err := app.NewSealer(bytes.Repeat([]byte{0x67}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	triggerService, err := app.NewEventTriggerService(store, sealer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	principal := identity.Principal{
+		UserID: owner.ID, Role: owner.Role, Kind: identity.KindSession, TokenID: testSessionTokenID(owner.ID),
+	}
+	created, err := triggerService.Create(ctx, principal, app.CreateEventTriggerCommand{
+		IdempotencyKey: "o4234567", Name: "GitHub repository dispatch", TargetConversationID: conversationValue.ID,
+		EventTypes: []string{"repository_dispatch"}, Action: eventtrigger.ActionWakeWait, ActionEventType: "external_event",
+		Instruction: "Continue the matching Task wait",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := triggerService.SetEnabled(ctx, principal, created.Trigger.ID, true, app.EventTriggerRevisionCommand{ExpectedRevision: 1}); err != nil {
+		t.Fatal(err)
+	}
+	deliveryService, err := app.NewEventTriggerDeliveryService(store, sealer, app.DefaultEventTriggerDeliveryPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte(created.Secret)
+	body := []byte(`{"action":"ci-passed","client_payload":{"task_id":"q1234567","task_revision":6,"wait_sequence":3}}`)
+	now := time.Now().UTC()
+	makeCommand := func(deliveryID string) app.ReceiveEventTriggerDeliveryCommand {
+		t.Helper()
+		signature, signErr := app.SignGitHubWebhookPayload(secret, body)
+		if signErr != nil {
+			t.Fatal(signErr)
+		}
+		return app.ReceiveEventTriggerDeliveryCommand{
+			Protocol: eventtrigger.WebhookProtocolGitHub, EventType: "repository_dispatch", DeliveryID: deliveryID,
+			Signature: signature, Body: append([]byte(nil), body...), Now: now,
+		}
+	}
+	firstCommand := makeCommand("72d3162e-cc78-11e3-81ab-4c9367dc0958")
+	first, err := deliveryService.Accept(ctx, created.Trigger.ID, firstCommand)
+	if err != nil || first.Status != eventtrigger.DeliveryPending || first.Duplicate {
+		t.Fatalf("GitHub delivery receipt = %#v, %v", first, err)
+	}
+	second, err := deliveryService.Accept(ctx, created.Trigger.ID, makeCommand("72d3162e-cc78-11e3-81ab-4c9367dc0959"))
+	if err != nil || second.Status != eventtrigger.DeliveryPendingReview || second.Duplicate {
+		t.Fatalf("duplicate GitHub payload receipt = %#v, %v", second, err)
+	}
+	expectedHash := sha256.Sum256(body)
+	var protocol, status string
+	var payloadHash, payloadCipher []byte
+	if err := pool.QueryRow(ctx, `SELECT d.webhook_protocol,d.status,i.payload_sha256,d.payload_ciphertext
+FROM event_trigger_delivery_outbox d JOIN event_trigger_delivery_identities i USING (receipt_id)
+WHERE d.receipt_id=$1`, first.ReceiptID).Scan(&protocol, &status, &payloadHash, &payloadCipher); err != nil {
+		t.Fatal(err)
+	}
+	if protocol != string(eventtrigger.WebhookProtocolGitHub) || status != string(eventtrigger.DeliveryPending) ||
+		!bytes.Equal(payloadHash, expectedHash[:]) || bytes.Contains(payloadCipher, body) {
+		t.Fatalf("GitHub protocol/fingerprint/encryption mismatch: protocol=%q status=%q hash=%x cipher_bytes=%d", protocol, status, payloadHash, len(payloadCipher))
+	}
+}
+
 func requireLocalEventTriggerTestDatabase(t *testing.T) {
 	t.Helper()
 	dsn := strings.TrimSpace(os.Getenv("CH_TEST_DATABASE_URL"))

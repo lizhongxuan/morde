@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -4667,6 +4668,22 @@ WHERE id=$3 AND task_id=$4 AND conversation_id=$5 AND owner_id=$6 AND actor_id=$
 				if _, err := tx.Exec(ctx, `UPDATE task_assistant_message_snapshots SET task_revision=$2,result_event_sequence=$3
 WHERE task_id=$1 AND message_id=$4 AND status='completed'`, progress.TaskID, taskRevision, sequence, messageID); err != nil {
 					return fmt.Errorf("record completed assistant result evidence: %w", err)
+				}
+				if reviewableResult {
+					publication, err := claimTaskOutcomePublicationSlotInTx(ctx, tx, current.OwnerID, current.ID,
+						taskRevision, taskOutcomePublicationFinal, "task_result_event", strconv.FormatInt(sequence, 10), messageID, messageContent)
+					if err != nil {
+						return err
+					}
+					switch publication.Disposition {
+					case taskOutcomePublicationClaimed:
+					case taskOutcomePublicationReplay:
+						if publication.MessageID != messageID {
+							return domain.NewError(domain.CodeIdempotencyConflict, "Task result publication replay changed its message anchor")
+						}
+					default:
+						return domain.NewError(domain.CodeConflict, "Task result publication slot is owned by another outcome")
+					}
 				}
 				if err := recordAccountObjectChanges(ctx, tx,
 					accountObjectChange{OwnerID: current.OwnerID, ObjectType: "conversation", ObjectID: current.ConversationID, Operation: "upsert"},

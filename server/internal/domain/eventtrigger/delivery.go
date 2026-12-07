@@ -10,6 +10,31 @@ import (
 
 type DeliveryStatus string
 
+// WebhookProtocol identifies the signing and payload contract used at intake.
+// Empty values from pre-protocol callers are treated as the generic Morde contract.
+type WebhookProtocol string
+
+const (
+	WebhookProtocolGeneric WebhookProtocol = "generic"
+	WebhookProtocolGitHub  WebhookProtocol = "github"
+)
+
+func (protocol WebhookProtocol) Normalize() WebhookProtocol {
+	if protocol == "" {
+		return WebhookProtocolGeneric
+	}
+	return protocol
+}
+
+func (protocol WebhookProtocol) Valid() bool {
+	switch protocol.Normalize() {
+	case WebhookProtocolGeneric, WebhookProtocolGitHub:
+		return true
+	default:
+		return false
+	}
+}
+
 const (
 	DeliveryPending       DeliveryStatus = "pending"
 	DeliveryIgnored       DeliveryStatus = "ignored"
@@ -43,6 +68,7 @@ type Delivery struct {
 	ReceiptID          string
 	OwnerID            string
 	TriggerID          ID
+	Protocol           WebhookProtocol
 	ExternalDeliveryID string
 	PayloadSHA256      []byte
 	TriggerRevision    int64
@@ -64,7 +90,7 @@ type Delivery struct {
 
 func (value Delivery) Validate() error {
 	if !domain.ValidOperationID(value.ReceiptID) || !domain.ValidUserID(value.OwnerID) || !ValidID(string(value.TriggerID)) ||
-		!ValidExternalDeliveryID(value.ExternalDeliveryID) || len(value.PayloadSHA256) != 32 ||
+		!value.Protocol.Valid() || !ValidExternalDeliveryID(value.ExternalDeliveryID) || len(value.PayloadSHA256) != 32 ||
 		value.TriggerRevision < 1 || value.SecretVersion < 1 || !eventTypePattern.MatchString(value.EventType) ||
 		!value.Status.Valid() || value.Attempts < 0 || value.LeaseVersion < 0 ||
 		(value.ErrorCode != "" && !deliveryErrorCodePattern.MatchString(value.ErrorCode)) {

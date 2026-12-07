@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -340,6 +341,51 @@ func newCloudDSHHubBroker(t *testing.T, fixture *runtimeToolExecutorFixture, hub
 	return broker, store, value
 }
 
+func cloudDSHHubTaskFence(value task.Task) *ModelTaskFence {
+	return &ModelTaskFence{TaskID: value.ID, OwnerID: value.OwnerID, InitiatorID: value.InitiatorID,
+		TaskRevision: *value.CurrentRevision, LeaseOwner: value.Lease.Owner, LeaseVersion: value.Lease.Version,
+		AgentInstanceID: value.AgentInstanceID, AgentGeneration: value.AgentGeneration,
+		AgentSessionID: value.AgentSessionID, AgentRootSessionID: value.AgentSessionID,
+		AuthorizationVersion: value.Authorization.Version}
+}
+
+func runHubCommandWithInfo(t *testing.T, broker *CloudDSHToolBroker, target *hubTestPeer, current task.Task,
+	call ModelToolCall, grantVersion int64) AgentToolResult {
+	t.Helper()
+	call.TaskFence = cloudDSHHubTaskFence(current)
+	resultCh := make(chan AgentToolResult, 1)
+	errorCh := make(chan error, 1)
+	go func() {
+		result, err := broker.Execute(context.Background(), current, call)
+		resultCh <- result
+		errorCh <- err
+	}()
+	answerHubTaskInfo(t, target, []string{hub.ActionInfo, hub.ActionCommand}, grantVersion)
+	result := <-resultCh
+	if err := <-errorCh; err != nil {
+		t.Fatalf("Hub command execution error = %v", err)
+	}
+	return result
+}
+
+func configureCloudDSHHubCommandTask(fixture *runtimeToolExecutorFixture, store *cloudDSHHubTaskStore, current *task.Task) {
+	current.AgentInstanceID, current.AgentGeneration, current.AgentSessionID = "agent-hub-test", 1, "session-hub-test"
+	store.details.Task = *current
+	fixture.store.details.Task = *current
+	fixture.fences.fence = AgentHostFence{RuntimeGeneration: 1, RuntimeInstanceID: "runtime-instance-1", AIAllowed: true}
+}
+
+func approveHubTaskRequest(t *testing.T, store *cloudDSHHubTaskStore) {
+	t.Helper()
+	if store.details.PendingRequest == nil {
+		t.Fatal("Hub command did not create a pending approval")
+	}
+	respondedAt := time.Now().UTC()
+	store.details.PendingRequest.Status = task.PendingRequestApproved
+	store.details.PendingRequest.Decision = task.PendingDecisionApprove
+	store.details.PendingRequest.RespondedAt = &respondedAt
+}
+
 func TestCloudDSHHubHostlessTaskOnlyAllowsFileFetch(t *testing.T) {
 	fixture := newRuntimeToolExecutorFixture(t, nil)
 	hubService, _ := newHubFixture(t)
@@ -441,6 +487,7 @@ func TestCloudDSHHubActionScopeHidesAndBlocksCommand(t *testing.T) {
 	claimed.Authorization.Scopes = []string{string(identity.ScopeComputerObserve), string(identity.ScopeTaskRead)}
 	fixture.store.details.Task.Authorization = claimed.Authorization
 	fixture.executor.authorizer.(*cloudDSHHubTaskAuthorizer).authorization = claimed.Authorization
+	configureCloudDSHHubCommandTask(fixture, store, &claimed)
 
 	definitions := make(chan []AgentToolDefinition, 1)
 	errors := make(chan error, 1)
@@ -483,6 +530,7 @@ func TestCloudDSHHubAuthorizedCommandUsesTaskFence(t *testing.T) {
 	}
 	fixture.store.details.Task.Authorization = claimed.Authorization
 	fixture.executor.authorizer.(*cloudDSHHubTaskAuthorizer).authorization = claimed.Authorization
+	configureCloudDSHHubCommandTask(fixture, store, &claimed)
 
 	definitions := make(chan []AgentToolDefinition, 1)
 	definitionErrors := make(chan error, 1)
@@ -506,6 +554,31 @@ func TestCloudDSHHubAuthorizedCommandUsesTaskFence(t *testing.T) {
 	}
 
 	call := ModelToolCall{CallID: "call-authorized-command", Name: toolName, Arguments: `{"command":"printf ok","timeout_ms":1000}`}
+	pending := runHubCommandWithInfo(t, broker, target, claimed, call, 5)
+	if pending.Status != AgentToolNeedsUser || pending.DeferredGate == nil || len(store.operations) != 0 {
+		t.Fatalf("first Hub command call = %#v, operations=%#v; want approval without operation dispatch", pending, store.operations)
+	}
+	approval := store.details.PendingRequest
+	if approval == nil || approval.Status != task.PendingRequestPending || approval.TaskRevision == nil ||
+		*approval.TaskRevision != *claimed.CurrentRevision || !strings.Contains(approval.Object, "i7654321") ||
+		!strings.Contains(approval.Content, "Action: run one shell command") || strings.Contains(approval.Content, "printf ok") ||
+		!strings.Contains(approval.Content, "target grant v5") {
+		t.Fatalf("Hub command approval card does not bind/show the target and action safely: %#v", approval)
+	}
+	if frame := target.maybeNext(); frame != nil {
+		t.Fatalf("pending Hub command reached the target: %#v", frame)
+	}
+	call.TaskFence = cloudDSHHubTaskFence(claimed)
+	replayedPending, err := broker.Execute(context.Background(), claimed, call)
+	if err != nil || replayedPending.Status != AgentToolNeedsUser || replayedPending.DeferredGate == nil ||
+		replayedPending.DeferredGate.RequestID != approval.ID || replayedPending.DeferredGate.RequestVersion != approval.Version ||
+		store.details.PendingRequest.ID != approval.ID || store.details.PendingRequest.Version != approval.Version {
+		t.Fatalf("pending approval replay = %#v, pending=%#v, err=%v", replayedPending, store.details.PendingRequest, err)
+	}
+	if frame := target.maybeNext(); frame != nil {
+		t.Fatalf("pending approval replay reached the target: %#v", frame)
+	}
+	approveHubTaskRequest(t, store)
 	resultCh := make(chan AgentToolResult, 1)
 	errorCh := make(chan error, 1)
 	go func() {
@@ -526,14 +599,218 @@ func TestCloudDSHHubAuthorizedCommandUsesTaskFence(t *testing.T) {
 		t.Fatalf("command arguments = %#v", action["args"])
 	}
 	target.push(t, map[string]any{"type": "result", "id": action["id"], "ok": true,
-		"body": map[string]any{"exit_code": 0, "stdout": "ok", "stderr": "", "timed_out": false, "stopped": false, "target_grant_version": 5}})
+		"body": map[string]any{"exit_code": 0, "stdout": "secret-token-value", "stderr": "password=hunter2", "timed_out": false, "stopped": false, "target_grant_version": 5}})
 	result := <-resultCh
-	if err := <-errorCh; err != nil || result.Status != AgentToolSucceeded {
+	if err := <-errorCh; err != nil || result.Status != AgentToolSucceeded ||
+		strings.Contains(result.Output, "secret-token-value") || strings.Contains(result.Output, "hunter2") {
 		t.Fatalf("authorized command result = %#v, err=%v", result, err)
+	}
+	var safeCommandOutput map[string]any
+	if err := json.Unmarshal([]byte(result.Output), &safeCommandOutput); err != nil || safeCommandOutput["output_redacted"] != true ||
+		safeCommandOutput["stdout_bytes"] != float64(len("secret-token-value")) {
+		t.Fatalf("Hub command tool output was not safely redacted: %s, err=%v", result.Output, err)
 	}
 	operation, err := store.GetTaskHubOperation(context.Background(), claimed.OwnerID, claimed.ID, agentOperationKey(call.CallID))
 	if err != nil || operation.Status != task.OperationSucceeded || len(operation.ResultHash) != 32 {
 		t.Fatalf("authorized command operation = %#v, err=%v", operation, err)
+	}
+	replayed, err := broker.Reconcile(context.Background(), claimed, call, &result.Output)
+	if err != nil || replayed.Status != AgentToolSucceeded || replayed.Output != result.Output || len(store.operations) != 1 {
+		t.Fatalf("approved Hub command replay = %#v, err=%v, operations=%d", replayed, err, len(store.operations))
+	}
+}
+
+func TestCloudDSHHubCommandRejectAndExpireNeverDispatch(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status task.PendingRequestStatus
+	}{
+		{name: "rejected", status: task.PendingRequestRejected},
+		{name: "expired", status: task.PendingRequestExpired},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newRuntimeToolExecutorFixture(t, nil)
+			hubService, _ := newHubFixture(t)
+			target := connectHubTestPeer(t, hubService, "u1234567", "i7654321")
+			_ = target.next(t, "devices")
+			broker, store, claimed := newCloudDSHHubBroker(t, fixture, hubService)
+			configureCloudDSHHubCommandTask(fixture, store, &claimed)
+			call := ModelToolCall{CallID: "call-hub-command-" + test.name,
+				Name:      hubTaskToolName("morde_hub_command", "i7654321", 5),
+				Arguments: `{"command":"printf secret","timeout_ms":1000}`}
+			call.TaskFence = cloudDSHHubTaskFence(claimed)
+			pending := runHubCommandWithInfo(t, broker, target, claimed, call, 5)
+			if pending.Status != AgentToolNeedsUser || len(store.operations) != 0 {
+				t.Fatalf("initial command result = %#v, operations=%d", pending, len(store.operations))
+			}
+			approval := store.details.PendingRequest
+			respondedAt := time.Now().UTC()
+			approval.Status, approval.Decision, approval.RespondedAt = test.status, task.PendingDecisionReject, &respondedAt
+			if test.status == task.PendingRequestExpired {
+				expiresAt := respondedAt.Add(-time.Second)
+				approval.ExpiresAt = &expiresAt
+			}
+			result, err := broker.Execute(context.Background(), claimed, call)
+			if err != nil || result.Status != AgentToolFailed || len(store.operations) != 0 {
+				t.Fatalf("%s command result = %#v, operations=%#v, err=%v", test.name, result, store.operations, err)
+			}
+			if test.status == task.PendingRequestExpired && !strings.Contains(result.Output, "expired") {
+				t.Fatalf("expired command result = %q", result.Output)
+			}
+			if frame := target.maybeNext(); frame != nil {
+				t.Fatalf("%s command reached the target: %#v", test.name, frame)
+			}
+		})
+	}
+}
+
+func TestCloudDSHHubCommandStaleApprovalCannotDispatch(t *testing.T) {
+	fixture := newRuntimeToolExecutorFixture(t, nil)
+	hubService, _ := newHubFixture(t)
+	target := connectHubTestPeer(t, hubService, "u1234567", "i7654321")
+	_ = target.next(t, "devices")
+	broker, store, claimed := newCloudDSHHubBroker(t, fixture, hubService)
+	configureCloudDSHHubCommandTask(fixture, store, &claimed)
+	call := ModelToolCall{CallID: "call-hub-command-stale", Name: hubTaskToolName("morde_hub_command", "i7654321", 5),
+		Arguments: `{"command":"printf original","timeout_ms":1000}`}
+	call.TaskFence = cloudDSHHubTaskFence(claimed)
+	pending := runHubCommandWithInfo(t, broker, target, claimed, call, 5)
+	if pending.Status != AgentToolNeedsUser {
+		t.Fatalf("initial command result = %#v", pending)
+	}
+	approveHubTaskRequest(t, store)
+	call.Arguments = `{"command":"printf changed","timeout_ms":1000}`
+	result, err := broker.Execute(context.Background(), claimed, call)
+	if err != nil || result.Status != AgentToolFailed || !strings.Contains(result.Output, "no longer matches") || len(store.operations) != 0 {
+		t.Fatalf("stale command approval result = %#v, operations=%#v, err=%v", result, store.operations, err)
+	}
+	if frame := target.maybeNext(); frame != nil {
+		t.Fatalf("stale approved command reached the target: %#v", frame)
+	}
+}
+
+func TestCloudDSHHubCommandTaskRevisionChangeInvalidatesApproval(t *testing.T) {
+	fixture := newRuntimeToolExecutorFixture(t, nil)
+	hubService, _ := newHubFixture(t)
+	target := connectHubTestPeer(t, hubService, "u1234567", "i7654321")
+	_ = target.next(t, "devices")
+	broker, store, claimed := newCloudDSHHubBroker(t, fixture, hubService)
+	configureCloudDSHHubCommandTask(fixture, store, &claimed)
+	call := ModelToolCall{CallID: "call-hub-command-stale-revision", Name: hubTaskToolName("morde_hub_command", "i7654321", 5),
+		Arguments: `{"command":"printf original","timeout_ms":1000}`}
+	call.TaskFence = cloudDSHHubTaskFence(claimed)
+	pending := runHubCommandWithInfo(t, broker, target, claimed, call, 5)
+	if pending.Status != AgentToolNeedsUser {
+		t.Fatalf("initial command result = %#v", pending)
+	}
+	approveHubTaskRequest(t, store)
+	revised := int64(1)
+	store.details.Task.CurrentRevision, store.details.Task.DesiredRevision = &revised, &revised
+	call.TaskFence.TaskRevision = revised
+	result, err := broker.Execute(context.Background(), claimed, call)
+	if err != nil || result.Status != AgentToolFailed || !strings.Contains(result.Output, "no longer matches") || len(store.operations) != 0 {
+		t.Fatalf("stale Task revision approval result = %#v, operations=%#v, err=%v", result, store.operations, err)
+	}
+	if frame := target.maybeNext(); frame != nil {
+		t.Fatalf("command with stale Task revision reached the target: %#v", frame)
+	}
+}
+
+func TestCloudDSHHubCommandHostFenceChangeInvalidatesApproval(t *testing.T) {
+	fixture := newRuntimeToolExecutorFixture(t, nil)
+	hubService, _ := newHubFixture(t)
+	target := connectHubTestPeer(t, hubService, "u1234567", "i7654321")
+	_ = target.next(t, "devices")
+	broker, store, claimed := newCloudDSHHubBroker(t, fixture, hubService)
+	configureCloudDSHHubCommandTask(fixture, store, &claimed)
+	call := ModelToolCall{CallID: "call-hub-command-stale-host-fence", Name: hubTaskToolName("morde_hub_command", "i7654321", 5),
+		Arguments: `{"command":"printf original","timeout_ms":1000}`}
+	call.TaskFence = cloudDSHHubTaskFence(claimed)
+	pending := runHubCommandWithInfo(t, broker, target, claimed, call, 5)
+	if pending.Status != AgentToolNeedsUser {
+		t.Fatalf("initial command result = %#v", pending)
+	}
+	approveHubTaskRequest(t, store)
+	fixture.fences.fence.RuntimeGeneration++
+	result, err := broker.Execute(context.Background(), claimed, call)
+	if err != nil || result.Status != AgentToolFailed || !strings.Contains(result.Output, "no longer matches") || len(store.operations) != 0 {
+		t.Fatalf("stale Host fence approval result = %#v, operations=%#v, err=%v", result, store.operations, err)
+	}
+	if frame := target.maybeNext(); frame != nil {
+		t.Fatalf("command with stale Host fence reached the target: %#v", frame)
+	}
+}
+
+func TestCloudDSHHubCommandGrantChangeAfterApprovalDoesNotSwitchTarget(t *testing.T) {
+	fixture := newRuntimeToolExecutorFixture(t, nil)
+	hubService, _ := newHubFixture(t)
+	target := connectHubTestPeer(t, hubService, "u1234567", "i7654321")
+	_ = target.next(t, "devices")
+	broker, store, claimed := newCloudDSHHubBroker(t, fixture, hubService)
+	configureCloudDSHHubCommandTask(fixture, store, &claimed)
+	call := ModelToolCall{CallID: "call-hub-command-stale-grant", Name: hubTaskToolName("morde_hub_command", "i7654321", 5),
+		Arguments: `{"command":"printf original","timeout_ms":1000}`}
+	call.TaskFence = cloudDSHHubTaskFence(claimed)
+	pending := runHubCommandWithInfo(t, broker, target, claimed, call, 5)
+	if pending.Status != AgentToolNeedsUser {
+		t.Fatalf("initial command result = %#v", pending)
+	}
+	approveHubTaskRequest(t, store)
+	resultCh := make(chan AgentToolResult, 1)
+	errorCh := make(chan error, 1)
+	go func() {
+		value, err := broker.Execute(context.Background(), claimed, call)
+		resultCh <- value
+		errorCh <- err
+	}()
+	answerHubTaskInfo(t, target, []string{hub.ActionInfo, hub.ActionCommand}, int64(6))
+	result := <-resultCh
+	if err := <-errorCh; err != nil || result.Status != AgentToolNeedsUser || result.WaitingReason != "hub_target_authorization_changed" || len(store.operations) != 0 {
+		t.Fatalf("stale target grant result = %#v, operations=%#v, err=%v", result, store.operations, err)
+	}
+	if frame := target.maybeNext(); frame != nil {
+		t.Fatalf("command with stale target grant reached the target: %#v", frame)
+	}
+}
+
+func TestCloudDSHHubApprovedUnknownCommandIsNotRedelivered(t *testing.T) {
+	fixture := newRuntimeToolExecutorFixture(t, nil)
+	hubService, _ := newHubFixture(t)
+	target := connectHubTestPeer(t, hubService, "u1234567", "i7654321")
+	_ = target.next(t, "devices")
+	broker, store, claimed := newCloudDSHHubBroker(t, fixture, hubService)
+	configureCloudDSHHubCommandTask(fixture, store, &claimed)
+	call := ModelToolCall{CallID: "call-hub-command-unknown", Name: hubTaskToolName("morde_hub_command", "i7654321", 5),
+		Arguments: `{"command":"printf maybe-ran","timeout_ms":1000}`}
+	call.TaskFence = cloudDSHHubTaskFence(claimed)
+	pending := runHubCommandWithInfo(t, broker, target, claimed, call, 5)
+	if pending.Status != AgentToolNeedsUser {
+		t.Fatalf("initial command result = %#v", pending)
+	}
+	approveHubTaskRequest(t, store)
+	activity := withCloudDSHToolActivity(context.Background(), claimed, call, nil)
+	callActivity, ok := cloudDSHToolActivityFromContext(activity)
+	if !ok {
+		t.Fatal("test DSH activity fence is invalid")
+	}
+	args, err := hubTaskActionArguments(call.Arguments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestHash, err := hubTaskCommandApprovalHash(claimed, callActivity, "i7654321", 5, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := agentOperationKey(call.CallID)
+	store.operations[key] = TaskHubOperation{OwnerID: claimed.OwnerID, TaskID: claimed.ID, Key: key, ToolName: call.Name,
+		TargetInstallationID: "i7654321", Action: hub.ActionCommand, TaskAuthorizationVersion: claimed.Authorization.Version,
+		TargetGrantVersion: 5, LeaseVersion: claimed.Lease.Version, RequestHash: requestHash[:], Status: task.OperationUnknown}
+	result, err := broker.Execute(context.Background(), claimed, call)
+	if err != nil || result.Status != AgentToolUnknown || store.operations[key].Status != task.OperationUnknown {
+		t.Fatalf("unknown command recovery = %#v, operation=%#v, err=%v", result, store.operations[key], err)
+	}
+	if frame := target.maybeNext(); frame != nil {
+		t.Fatalf("unknown command was redelivered to the target: %#v", frame)
 	}
 }
 
@@ -543,6 +820,7 @@ func TestCloudDSHHubCommandPersistsPlanStepIdentity(t *testing.T) {
 	target := connectHubTestPeer(t, hubService, "u1234567", "i7654321")
 	_ = target.next(t, "devices")
 	broker, store, claimed := newCloudDSHHubBroker(t, fixture, hubService)
+	configureCloudDSHHubCommandTask(fixture, store, &claimed)
 	claimed.AgentInstanceID, claimed.AgentGeneration, claimed.AgentSessionID = "agent-plan-hub", 1, "session-plan-hub"
 	fixture.store.details.Task = claimed
 	fixture.store.details.Plan = &task.Plan{TaskRevision: *claimed.CurrentRevision, Revision: 1, Goal: "Run the command",
@@ -557,6 +835,12 @@ func TestCloudDSHHubCommandPersistsPlanStepIdentity(t *testing.T) {
 			LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version, AgentInstanceID: claimed.AgentInstanceID,
 			AgentGeneration: claimed.AgentGeneration, AgentSessionID: claimed.AgentSessionID,
 			AuthorizationVersion: claimed.Authorization.Version}}
+	pending := runHubCommandWithInfo(t, broker, target, claimed, call, 5)
+	if pending.Status != AgentToolNeedsUser || pending.DeferredGate == nil || len(store.operations) != 0 {
+		t.Fatalf("planned Hub command call = %#v, operations=%#v; want approval before dispatch", pending, store.operations)
+	}
+	approveHubTaskRequest(t, store)
+	call.TaskFence = cloudDSHHubTaskFence(claimed)
 	ctx := withCloudDSHToolActivity(context.Background(), claimed, call, nil)
 	resultCh := make(chan AgentToolResult, 1)
 	errorCh := make(chan error, 1)

@@ -3,6 +3,8 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"strconv"
 	"testing"
@@ -75,6 +77,44 @@ func TestEventTriggerDeliveryFilteredEventAndInvalidSignature(t *testing.T) {
 	}
 	if store.accepts != acceptedBefore {
 		t.Fatal("invalid signature reached the receipt store")
+	}
+}
+
+func TestEventTriggerDeliveryGitHubUsesDisplayedSecretAndStoresProtocol(t *testing.T) {
+	now := time.Date(2026, 12, 7, 8, 9, 10, 0, time.UTC)
+	store, _, service, rawSecret := newFakeEventTriggerDeliveryService(t, now)
+	store.trigger.Config.EventTypes = []string{"build.completed", "repository_dispatch"}
+	body := []byte(`{"action":"wake-task","client_payload":{"task_id":"q1234567","task_revision":4,"wait_sequence":2}}`)
+	deliveryID := "72d3162e-cc78-11e3-81ab-4c9367dc0958"
+	textSecret := base64.RawURLEncoding.EncodeToString(rawSecret)
+	signature, err := SignGitHubWebhookPayload([]byte(textSecret), body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := ReceiveEventTriggerDeliveryCommand{
+		Protocol: eventtrigger.WebhookProtocolGitHub, EventType: "repository_dispatch", DeliveryID: deliveryID,
+		Signature: signature, Body: body, Now: now,
+	}
+	receipt, err := service.Accept(context.Background(), string(store.trigger.Config.ID), command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := store.records[deliveryID]
+	expectedDigest := sha256.Sum256(body)
+	if receipt.Status != eventtrigger.DeliveryPending || record.Delivery.Protocol != eventtrigger.WebhookProtocolGitHub ||
+		!bytes.Equal(record.Delivery.PayloadSHA256, expectedDigest[:]) {
+		t.Fatalf("GitHub delivery receipt/record = %#v / %#v", receipt, record.Delivery)
+	}
+
+	wrongKeySignature, err := SignGitHubWebhookPayload(rawSecret, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongKey := command
+	wrongKey.DeliveryID = "72d3162e-cc78-11e3-81ab-4c9367dc0959"
+	wrongKey.Signature = wrongKeySignature
+	if _, err := service.Accept(context.Background(), string(store.trigger.Config.ID), wrongKey); !hasSignatureErrorCode(err, EventTriggerWebhookSignatureMismatch) {
+		t.Fatalf("raw secret bytes accepted instead of displayed GitHub key: %v", err)
 	}
 }
 

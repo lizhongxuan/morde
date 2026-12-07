@@ -5370,7 +5370,7 @@ paths:
       tags: [Portal]
       operationId: receiveEventTriggerWebhook
       summary: Accept a signed external event into the durable delivery queue
-      description: Public webhook endpoint. It requires HTTPS at a trusted edge, a stable delivery ID, and an HMAC over the exact raw JSON body. The top-level event_type is read from that signed body. A 202 confirms durable receipt only; it does not confirm Task or message completion. No Portal session or forwarded client identity is trusted.
+      description: Public webhook endpoint. It requires HTTPS at a trusted edge and exactly one complete signature header group. The generic Morde group signs a timestamp, delivery ID, and exact raw JSON body; its top-level event_type is read from the signed body. The GitHub group verifies X-Hub-Signature-256 over the exact raw JSON body and reads the provider event from X-GitHub-Event and the stable identity from X-GitHub-Delivery. For GitHub repository_dispatch wake_wait, client_payload must contain task_id, task_revision, and wait_sequence for an existing Task wait; the configured action_event_type remains the internal wait event. Use the one-time base64url secret exactly as displayed as GitHub's UTF-8 secret. GitHub application/x-www-form-urlencoded bodies are not accepted. A 202 confirms durable receipt only; it does not confirm Task or message completion. No Portal session or forwarded client identity is trusted.
       security: []
       parameters:
         - name: trigger_id
@@ -5379,15 +5379,30 @@ paths:
           schema: { type: string, pattern: '^e[a-z0-9]{7}$' }
         - name: X-Morde-Webhook-Timestamp
           in: header
-          required: true
+          required: false
           schema: { type: string, pattern: '^[0-9]{1,19}$' }
         - name: X-Morde-Webhook-Delivery-ID
           in: header
-          required: true
+          required: false
           schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' }
         - name: X-Morde-Webhook-Signature
           in: header
-          required: true
+          required: false
+          schema: { type: string, pattern: '^sha256=[a-f0-9]{64}$' }
+        - name: X-GitHub-Delivery
+          in: header
+          required: false
+          description: Required with X-GitHub-Event and X-Hub-Signature-256 for GitHub protocol requests.
+          schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' }
+        - name: X-GitHub-Event
+          in: header
+          required: false
+          description: Required with X-GitHub-Delivery and X-Hub-Signature-256 for GitHub protocol requests. GitHub wake_wait currently supports repository_dispatch.
+          schema: { type: string, minLength: 1, maxLength: 96, pattern: '^[a-z][a-z0-9_.:-]*$' }
+        - name: X-Hub-Signature-256
+          in: header
+          required: false
+          description: GitHub HMAC-SHA256 signature of the exact raw request body; required with X-GitHub-Delivery and X-GitHub-Event.
           schema: { type: string, pattern: '^sha256=[a-f0-9]{64}$' }
       requestBody:
         required: true
@@ -5584,6 +5599,214 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/skill-imports/preview:
+    post:
+      tags: [Portal]
+      operationId: previewPersonalSkillImport
+      summary: Preview an owner-scoped skill import from personal attachments
+      description: Reads only the current user's committed attachments. The response contains normalized paths, sizes and hashes, never file contents. The encrypted preview expires after a short interval and is bound to its idempotency key.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SkillImportPreviewRequest' }
+      responses:
+        '200':
+          description: Bounded file metadata for user review
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SkillImportPreview' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/RequestTooLarge' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/skill-imports:
+    post:
+      tags: [Portal]
+      operationId: confirmPersonalSkillImport
+      summary: Confirm a reviewed personal skill import
+      description: Confirms the exact preview digest and stores one immutable, owner-scoped skill version. Imported skills start disabled. Exact retries return metadata only.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SkillImportConfirmRequest' }
+      responses:
+        '200':
+          description: Imported skill metadata
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalSkill' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/skills:
+    get:
+      tags: [Portal]
+      operationId: listPersonalSkills
+      summary: List the current user's imported skills
+      description: Returns version and enablement metadata only. Skill contents are not returned by this route.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      responses:
+        '200':
+          description: Owner-scoped skill metadata
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/PersonalSkill' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/skills/{id}/actions:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^si_[a-z0-9]{7}$' }
+    post:
+      tags: [Portal]
+      operationId: setPersonalSkillEnabled
+      summary: Enable or disable an imported skill using its expected revision
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PersonalSkillActionRequest' }
+      responses:
+        '200':
+          description: Updated skill metadata
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalSkill' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/vault/secrets:
+    get:
+      tags: [Portal]
+      operationId: listPersonalVaultSecrets
+      summary: List the current user's secret metadata
+      description: Lists name, scope, version and status only. Secret values and ciphertext are never returned.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      responses:
+        '200':
+          description: Owner-scoped secret metadata
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/VaultSecretMetadata' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Portal]
+      operationId: createPersonalVaultSecret
+      summary: Create an encrypted owner-scoped secret
+      description: Stores the value encrypted and bound to its declared target scope. The response contains metadata only. Secret use is restricted to registered target scopes and is not exposed through this management API.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateVaultSecretRequest' }
+      responses:
+        '200':
+          description: Secret metadata without the submitted value
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VaultSecretMutationResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/vault/secrets/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^v[a-z0-9]{7}$' }
+    put:
+      tags: [Portal]
+      operationId: rotatePersonalVaultSecret
+      summary: Rotate an encrypted secret using its expected version
+      description: Replaces the encrypted value and advances the version. The response contains metadata only.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RotateVaultSecretRequest' }
+      responses:
+        '200':
+          description: Updated secret metadata without secret material
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VaultSecretMutationResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Portal]
+      operationId: revokePersonalVaultSecret
+      summary: Revoke an owner-scoped secret using its expected version
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RevokeVaultSecretRequest' }
+      responses:
+        '200':
+          description: Revoked secret metadata
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VaultSecretMutationResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         default: { $ref: '#/components/responses/Error' }
   /api/monitors:
     get:
@@ -5849,6 +6072,33 @@ paths:
               schema: { $ref: '#/components/schemas/ConversationActiveTaskPage' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/conversation-result-read-receipts:
+    post:
+      tags: [Tasks]
+      operationId: recordConversationResultReadReceipt
+      summary: Record an initiator's read of a published final Task result
+      description: Idempotent per Task revision. The service resolves the final publication slot and verifies the exact message; this is an explicit client-reported read event, separate from Task completion and message delivery.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [conversation_id, task_id, task_revision, message_id]
+              properties:
+                conversation_id: { $ref: '#/components/schemas/ConversationId' }
+                task_id: { type: string, pattern: '^q[a-z0-9]{7}$' }
+                task_revision: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                message_id: { type: string, pattern: '^m[a-z0-9]{7}$' }
+      responses:
+        '204':
+          description: The exact published result read was recorded or this Task revision was already recorded
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         default: { $ref: '#/components/responses/Error' }
   /api/conversation-delivery-receipts:
     post:
@@ -13247,10 +13497,29 @@ components:
         updated_at: { type: string, format: date-time }
       additionalProperties: false
     EventTriggerWebhookBody:
+      anyOf:
+        - $ref: '#/components/schemas/GenericEventTriggerWebhookBody'
+        - $ref: '#/components/schemas/GitHubRepositoryDispatchWebhookBody'
+    GenericEventTriggerWebhookBody:
       type: object
       required: [event_type]
       properties:
         event_type: { type: string, minLength: 1, maxLength: 96, description: Top-level value is included in the exact raw body covered by the HMAC signature. }
+      additionalProperties: true
+    GitHubRepositoryDispatchWebhookBody:
+      type: object
+      required: [action, client_payload]
+      properties:
+        action: { type: string, minLength: 1, maxLength: 100, description: GitHub repository_dispatch activity type from its API request. }
+        client_payload: { $ref: '#/components/schemas/GitHubRepositoryDispatchClientPayload' }
+      additionalProperties: true
+    GitHubRepositoryDispatchClientPayload:
+      type: object
+      required: [task_id, task_revision, wait_sequence]
+      properties:
+        task_id: { $ref: '#/components/schemas/TaskId' }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        wait_sequence: { type: integer, format: int64, minimum: 1 }
       additionalProperties: true
     EventTriggerDeliveryReceipt:
       type: object
@@ -16650,3 +16919,122 @@ components:
       properties:
         expected_status: { $ref: '#/components/schemas/AccountStatus' }
         new_password: { type: string, minLength: 8, maxLength: 72, writeOnly: true }
+    SkillImportPreviewRequest:
+      type: object
+      required: [files]
+      additionalProperties: false
+      properties:
+        files:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items: { $ref: '#/components/schemas/SkillImportFileSelection' }
+    SkillImportFileSelection:
+      type: object
+      required: [path, attachment_id]
+      additionalProperties: false
+      properties:
+        path: { type: string, minLength: 1, maxLength: 240, description: Relative path in the imported skill package. Absolute paths and traversal are rejected. }
+        attachment_id: { type: string, pattern: '^a[a-z0-9]{7}$' }
+    SkillImportPreview:
+      type: object
+      required: [preview_id, manifest_sha256, files, file_count, total_bytes, expires_at, state, replay]
+      additionalProperties: false
+      properties:
+        preview_id: { type: string, pattern: '^o[a-z0-9]{7}$' }
+        manifest_sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        files:
+          type: array
+          items: { $ref: '#/components/schemas/SkillImportFileInfo' }
+        file_count: { type: integer, minimum: 1, maximum: 32 }
+        total_bytes: { type: integer, format: int64, minimum: 1, maximum: 2097152 }
+        expires_at: { type: string, format: date-time }
+        state: { type: string, enum: [pending, confirmed, expired] }
+        replay: { type: boolean }
+    SkillImportFileInfo:
+      type: object
+      required: [path, size_bytes, sha256]
+      additionalProperties: false
+      properties:
+        path: { type: string }
+        size_bytes: { type: integer, format: int64, minimum: 1, maximum: 524288 }
+        sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+    SkillImportConfirmRequest:
+      type: object
+      required: [preview_id, manifest_sha256]
+      additionalProperties: false
+      properties:
+        preview_id: { type: string, pattern: '^o[a-z0-9]{7}$' }
+        manifest_sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+    PersonalSkill:
+      type: object
+      required: [skill_id, version, digest, name, description, enabled, revision, created_at, updated_at, replay]
+      additionalProperties: false
+      properties:
+        skill_id: { type: string, pattern: '^si_[a-z0-9]{7}$' }
+        version: { type: integer, format: int64, minimum: 1 }
+        digest: { type: string, pattern: '^[a-f0-9]{64}$' }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        description: { type: string, maxLength: 240 }
+        enabled: { type: boolean }
+        revision: { type: integer, format: int64, minimum: 1 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        replay: { type: boolean }
+    PersonalSkillActionRequest:
+      type: object
+      required: [action, expected_revision]
+      additionalProperties: false
+      properties:
+        action: { type: string, enum: [enable, disable] }
+        expected_revision: { type: integer, format: int64, minimum: 1 }
+    VaultSecretScope:
+      type: object
+      required: [target_kind, target_id, capability, purpose]
+      additionalProperties: false
+      properties:
+        target_kind: { type: string, enum: [host, device, workspace] }
+        target_id: { type: string, minLength: 8, maxLength: 8, description: Target must be an owner-authorized, registered Host, client installation, or Workspace. }
+        capability: { type: string, enum: [computer.observe, computer.operate, host.command, workspace.read, workspace.write, workspace.sync, workspace.restore] }
+        purpose: { type: string, enum: [api_key, access_token, refresh_token, password, ssh_private_key, signing_secret, service_identity] }
+    CreateVaultSecretRequest:
+      type: object
+      required: [name, scope, value]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 80 }
+        scope: { $ref: '#/components/schemas/VaultSecretScope' }
+        value: { type: string, minLength: 1, maxLength: 32768, writeOnly: true }
+    RotateVaultSecretRequest:
+      type: object
+      required: [expected_version, value]
+      additionalProperties: false
+      properties:
+        expected_version: { type: integer, format: int64, minimum: 1 }
+        value: { type: string, minLength: 1, maxLength: 32768, writeOnly: true }
+    RevokeVaultSecretRequest:
+      type: object
+      required: [expected_version]
+      additionalProperties: false
+      properties:
+        expected_version: { type: integer, format: int64, minimum: 1 }
+    VaultSecretMetadata:
+      type: object
+      required: [id, name, scope, version, status, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        id: { type: string, pattern: '^v[a-z0-9]{7}$' }
+        name: { type: string }
+        scope: { $ref: '#/components/schemas/VaultSecretScope' }
+        version: { type: integer, format: int64, minimum: 1 }
+        status: { type: string, enum: [active, revoked] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        revoked_at: { type: [string, 'null'], format: date-time }
+    VaultSecretMutationResponse:
+      type: object
+      required: [secret, replayed]
+      additionalProperties: false
+      properties:
+        secret: { $ref: '#/components/schemas/VaultSecretMetadata' }
+        replayed: { type: boolean }

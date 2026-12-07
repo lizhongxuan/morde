@@ -22,6 +22,13 @@ func TestDeliveryStatusAndExternalDeliveryID(t *testing.T) {
 	}
 }
 
+func TestWebhookProtocolDefaultsToGenericAndRejectsUnknownValues(t *testing.T) {
+	if (WebhookProtocol("")).Normalize() != WebhookProtocolGeneric || !WebhookProtocol("").Valid() ||
+		!WebhookProtocolGitHub.Valid() || WebhookProtocol("custom").Valid() {
+		t.Fatal("webhook protocol normalization or validation is incorrect")
+	}
+}
+
 func TestDeliveryValidateStatusAndLeaseContracts(t *testing.T) {
 	valid := validDelivery()
 	if err := valid.Validate(); err != nil {
@@ -57,6 +64,7 @@ func TestDeliveryValidateStatusAndLeaseContracts(t *testing.T) {
 		"secret version":           func(value *Delivery) { value.SecretVersion = 0 },
 		"event type":               func(value *Delivery) { value.EventType = "Push" },
 		"status":                   func(value *Delivery) { value.Status = "unknown_status" },
+		"protocol":                 func(value *Delivery) { value.Protocol = "custom" },
 		"negative attempts":        func(value *Delivery) { value.Attempts = -1 },
 		"negative lease":           func(value *Delivery) { value.LeaseVersion = -1 },
 		"error code":               func(value *Delivery) { value.ErrorCode = "secret leaked" },

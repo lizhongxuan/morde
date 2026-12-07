@@ -69,6 +69,78 @@ func TestEventTriggerIngressVerifiesRawBodyContractAndReturnsDurableReceipt(t *t
 	}
 }
 
+func TestEventTriggerIngressParsesGitHubDeliveryHeadersWithoutChangingRawBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"action":"finish-build","client_payload":{"task_id":"q1234567","task_revision":4,"wait_sequence":2}}`)
+	fake := &eventTriggerIngressFake{response: app.EventTriggerDeliveryReceipt{
+		ReceiptID: "o1234567", Status: eventtrigger.DeliveryPending, ReceivedAt: time.Now().UTC(),
+	}}
+	router := gin.New()
+	RegisterEventTriggerIngressRoute(router, fake)
+	request := httptest.NewRequest(http.MethodPost, "/hooks/e1234567", strings.NewReader(string(body)))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-GitHub-Delivery", "72d3162e-cc78-11e3-81ab-4c9367dc0958")
+	request.Header.Set("X-GitHub-Event", "repository_dispatch")
+	request.Header.Set("X-Hub-Signature-256", "sha256="+strings.Repeat("a", 64))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("GitHub ingress status = %d: %s", response.Code, response.Body.String())
+	}
+	if !fake.called || fake.command.Protocol != eventtrigger.WebhookProtocolGitHub || fake.command.EventType != "repository_dispatch" ||
+		fake.command.DeliveryID != "72d3162e-cc78-11e3-81ab-4c9367dc0958" || fake.command.Timestamp != "" || string(fake.command.Body) != string(body) {
+		t.Fatalf("GitHub headers/raw body not passed to service: %#v", fake.command)
+	}
+}
+
+func TestEventTriggerIngressRejectsPartialOrMixedSignatureProtocols(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tests := []struct {
+		name    string
+		prepare func(*http.Request)
+	}{
+		{
+			name: "partial GitHub headers",
+			prepare: func(request *http.Request) {
+				request.Header.Set("X-GitHub-Delivery", "72d3162e-cc78-11e3-81ab-4c9367dc0958")
+			},
+		},
+		{
+			name: "mixed protocols",
+			prepare: func(request *http.Request) {
+				request.Header.Set("X-GitHub-Delivery", "72d3162e-cc78-11e3-81ab-4c9367dc0958")
+				request.Header.Set("X-GitHub-Event", "repository_dispatch")
+				request.Header.Set("X-Hub-Signature-256", "sha256="+strings.Repeat("a", 64))
+				request.Header.Set("X-Morde-Webhook-Timestamp", "2000000000")
+			},
+		},
+		{
+			name: "duplicate GitHub delivery header",
+			prepare: func(request *http.Request) {
+				request.Header.Add("X-GitHub-Delivery", "72d3162e-cc78-11e3-81ab-4c9367dc0958")
+				request.Header.Add("X-GitHub-Delivery", "72d3162e-cc78-11e3-81ab-4c9367dc0959")
+				request.Header.Set("X-GitHub-Event", "repository_dispatch")
+				request.Header.Set("X-Hub-Signature-256", "sha256="+strings.Repeat("a", 64))
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fake := &eventTriggerIngressFake{}
+			router := gin.New()
+			RegisterEventTriggerIngressRoute(router, fake)
+			request := httptest.NewRequest(http.MethodPost, "/hooks/e1234567", strings.NewReader(`{"action":"x"}`))
+			request.Header.Set("Content-Type", "application/json")
+			test.prepare(request)
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			if response.Code != http.StatusBadRequest || fake.called {
+				t.Fatalf("ambiguous/incomplete headers accepted: status=%d called=%t body=%s", response.Code, fake.called, response.Body.String())
+			}
+		})
+	}
+}
+
 func TestEventTriggerIngressRejectsAmbiguousOrUnsignedEventTypeBeforeAccept(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	fake := &eventTriggerIngressFake{}

@@ -449,15 +449,25 @@ func (b *CloudDSHToolBroker) executeHubTaskActionWithPlanStep(ctx context.Contex
 	current := details.Task
 	var planRevision, planTaskRevision int64
 	var toolCallProgress TaskToolCallProgress
+	var commandActivity cloudDSHToolActivity
+	var commandFence AgentHostFence
 	if tool.action == hub.ActionCommand {
 		planRevision, err = validateCloudDSHPlanStepSelection(details, planStepMetadata, "Hub command")
 		if err != nil {
 			return AgentToolResult{}, err
 		}
+		if current.CurrentRevision == nil || *current.CurrentRevision < 0 {
+			return AgentToolResult{}, domain.NewError(domain.CodeConflict, "current Task revision is unavailable for the Hub command")
+		}
+		commandActivity, err = hubTaskCommandActivity(ctx, current, call)
+		if err != nil {
+			return AgentToolResult{}, err
+		}
+		commandFence, err = b.runtime.readFence(ctx, current, nil)
+		if err != nil {
+			return AgentToolResult{}, err
+		}
 		if planRevision > 0 {
-			if current.CurrentRevision == nil || *current.CurrentRevision < 0 {
-				return AgentToolResult{}, domain.NewError(domain.CodeConflict, "current Task revision is unavailable for the Hub command")
-			}
 			planTaskRevision = *current.CurrentRevision
 			toolCallProgress, err = cloudDSHToolCallProgress(ctx, current, call)
 			if err != nil {
@@ -513,6 +523,12 @@ func (b *CloudDSHToolBroker) executeHubTaskActionWithPlanStep(ctx context.Contex
 	if err != nil {
 		return AgentToolResult{}, err
 	}
+	if tool.action == hub.ActionCommand {
+		requestHash, err = hubTaskCommandApprovalHash(current, commandActivity, targetID, grantVersion, args)
+		if err != nil {
+			return AgentToolResult{}, err
+		}
+	}
 	operationKey := agentOperationKey(call.CallID)
 	operation := TaskHubOperation{
 		OwnerID: current.OwnerID, TaskID: current.ID, Key: operationKey, ToolName: call.Name,
@@ -534,8 +550,26 @@ func (b *CloudDSHToolBroker) executeHubTaskActionWithPlanStep(ctx context.Contex
 		operation.SourceCheckpointRevision, operation.SyncStage = *current.WorkspaceCheckpointRevision, TaskHubWriteStagePending
 	}
 	expectedOperation := operation
+	pendingApproval := details.PendingRequest
+	approvalForCall := tool.action == hub.ActionCommand && pendingApproval != nil && pendingApproval.CallID == call.CallID
+	approvalFence := commandFence
+	if tool.action == hub.ActionCommand {
+		if approvalForCall && !sameHubTaskApproval(pendingApproval, current, call, requestHash[:], approvalFence) {
+			if _, lookupErr := operationStore.GetTaskHubOperation(ctx, current.OwnerID, current.ID, operationKey); lookupErr == nil {
+				return b.pauseHubTaskUnknown(ctx, current, call, operationKey,
+					"The approval no longer matches this command and a prior operation must be reconciled safely.")
+			} else if domain.CodeOf(lookupErr) != domain.CodeNotFound {
+				return AgentToolResult{}, lookupErr
+			}
+			return b.hubTaskApprovalMismatch(ctx, current, details.Steps, call.Name)
+		}
+	}
 	stored, lookupErr := operationStore.GetTaskHubOperation(ctx, current.OwnerID, current.ID, operationKey)
 	if lookupErr == nil {
+		if approvalForCall && pendingApproval.Status != task.PendingRequestApproved {
+			return b.pauseHubTaskUnknown(ctx, current, call, operationKey,
+				"A prior Hub operation exists for a command whose approval is not active; its result must be reconciled safely.")
+		}
 		if result, handled, err := b.reconcileHubTaskOperation(ctx, current, call, expectedOperation, stored, recovering, checkpointOutput); err != nil || handled {
 			return result, err
 		}
@@ -543,6 +577,51 @@ func (b *CloudDSHToolBroker) executeHubTaskActionWithPlanStep(ctx context.Contex
 		return AgentToolResult{}, lookupErr
 	} else if recovering && checkpointOutput != nil {
 		return b.pauseHubTaskUnknown(ctx, current, call, operationKey, "A checkpointed Hub result has no matching operation ledger entry.")
+	}
+	if tool.action == hub.ActionCommand && approvalForCall {
+		switch pendingApproval.Status {
+		case task.PendingRequestPending:
+			return b.pauseForExistingHubCommandApproval(ctx, details, current, call, pendingApproval, commandActivity)
+		case task.PendingRequestRejected:
+			if pendingApproval.Decision != task.PendingDecisionReject || pendingApproval.RespondedAt == nil {
+				return b.hubTaskApprovalMismatch(ctx, current, details.Steps, call.Name)
+			}
+			step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "tool", task.StepRunning,
+				"Run Morde Hub command", "The command was not sent to the target.")
+			if err != nil {
+				return AgentToolResult{}, err
+			}
+			result, err := b.rejectApprovedToolCall(ctx, current, step, cloneTaskUsage(current.Usage), AgentToolRequest{
+				Task: current, Call: call, Arguments: args, OperationKey: operationKey,
+			})
+			return result, err
+		case task.PendingRequestExpired:
+			if pendingApproval.Decision != task.PendingDecisionReject || pendingApproval.ExpiresAt == nil || pendingApproval.RespondedAt == nil ||
+				pendingApproval.RespondedAt.Before(*pendingApproval.ExpiresAt) {
+				return b.hubTaskApprovalMismatch(ctx, current, details.Steps, call.Name)
+			}
+			step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "tool", task.StepRunning,
+				"Run Morde Hub command", "The approval expired before the command was sent.")
+			if err != nil {
+				return AgentToolResult{}, err
+			}
+			result, err := b.expireApprovedToolCall(ctx, current, step, cloneTaskUsage(current.Usage), AgentToolRequest{
+				Task: current, Call: call, Arguments: args, OperationKey: operationKey,
+			})
+			return result, err
+		case task.PendingRequestApproved:
+			if pendingApproval.Decision != task.PendingDecisionApprove || pendingApproval.RespondedAt == nil ||
+				(pendingApproval.ExpiresAt != nil && pendingApproval.RespondedAt.After(*pendingApproval.ExpiresAt)) {
+				return b.hubTaskApprovalMismatch(ctx, current, details.Steps, call.Name)
+			}
+		default:
+			return b.hubTaskApprovalMismatch(ctx, current, details.Steps, call.Name)
+		}
+	} else if tool.action == hub.ActionCommand && pendingApproval != nil && pendingApproval.Status == task.PendingRequestPending {
+		// Only one step approval can be active on a Task. Preserve the existing
+		// card and do not replace it with a second command approval.
+		return AgentToolResult{Status: AgentToolNeedsUser,
+			Output: "Another exact Task action is waiting for approval. This command was not sent."}, nil
 	}
 	devices, err := b.hub.ListTaskDevices(ctx, current.OwnerID, current.ID, current.Authorization.Version)
 	if err != nil {
@@ -565,6 +644,32 @@ func (b *CloudDSHToolBroker) executeHubTaskActionWithPlanStep(ctx context.Contex
 		(!target.Online && tool.action != hub.ActionFileFetch) {
 		return AgentToolResult{Status: AgentToolNeedsUser, WaitingReason: "hub_target_authorization_changed", Output: "The target device or its action authorization changed. Review the target and try again."}, nil
 	}
+	if tool.action == hub.ActionCommand && !approvalForCall {
+		if err := b.authorizeServerTaskScope(ctx, current, tool.scope); err != nil {
+			return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "Task authorization does not allow this Hub command")
+		}
+		approvalFence, err = b.runtime.readFence(ctx, current, &commandFence)
+		if err != nil {
+			return AgentToolResult{}, err
+		}
+		request := AgentToolRequest{Task: current, Call: call, Arguments: args, OperationRequestHash: append([]byte(nil), requestHash[:]...),
+			OperationKey: operationKey, RequiredScope: tool.scope, Fence: approvalFence}
+		preparation := AgentToolPreparation{Status: AgentToolApprovalRequired, TriggerRule: task.ApprovalTriggerHostSensitiveTool,
+			Fence: approvalFence, Approval: hubTaskCommandApprovalRequest(current, targetID, grantVersion, args)}
+		step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "tool", task.StepRunning,
+			"Run Morde Hub command", "Waiting for approval before contacting the target.")
+		if err != nil {
+			return AgentToolResult{}, err
+		}
+		return b.pauseForApproval(ctx, current, step, cloneTaskUsage(current.Usage), request, requestHash[:], preparation,
+			pendingApproval, TaskBillingTotalActualMicros(details.Billing))
+	}
+	if tool.action == hub.ActionCommand {
+		if _, err := b.runtime.readFence(ctx, current, &approvalFence); err != nil {
+			return AgentToolResult{Status: AgentToolNeedsUser, WaitingReason: "hub_command_fence_changed",
+				Output: "The Host control fence changed after approval. The command was not sent."}, nil
+		}
+	}
 	operation, replayed, err := operationStore.PrepareTaskHubOperation(ctx, operation, current.Lease.Owner)
 	if err != nil {
 		return AgentToolResult{}, err
@@ -577,11 +682,25 @@ func (b *CloudDSHToolBroker) executeHubTaskActionWithPlanStep(ctx context.Contex
 	if err := b.authorizeServerTaskScope(ctx, current, tool.scope); err != nil {
 		return b.failHubTaskBeforeDispatch(ctx, current, call, operation, "Task authorization changed before the Hub action was dispatched.")
 	}
+	if tool.action == hub.ActionCommand {
+		if _, err := b.runtime.readFence(ctx, current, &approvalFence); err != nil {
+			return b.failHubTaskBeforeDispatch(ctx, current, call, operation, "The Host control fence changed before the Hub command was dispatched.")
+		}
+	}
 	if tool.action == hub.ActionFileFetch {
 		return b.executeTaskFileFetch(ctx, current, call, operation, target, fileFetchPath)
 	}
 	if err := operationStore.MarkTaskHubOperationDispatched(ctx, operation, current.Lease.Owner); err != nil {
 		return AgentToolResult{}, err
+	}
+	if tool.action == hub.ActionCommand {
+		if _, err := b.runtime.readFence(ctx, current, &approvalFence); err != nil {
+			if err := markTaskHubOperationUnknown(ctx, operationStore, operation, current.Lease.Owner); err != nil {
+				return AgentToolResult{}, err
+			}
+			return b.pauseHubTaskUnknown(ctx, current, call, operationKey,
+				"The Host control fence changed after dispatch was recorded; the target was not contacted again.")
+		}
 	}
 	taskContext := &hub.TaskContext{
 		TaskID: current.ID, AuthorizationVersion: current.Authorization.Version,
@@ -1118,6 +1237,117 @@ func hubTaskOperationHash(toolName, targetID string, grantVersion int64, args js
 	return sha256.Sum256(encoded), nil
 }
 
+func hubTaskCommandActivity(ctx context.Context, current task.Task, call ModelToolCall) (cloudDSHToolActivity, error) {
+	activity, ok := cloudDSHToolActivityFromContext(ctx)
+	if !ok || current.CurrentRevision == nil || *current.CurrentRevision < 0 || activity.call.CallID != call.CallID ||
+		activity.call.Name != call.Name || len(activity.digest) != sha256.Size || !validCloudDSHToolActivityFence(ctx, current, activity.call) ||
+		activity.call.TaskFence == nil || activity.call.TaskFence.InitiatorID != current.InitiatorID ||
+		activity.call.TaskFence.TaskRevision != *current.CurrentRevision {
+		return cloudDSHToolActivity{}, domain.NewError(domain.CodeForbidden,
+			"Hub command requires the current exact DSH Task fence")
+	}
+	return activity, nil
+}
+
+func hubTaskCommandApprovalHash(current task.Task, activity cloudDSHToolActivity, targetID string, grantVersion int64,
+	args json.RawMessage) ([32]byte, error) {
+	if current.CurrentRevision == nil || *current.CurrentRevision < 0 || current.Authorization.Version < 1 ||
+		activity.call.TaskFence == nil || len(activity.digest) != sha256.Size ||
+		!domain.ValidClientInstallationID(targetID) || grantVersion < 1 {
+		return [32]byte{}, domain.NewError(domain.CodeInvalidState, "Hub command approval binding is incomplete")
+	}
+	encoded, err := json.Marshal(struct {
+		Version              string          `json:"version"`
+		OwnerID              string          `json:"owner_id"`
+		TaskID               string          `json:"task_id"`
+		TaskRevision         int64           `json:"task_revision"`
+		AuthorizationVersion int64           `json:"authorization_version"`
+		CallID               string          `json:"call_id"`
+		ToolName             string          `json:"tool_name"`
+		ToolCallDigest       []byte          `json:"tool_call_digest"`
+		TargetID             string          `json:"target_installation_id"`
+		TargetGrantVersion   int64           `json:"target_grant_version"`
+		Arguments            json.RawMessage `json:"arguments"`
+	}{"morde.task-hub.command-approval.v1", current.OwnerID, current.ID, *current.CurrentRevision,
+		current.Authorization.Version, activity.call.CallID, activity.call.Name, activity.digest,
+		targetID, grantVersion, args})
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("encode exact Hub command approval: %w", err)
+	}
+	return sha256.Sum256(encoded), nil
+}
+
+func hubTaskCommandApprovalRequest(current task.Task, targetID string, grantVersion int64, args json.RawMessage) AgentApprovalRequest {
+	var command struct {
+		Command   string `json:"command"`
+		TimeoutMS int    `json:"timeout_ms"`
+	}
+	if json.Unmarshal(args, &command) != nil {
+		return AgentApprovalRequest{}
+	}
+	commandDigest := sha256.Sum256([]byte(command.Command))
+	requestDigest := sha256.Sum256(args)
+	revision := int64(-1)
+	if current.CurrentRevision != nil {
+		revision = *current.CurrentRevision
+	}
+	return AgentApprovalRequest{
+		Object: fmt.Sprintf("PC installation %s", targetID),
+		Content: fmt.Sprintf("Task revision %d; Task authorization v%d; target grant v%d. Action: run one shell command with a %d ms timeout. Command text is withheld to avoid exposing embedded credentials. Command SHA-256: %x. Request SHA-256: %x.",
+			revision, current.Authorization.Version, grantVersion, command.TimeoutMS, commandDigest, requestDigest),
+		Impact:               "The exact authorized PC installation will run a shell command that may read or change its local state.",
+		RejectionConsequence: "If rejected, the command is not sent to the PC and this Task step stops.",
+	}
+}
+
+func sameHubTaskApproval(pending *task.PendingRequest, current task.Task, call ModelToolCall, requestHash []byte,
+	fence AgentHostFence) bool {
+	return pending != nil && domain.ValidPendingRequestID(pending.ID) && pending.Version > 0 && pending.TaskID == current.ID &&
+		pending.Kind == "approval" && pending.WaitScope == task.WaitScopeStep && pending.CallID == call.CallID &&
+		pending.ToolName == call.Name && pending.TaskRevision != nil && current.CurrentRevision != nil &&
+		*pending.TaskRevision == *current.CurrentRevision && pending.OperationKey == agentOperationKey(call.CallID) &&
+		bytes.Equal(pending.RequestHash, requestHash) && samePendingApprovalFence(pending, fence)
+}
+
+func (b *CloudDSHToolBroker) pauseForExistingHubCommandApproval(ctx context.Context, details TaskDetails, current task.Task,
+	call ModelToolCall, pending *task.PendingRequest, activity cloudDSHToolActivity) (AgentToolResult, error) {
+	if pending == nil || pending.TaskRevision == nil || current.CurrentRevision == nil || *pending.TaskRevision != *current.CurrentRevision ||
+		pending.BlockedStepID == "" || activity.call.CallID != call.CallID || activity.call.Name != call.Name || len(activity.digest) != sha256.Size {
+		return AgentToolResult{}, domain.NewError(domain.CodeConflict, "pending Hub command approval has no matching Task call")
+	}
+	for _, step := range details.Steps {
+		if step.ID == pending.BlockedStepID && step.Status == task.StepWaitingUser && step.ToolCallKey == activity.call.CallID &&
+			step.ToolName == activity.call.Name && step.TaskRevision != nil && *step.TaskRevision == *pending.TaskRevision &&
+			bytes.Equal(step.RequestDigest, activity.digest) {
+			return AgentToolResult{Status: AgentToolNeedsUser,
+				Output: "This exact PC command is waiting for approval and has not been sent. Continue only with independent authorized work.",
+				DeferredGate: &AgentToolDeferredGate{RequestID: pending.ID, RequestVersion: pending.Version, RequestKind: "approval",
+					TaskRevision: *pending.TaskRevision, StepID: pending.BlockedStepID, CallID: activity.call.CallID,
+					ToolName: activity.call.Name, RequestHash: append([]byte(nil), activity.digest...),
+					OperationKey: pending.OperationKey, OperationID: pending.OperationID}}, nil
+		}
+	}
+	return AgentToolResult{}, domain.NewError(domain.CodeConflict, "pending Hub command approval does not match its blocked Task step")
+}
+
+func (b *CloudDSHToolBroker) hubTaskApprovalMismatch(ctx context.Context, current task.Task, steps []task.Step, name string) (AgentToolResult, error) {
+	// A stale call reusing the same model call ID must not be rebound to the old
+	// step digest while the mismatch itself is recorded.
+	ctx = context.WithValue(ctx, cloudDSHToolActivityKey{}, nil)
+	step, err := newAgentStep(current.ID, maxStepSequence(steps)+1, "tool", task.StepFailed,
+		"Hub command approval no longer matches", "The approved PC command changed; it was not executed.")
+	if err != nil {
+		return AgentToolResult{}, err
+	}
+	result := AgentToolResult{Status: AgentToolFailed, Output: "The saved approval no longer matches this exact PC command. It was not executed."}
+	if err := b.commitProgress(ctx, current, step, current.Usage, task.StatusRunning, "", "task.step", map[string]any{
+		"tool": name, "operation_status": result.Status, "approval_decision": "mismatch",
+	}); err != nil {
+		return AgentToolResult{}, err
+	}
+	return result, nil
+}
+
 func sameTaskHubOperation(actual, expected TaskHubOperation) bool {
 	return actual.OwnerID == expected.OwnerID && actual.TaskID == expected.TaskID && actual.Key == expected.Key &&
 		actual.ToolName == expected.ToolName && actual.TargetInstallationID == expected.TargetInstallationID &&
@@ -1162,6 +1392,26 @@ func hubTaskToolOutput(action string, targetGrantVersion int64, result HubTaskCa
 		}
 		output, err := json.Marshal(map[string]any{"mime_type": imageResult.MIMEType, "width": imageResult.Width, "height": imageResult.Height})
 		return string(output), []ModelImage{{MediaType: imageResult.MIMEType, Data: data}}, err
+	}
+	if action == hub.ActionCommand {
+		var commandResult struct {
+			ExitCode           int    `json:"exit_code"`
+			Stdout             string `json:"stdout"`
+			Stderr             string `json:"stderr"`
+			TimedOut           bool   `json:"timed_out"`
+			Stopped            bool   `json:"stopped"`
+			TargetGrantVersion int64  `json:"target_grant_version"`
+		}
+		if err := json.Unmarshal(result.Body, &commandResult); err != nil {
+			return "", nil, err
+		}
+		output, err := json.Marshal(map[string]any{
+			"exit_code": commandResult.ExitCode, "timed_out": commandResult.TimedOut, "stopped": commandResult.Stopped,
+			"target_grant_version": commandResult.TargetGrantVersion,
+			"stdout_bytes":         len(commandResult.Stdout), "stderr_bytes": len(commandResult.Stderr),
+			"output_redacted": true,
+		})
+		return string(output), nil, err
 	}
 	return string(result.Body), nil, nil
 }

@@ -15,6 +15,7 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/eventtrigger"
 )
 
 type eventTriggerDeliveryIngressService interface {
@@ -40,19 +41,9 @@ func RegisterEventTriggerIngressRoute(engine *gin.Engine, service eventTriggerDe
 			writePublicWebhookError(c, http.StatusUnsupportedMediaType, "invalid_content_type", "content type must be application/json")
 			return
 		}
-		timestamp, ok := oneWebhookHeader(c, "X-Morde-Webhook-Timestamp")
+		protocol, timestamp, deliveryID, eventType, signature, ok := eventTriggerWebhookHeaders(c)
 		if !ok {
-			writePublicWebhookError(c, http.StatusBadRequest, "invalid_request", "webhook timestamp is required")
-			return
-		}
-		deliveryID, ok := oneWebhookHeader(c, "X-Morde-Webhook-Delivery-ID")
-		if !ok {
-			writePublicWebhookError(c, http.StatusBadRequest, "invalid_request", "webhook delivery ID is required")
-			return
-		}
-		signature, ok := oneWebhookHeader(c, "X-Morde-Webhook-Signature")
-		if !ok {
-			writePublicWebhookError(c, http.StatusBadRequest, "invalid_request", "webhook signature is required")
+			writePublicWebhookError(c, http.StatusBadRequest, "invalid_request", "webhook signature headers are incomplete or ambiguous")
 			return
 		}
 
@@ -67,13 +58,15 @@ func RegisterEventTriggerIngressRoute(engine *gin.Engine, service eventTriggerDe
 			writePublicWebhookUnavailable(c)
 			return
 		}
-		eventType, err := signedWebhookEventType(body)
-		if err != nil {
-			writePublicWebhookError(c, http.StatusBadRequest, "invalid_request", "webhook JSON must contain one event_type string")
-			return
+		if protocol == eventtrigger.WebhookProtocolGeneric {
+			eventType, err = signedWebhookEventType(body)
+			if err != nil {
+				writePublicWebhookError(c, http.StatusBadRequest, "invalid_request", "webhook JSON must contain one event_type string")
+				return
+			}
 		}
 		receipt, err := service.Accept(c.Request.Context(), c.Param("trigger_id"), app.ReceiveEventTriggerDeliveryCommand{
-			EventType: eventType, Timestamp: timestamp, DeliveryID: deliveryID, Signature: signature, Body: body,
+			Protocol: protocol, EventType: eventType, Timestamp: timestamp, DeliveryID: deliveryID, Signature: signature, Body: body,
 		})
 		if err != nil {
 			writeEventTriggerDeliveryIngressError(c, err)
@@ -84,6 +77,37 @@ func RegisterEventTriggerIngressRoute(engine *gin.Engine, service eventTriggerDe
 			ReceiptID: receipt.ReceiptID, Status: string(receipt.Status), Duplicate: receipt.Duplicate, ReceivedAt: receipt.ReceivedAt,
 		})
 	})
+}
+
+func eventTriggerWebhookHeaders(c *gin.Context) (eventtrigger.WebhookProtocol, string, string, string, string, bool) {
+	genericHeaders := []string{"X-Morde-Webhook-Timestamp", "X-Morde-Webhook-Delivery-ID", "X-Morde-Webhook-Signature"}
+	githubHeaders := []string{"X-GitHub-Delivery", "X-GitHub-Event", "X-Hub-Signature-256"}
+	hasGeneric, hasGitHub := false, false
+	for _, name := range genericHeaders {
+		hasGeneric = hasGeneric || len(c.Request.Header.Values(name)) > 0
+	}
+	for _, name := range githubHeaders {
+		hasGitHub = hasGitHub || len(c.Request.Header.Values(name)) > 0
+	}
+	if hasGeneric == hasGitHub {
+		return "", "", "", "", "", false
+	}
+	if hasGitHub {
+		deliveryID, deliveryOK := oneWebhookHeader(c, "X-GitHub-Delivery")
+		eventType, eventOK := oneWebhookHeader(c, "X-GitHub-Event")
+		signature, signatureOK := oneWebhookHeader(c, "X-Hub-Signature-256")
+		if !deliveryOK || !eventOK || !signatureOK || !eventtrigger.ValidEventType(eventType) {
+			return "", "", "", "", "", false
+		}
+		return eventtrigger.WebhookProtocolGitHub, "", deliveryID, eventType, signature, true
+	}
+	timestamp, timestampOK := oneWebhookHeader(c, "X-Morde-Webhook-Timestamp")
+	deliveryID, deliveryOK := oneWebhookHeader(c, "X-Morde-Webhook-Delivery-ID")
+	signature, signatureOK := oneWebhookHeader(c, "X-Morde-Webhook-Signature")
+	if !timestampOK || !deliveryOK || !signatureOK {
+		return "", "", "", "", "", false
+	}
+	return eventtrigger.WebhookProtocolGeneric, timestamp, deliveryID, "", signature, true
 }
 
 func oneWebhookHeader(c *gin.Context, name string) (string, bool) {
