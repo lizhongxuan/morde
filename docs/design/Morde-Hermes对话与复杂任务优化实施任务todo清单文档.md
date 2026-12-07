@@ -2,7 +2,7 @@
 
 依据：[Morde-Hermes 消息处理与长任务能力优化最终设计方案](Morde-Hermes消息处理与长任务能力优化最终设计方案.md)。本清单按该方案拆解实施；T00–T06 是此前[精简方案](Morde-Hermes对话与复杂任务能力优化方案-精简版.md)的历史任务，保留原编号、状态和验证记录，不能因历史项完成就把 T07 起的新能力或真实客户端验收标为完成。
 
-本轮续做基线：2026-12-07，`release@f1f07ba7a`。工作区原有未跟踪 `plugin/` 目录须保留。下方历史验证只描述当时的候选，不自动证明当前版本；各项只有实现及本项验收都完成才勾选 `[x]`。状态使用未开始、进行中、待验证、完成、阻塞，并写明未完成项所缺的证据或前置条件。
+本轮续做基线：2026-12-07，服务端部署候选 `release@da41f0de`。工作区原有未跟踪 `plugin/` 目录须保留。下方历史验证只描述当时的候选，不自动证明当前版本；各项只有实现及本项验收都完成才勾选 `[x]`。状态使用未开始、进行中、待验证、完成、阻塞，并写明未完成项所缺的证据或前置条件。
 
 ## 边界与接口
 
@@ -299,4 +299,10 @@
 - 2026-12-07 最新服务器复查（`release@eca56910`）：`git ls-remote origin refs/heads/release` 与本地一致；`bash deploy/single/remote-release.sh status` 仍在认证前被 `120.25.178.93:22` 关闭，因此未再执行 pull，也没有远端 build/deploy、迁移或重启证据。
 - 2026-12-07 服务器再次重试（`release@0303cc1f6`）：`git ls-remote` 确认 `origin/release` 当前与本地一致；`bash deploy/single/remote-release.sh status` 仍收到 `Connection closed by 120.25.178.93 port 22`。Portal `/healthz` TLS 握手为 `SSL_ERROR_SYSCALL`/HTTP 000，7080 返回空响应/HTTP 000；未认证、未执行远端 pull/build/deploy、迁移、备份、替换二进制或重启。T06 保持未完成。
 - 2026-12-07 推送测试夹具后再次请求服务器拉取（`release@e2da510d`）：`git ls-remote` 确认远端已到 `e2da510db21e8940346e7d322aa7e5faa3a75277`；`bash deploy/single/remote-release.sh pull --branch release` 在 SSH 认证前收到 `Connection closed by 120.25.178.93 port 22`。服务器未拉取、构建或部署；备份、迁移和进程状态均未检查或更改。
+
 - 2026-12-07 本轮收尾：`release@f1f07ba7a` 已包含 T14 本机数据库分叉测试夹具和前次验证记录。检查 `MORDE_TEST_DEEPSEEK_KEY` 当前未配置；先前提供的 provider 值探针返回 HTTP 401，未保存或重试该值。旧候选同 checkpoint executor 恢复/A/B 未验证；有效真实 provider usage、T18 非生产真实账号验收、T19 真实双端长任务及交付、T24 真实 Skill 选择和效果对照仍缺证据，故 T14/T18/T19/T24/T26 保持未完成，依赖 T14 的 T23 不启动。服务端状态和 pull 曾在 `release@e2da510d` 候选上于 SSH 认证前失败；之后唯一新增提交为 TODO 记录，不改变服务端二进制。未进行部署、迁移、备份或重启；T06 保持未完成。
+
+- 2026-12-07 服务器部署完成（部署候选 `release@da41f0deae7d39d907a38e75495d8875999fcfc0`）：用户确认 SSH 恢复后，服务器拉取了 `release`。因目标机 PostgreSQL 是独立创建、无 Compose 服务标签，新增 `--postgres-container` 备份选项；仅接受正常退出（exit 0）、镜像内容 ID 匹配、可写 `PGDATA` bind mount 精确指向配置数据目录的容器。专用备份测试 58 项通过，shell 语法检查通过。
+  - 维护前确认没有排队或运行中的 Task（44 个 `waiting_user`）；创建并两次校验服务器本地 v4 离线包 `/var/backups/morde/morde-20261207T020511Z`，PostgreSQL 16、5 个 Docker 持久卷，目录权限 `0700`。Caddy 数据卷保留并按原部署快照恢复；备份后 PostgreSQL、Caddy、Portal 均恢复。
+  - P0 smoke 为 5 通过、0 失败、5 环境例外；例外为未配置 `CH_TEST_DATABASE_URL` 的数据库用例及 headless 环境无法运行的真实 PC/DSH 用例。Portal 新二进制 SHA-256 `66aa7738208d2ae025d516beaff8603b145686803d50fa112f47b83ed51a8abe`，数据库迁移 `313 → 315`；`/healthz=ok`、`/readyz=200`、公网 HTTPS `/healthz=200`，DSH 镜像兼容检查通过。运行源码、`.deployed-head` 与部署提交一致。
+  - 此部署不构成真实 PC/iOS 消息、长任务或真实 DeepSeek Task 对照验收；T06、T14、T17–T19、T24、T26 不据此改为完成。此前提供的 provider key 探针为 HTTP 401，仍未重试；真实 provider usage 前后配对证据仍缺。
