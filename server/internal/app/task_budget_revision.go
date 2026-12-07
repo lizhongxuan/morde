@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"math"
 	"regexp"
@@ -250,8 +249,4 @@ func normalizeTaskBudgetRevisionCommand(command TaskBudgetRevisionCommand) (Task
 		}
 	}
 	return command, nil
-}
-
-func sameTaskBudgetRevisionDigest(left, right []byte) bool {
-	return bytes.Equal(left, right)
 }

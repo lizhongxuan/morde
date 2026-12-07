@@ -354,7 +354,7 @@ func (e *CloudDSHExecutor) createCloudDSHTaskBudgetDecisionTrigger(ctx context.C
 	command := app.TaskBudgetDecisionTriggerCommand{Fence: rootFence, TaskRevision: cloudDSHTaskRevision(value),
 		ExpectedBudgetVersion: budgetVersion, CheckpointThroughSequence: rootState.through,
 		CheckpointDigest: append([]byte(nil), rootState.checkpointDigest...),
-		Cause: app.TaskBudgetDecisionCauseNextRequestAdmission, AdmissionDimension: app.TaskBudgetDecisionAdmissionModelTokens,
+		Cause:            app.TaskBudgetDecisionCauseNextRequestAdmission, AdmissionDimension: app.TaskBudgetDecisionAdmissionModelTokens,
 		TriggerID: "budget_decision_" + identity, IdempotencyKey: "budget-decision-" + identity}
 	created, err := e.options.TaskBudgetDecisions.CreateTrigger(ctx, command)
 	if err == nil {
@@ -2779,7 +2779,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				return errors.New("dsh background job authorization is unavailable")
 			}
 			childCanDelegate := canDelegate && len(definitions) > 0 && 1 < e.maxSubagentDepth() &&
-				!(value.ConversationContext != nil && value.ConversationContext.AgentToolProfile == task.AgentToolProfileWebResearchParallel)
+				(value.ConversationContext == nil || value.ConversationContext.AgentToolProfile != task.AgentToolProfileWebResearchParallel)
 			definitions, err = cloudDSHChildDelegationTools(definitions, childCanDelegate)
 			if err != nil {
 				return err
@@ -4136,7 +4136,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				TaskRevision: cloudDSHTaskRevision(value), SessionID: state.identity.SessionID, ModelID: value.ModelID,
 				Turn: *frame.Turn, Step: *frame.Step, CallID: frame.CallID, DSHCallID: frame.DSHCallID,
 				DecisionTriggerID: frame.BudgetDecisionTriggerID,
-				RecoveryCallID: recoveryLedgerCallID, RecoveryDSHCallID: recoveryDSHCallID, RequestDigest: digest,
+				RecoveryCallID:    recoveryLedgerCallID, RecoveryDSHCallID: recoveryDSHCallID, RequestDigest: digest,
 				Request: append(json.RawMessage(nil), frame.Request...), Config: append(json.RawMessage(nil), frame.Config...),
 				ToolHistory: append(json.RawMessage(nil), frame.ToolHistory...)}
 			result, planErr := e.options.ModelBudgetPlanner.PrepareModelBudget(ctx, plannerRequest)
@@ -5407,7 +5407,7 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 	identity.SessionID = child.SessionID
 	childDepth := parentDepth + 1
 	childCanDelegate := childDepth < e.maxSubagentDepth() && len(definitions) > 0 &&
-		!(value.ConversationContext != nil && value.ConversationContext.AgentToolProfile == task.AgentToolProfileWebResearchParallel)
+		(value.ConversationContext == nil || value.ConversationContext.AgentToolProfile != task.AgentToolProfileWebResearchParallel)
 	childDefinitions, err := cloudDSHChildDelegationTools(definitions, childCanDelegate)
 	if err != nil {
 		return false, err

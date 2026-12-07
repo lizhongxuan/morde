@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"sort"
 	"strconv"
 	"time"
 
@@ -1269,10 +1268,4 @@ func nullableInt8(value pgtype.Int8) any {
 func isTaskBudgetRevisionUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
-}
-
-func sortedTaskBudgetRevisionProjectIDs(values []string) []string {
-	result := append([]string(nil), values...)
-	sort.Strings(result)
-	return result
 }
