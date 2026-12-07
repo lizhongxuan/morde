@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { recoveryToolCalls, repeatedPublicSearchGuardReason, validStart, webResearchToolGuardReason,
-  WEB_RESEARCH_PARALLEL_PROFILE_PROMPT, WEB_RESEARCH_PROFILE_PROMPT } from '../src/engine.mjs'
+  webResearchParallelToolGuardReason, WEB_RESEARCH_PARALLEL_PROFILE_PROMPT, WEB_RESEARCH_PROFILE_PROMPT } from '../src/engine.mjs'
 
 test('public research starts from a known source and only searches for discovery', () => {
   assert.match(WEB_RESEARCH_PROFILE_PROMPT, /Read a known public source directly first/u)
@@ -164,6 +164,59 @@ test('web_research_parallel requires web tools and the complete DSH delegation c
   assert.equal(validStart(profileStart), true)
   assert.equal(validStart({ ...profileStart, tools: tools.filter(tool => tool.name !== 'dsh_job_cancel') }), false)
   assert.equal(validStart({ ...profileStart, tools: [...tools, { name: 'shell', description: 'Run a command.', parameters: { type: 'object', properties: {}, additionalProperties: false } }] }), false)
+})
+
+test('parallel news requires two distinct background delegates before root web calls and caps them at three', () => {
+  const delegate = (source, index) => ({
+    title: `Check ${source}`,
+    objective: `Verify today's news from ${source}; return dates and direct source links.`,
+    tool_names: [searchTool.name, readTool.name],
+    run_in_background: true,
+  })
+  const firstArgs = delegate('publisher one', 1)
+  const firstCall = call('delegate_one', 'dsh_delegate', firstArgs, 1)
+  assert.equal(webResearchParallelToolGuardReason([firstCall], 'delegate_one', 'dsh_delegate', firstArgs), undefined)
+
+  const oneStarted = [firstCall, result('delegate_one', JSON.stringify({ job_id: 'child_session_1', status: 'running' }), 2)]
+  const rootSearchOne = call('root_search_one', searchTool.name,
+    { query: 'today news', category: 'news', time_range: 'day' }, 3)
+  assert.match(webResearchParallelToolGuardReason([...oneStarted, rootSearchOne], 'root_search_one', searchTool.name,
+    { query: 'today news', category: 'news', time_range: 'day' }), /two distinct background child Agents/u)
+
+  const duplicateArgs = delegate('publisher one', 2)
+  const duplicateCall = call('delegate_duplicate', 'dsh_delegate', duplicateArgs, 3)
+  assert.match(webResearchParallelToolGuardReason([...oneStarted, duplicateCall], 'delegate_duplicate', 'dsh_delegate',
+    duplicateArgs), /already running or was started/u)
+
+  const secondArgs = delegate('publisher two', 2)
+  const secondCall = call('delegate_two', 'dsh_delegate', secondArgs, 3)
+  assert.equal(webResearchParallelToolGuardReason([...oneStarted, secondCall], 'delegate_two', 'dsh_delegate', secondArgs), undefined)
+  const twoStarted = [
+    ...oneStarted,
+    secondCall,
+    result('delegate_two', JSON.stringify({ job_id: 'child_session_2', status: 'running' }), 4),
+  ]
+  const rootSearchTwo = call('root_search_two', searchTool.name,
+    { query: 'today technology news', category: 'news', time_range: 'day' }, 5)
+  assert.equal(webResearchParallelToolGuardReason([...twoStarted, rootSearchTwo], 'root_search_two', searchTool.name,
+    { query: 'today technology news', category: 'news', time_range: 'day' }), undefined)
+
+  const foregroundArgs = { ...delegate('publisher three', 3), run_in_background: false }
+  const foregroundCall = call('delegate_foreground', 'dsh_delegate', foregroundArgs, 5)
+  assert.match(webResearchParallelToolGuardReason([...twoStarted, foregroundCall], 'delegate_foreground', 'dsh_delegate',
+    foregroundArgs), /requires background child Agents/u)
+
+  let threeStarted = []
+  for (let index = 1; index <= 3; index++) {
+    const args = delegate(`publisher ${index}`, index)
+    const id = `delegate_cap_${index}`
+    threeStarted.push(call(id, 'dsh_delegate', args, index * 2 - 1))
+    threeStarted.push(result(id, JSON.stringify({ job_id: `child_session_${index}`, status: 'running' }), index * 2))
+  }
+  const fourthArgs = delegate('publisher four', 4)
+  const fourthCall = call('delegate_cap_four', 'dsh_delegate', fourthArgs, 7)
+  assert.match(webResearchParallelToolGuardReason([...threeStarted, fourthCall], 'delegate_cap_four', 'dsh_delegate',
+    fourthArgs), /three-child limit/u)
 })
 
 test('the persisted call/result history blocks successful duplicates but allows follow-up queries', () => {

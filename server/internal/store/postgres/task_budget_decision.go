@@ -104,9 +104,9 @@ func (s *Store) InitializeTaskBudgetDecisionReservation(ctx context.Context,
 		if err != nil {
 			return err
 		}
-		if usage.used.ModelTokens != 0 || usage.reserved.ModelTokens != 0 ||
+		if usage.used.ActiveSeconds != 0 || usage.used.ModelTokens != 0 || usage.reserved.ModelTokens != 0 ||
 			usage.used.ToolCalls != 0 || usage.reserved.ToolCalls != 0 {
-			return domain.NewError(domain.CodeConflict, "Task decision reservation must be initialized before model or tool use")
+			return domain.NewError(domain.CodeConflict, "Task decision reservation must be initialized before active execution or model/tool use")
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO task_budget_decision_reservations
 (task_id,owner_id,work_chain_id,task_revision,contract_version,policy_version,budget_version,

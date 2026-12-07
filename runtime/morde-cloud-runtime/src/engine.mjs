@@ -1054,6 +1054,83 @@ export function webResearchToolGuardReason(events, callID, toolName, args) {
   return undefined
 }
 
+function webResearchBackgroundDelegations(events) {
+  if (!Array.isArray(events)) return undefined
+  const calls = new Map()
+  for (const event of events) {
+    if (event?.type === 'tool/call' && event.data?.name === DELEGATE_TOOL && typeof event.data.callId === 'string' &&
+        !calls.has(event.data.callId)) {
+      let args
+      try { args = JSON.parse(event.data.arguments) } catch { args = undefined }
+      calls.set(event.data.callId, { id: event.data.callId, args, result: undefined, jobID: undefined })
+      continue
+    }
+    if (event?.type !== 'tool/result') continue
+    const callID = event.data?.message?.source?.callId
+    const call = calls.get(callID)
+    if (!call || call.result !== undefined) continue
+    call.result = event
+    const message = event.data?.message
+    const text = message?.content?.length === 1 && message.content[0]?.type === 'text' ? message.content[0].text : undefined
+    if (message?.isError !== false || event.data?.error !== undefined || typeof text !== 'string') continue
+    let handle
+    try { handle = JSON.parse(text) } catch { continue }
+    if (isObject(handle) && exactKeys(handle, ['job_id', 'status']) && ID.test(handle.job_id ?? '') &&
+        ['running', 'succeeded', 'failed', 'cancelled'].includes(handle.status) &&
+        validBackgroundJobHandle(text, handle.job_id)) {
+      call.jobID = handle.job_id
+    }
+  }
+  return [...calls.values()]
+}
+
+function webResearchDelegationObjective(args) {
+  if (!isObject(args) || typeof args.objective !== 'string' || !args.objective.trim()) return undefined
+  return args.objective.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase()
+}
+
+// Parallel news Tasks must actually start two distinct background children
+// before the root Agent can dispatch its own web calls. Count only persisted
+// successful job handles; pending calls reserve the bounded three-child cap.
+export function webResearchParallelToolGuardReason(events, callID, toolName, args) {
+  if (!Array.isArray(events)) return 'web_research guard: the DSH session history is unavailable; this tool call was not dispatched.'
+  const delegations = webResearchBackgroundDelegations(events)
+  if (!delegations) return 'web_research guard: the DSH session history is unavailable; this tool call was not dispatched.'
+
+  if (toolName === DELEGATE_TOOL) {
+    const current = delegations.find(call => call.id === callID)
+    const objective = webResearchDelegationObjective(args)
+    if (!current || !isObject(current.args) || !isObject(args) ||
+        retryCanonicalJSON(current.args) !== retryCanonicalJSON(args) || !objective) {
+      return 'web_research guard: the current child Agent request is missing or invalid; use a distinct bounded research objective.'
+    }
+    // A replay of this already-started call is idempotent and must be allowed.
+    if (current.jobID) return undefined
+    if (args.run_in_background !== true) {
+      return 'web_research guard: parallel news research requires background child Agents; set run_in_background to true.'
+    }
+    const prior = delegations.filter(call => call.id !== callID && call.args?.run_in_background === true &&
+      (call.result === undefined || call.jobID !== undefined))
+    if (prior.some(call => webResearchDelegationObjective(call.args) === objective)) {
+      return 'web_research guard: this child research objective is already running or was started; choose a different source or category.'
+    }
+    if (prior.length >= 3) {
+      return 'web_research guard: the parallel news Task has reached its three-child limit.'
+    }
+    return undefined
+  }
+
+  if (toolName !== WEB_RESEARCH_SEARCH_TOOL && toolName !== WEB_RESEARCH_READ_TOOL) return undefined
+  const repeatReason = webResearchToolGuardReason(events, callID, toolName, args)
+  if (repeatReason) return repeatReason
+  const started = delegations.filter(call => call.id !== callID && call.jobID && call.args?.run_in_background === true)
+  const distinctObjectives = new Set(started.map(call => webResearchDelegationObjective(call.args)).filter(Boolean))
+  if (distinctObjectives.size < 2) {
+    return 'web_research guard: start two distinct background child Agents and review their actual job handles before root-level web research.'
+  }
+  return undefined
+}
+
 function validDelegateTool(tool) {
   if (!tool || tool.name !== DELEGATE_TOOL || !validToolDefinition(tool)) return false
   const schema = tool.parameters
@@ -3111,7 +3188,9 @@ export async function runAgent(ipc, frame) {
           return { kind: 'deny', reason: sessionDurable.terminalFailureReason ?? sessionDurable.supersedeReason ?? STALE_MODEL_TOOL_MESSAGE }
         }
         if ([WEB_RESEARCH_PROFILE, WEB_RESEARCH_PARALLEL_PROFILE].includes(sessionDurable.start.agent_tool_profile) && sessionDurable.depth === 0) {
-          const reason = webResearchToolGuardReason(events, exec.callId, exec.name, exec.arguments)
+          const reason = sessionDurable.start.agent_tool_profile === WEB_RESEARCH_PARALLEL_PROFILE
+            ? webResearchParallelToolGuardReason(events, exec.callId, exec.name, exec.arguments)
+            : webResearchToolGuardReason(events, exec.callId, exec.name, exec.arguments)
           if (reason) return { kind: 'deny', reason, info: WEB_RESEARCH_GUARD_ERROR }
         } else if (exec.name === WEB_RESEARCH_SEARCH_TOOL) {
           const reason = repeatedPublicSearchGuardReason(events, exec.callId, exec.name, exec.arguments)

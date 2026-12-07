@@ -219,8 +219,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := oldContentSemantics.CallTool(context.Background(), "web_url_read", json.RawMessage(`{"url":"https://example.org"}`));
-		err == nil || !strings.Contains(err.Error(), "unreadable-page patch") {
+	if _, err := oldContentSemantics.CallTool(context.Background(), "web_url_read", json.RawMessage(`{"url":"https://example.org"}`)); err == nil || !strings.Contains(err.Error(), "unreadable-page patch") {
 		t.Fatalf("old success-on-empty reader semantics were allowed: %v", err)
 	}
 	if err := os.WriteFile(readerPath, []byte(validReaderPatch), 0o600); err != nil {

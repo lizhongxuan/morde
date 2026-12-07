@@ -1605,6 +1605,43 @@ func conversationRouteRequestsNewsLookup(content string) bool {
 	return false
 }
 
+// ConversationRouteExplicitNewsLookup identifies a clear standalone request
+// to retrieve recent news. It is intentionally narrower than the profile
+// promotion helper because callers may use it to skip semantic classification.
+func ConversationRouteExplicitNewsLookup(content string) bool {
+	value := strings.ToLower(strings.TrimSpace(content))
+	if !conversationRouteRequestsNewsLookup(value) {
+		return false
+	}
+	// Keep the fast path for clearly time-bounded news requests. Queries that
+	// could refer back to an earlier task still use the semantic router.
+	recentNews := false
+	for _, token := range []string{"昨天", "昨日", "今天", "今日", "昨晚", "最近", "最新", "近期", "本周", "过去24小时", "过去一周",
+		"yesterday", "last night", "today", "this week", "last 24 hours", "last week", "latest", "recent", "current events"} {
+		if strings.Contains(value, token) {
+			recentNews = true
+			break
+		}
+	}
+	if !recentNews {
+		return false
+	}
+	for _, token := range []string{"不用查", "不用看", "无需查", "无需看", "不必查", "不必看", "不要查", "不要看", "别查", "别看",
+		"don't search", "do not search", "don't look up", "do not look up", "not looking for"} {
+		if strings.Contains(value, token) {
+			return false
+		}
+	}
+	for _, token := range []string{"帮我", "请", "看看", "查看", "查找", "查询", "搜索", "搜集", "找一下", "了解", "整理", "总结",
+		"有什么", "有哪些", "有没有", "发生了什么", "show me", "tell me", "look up", "search", "find", "what's", "what are",
+		"latest news", "recent news"} {
+		if strings.Contains(value, token) {
+			return true
+		}
+	}
+	return false
+}
+
 func validConversationRouteAction(action ConversationRouteAction) bool {
 	switch action {
 	case ConversationRouteUpdate, ConversationRouteSteer, ConversationRouteNew, ConversationRouteJoin,

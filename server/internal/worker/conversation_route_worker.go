@@ -310,7 +310,13 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		return true, w.applyObservedConversationRoute(routeCtx, claim, snapshot, decision)
 	}
 	decision := app.ConversationRouteDecision{Action: app.ConversationRouteNew}
-	if classifyContext.Content != "" || len(classifyContext.Candidates) != 0 || classifyContext.ReferenceTaskID != "" ||
+	if canFastStartExplicitNewsRoute(claim, classifyContext) {
+		const acceptancePlan = "我先查几家媒体的原文，核对发布时间，再把要点整理给你。"
+		decision = app.ConversationRouteDecision{Action: app.ConversationRouteNew, Acknowledge: true,
+			TaskTitle: "整理近期新闻", AcceptancePlan: acceptancePlan, AgentToolProfile: task.AgentToolProfileWebResearchParallel,
+			ModelOutput: `{"action":"new","acknowledge":true,"task_title":"整理近期新闻","acceptance_plan":"` + acceptancePlan + `","agent_tool_profile":"web_research_parallel"}`}
+		conversationRouteStage(routeCtx, "route_news_fast_path_selected")
+	} else if classifyContext.Content != "" || len(classifyContext.Candidates) != 0 || classifyContext.ReferenceTaskID != "" ||
 		classifyContext.PreviousUnresolved || classifyContext.SummaryVersion > 0 || classifyContext.ResultReview != nil {
 		classificationStarted := time.Now()
 		conversationRouteStage(routeCtx, "route_classification_started")
@@ -499,6 +505,17 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	}
 	w.observeRouteDecision(claim, decision, "applied")
 	return true, nil
+}
+
+func canFastStartExplicitNewsRoute(claim app.ConversationRouteClaim, value app.ConversationRouteContext) bool {
+	return claim.Input.ResultReviewID == "" && !value.ContentTruncated && !value.CurrentMessageHasAttachments &&
+		!value.CandidateSetIncomplete && !value.TaskCandidateSetIncomplete && !value.RequestCandidateSetIncomplete &&
+		!value.HistoryIncomplete && !value.PreviousUnresolved && !value.PreviousMissing &&
+		!value.PendingPredecessorUnavailable && value.PendingPredecessor == nil && value.ReferenceTaskID == "" &&
+		!value.ReferenceUnavailable && value.ResultReview == nil && len(value.ContentSources) == 0 && len(value.Candidates) == 0 &&
+		len(value.RequestCandidates) == 0 && len(value.AggregationCandidates) == 0 &&
+		strings.Contains(value.Content, strings.TrimSpace(claim.Message.Content)) &&
+		app.ConversationRouteExplicitNewsLookup(claim.Message.Content)
 }
 
 func revalidateConversationRoutePersonalPreferences(ctx context.Context, claim app.ConversationRouteClaim,

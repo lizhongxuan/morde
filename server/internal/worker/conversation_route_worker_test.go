@@ -214,6 +214,43 @@ func newRouteWorkerTest(t *testing.T) (*ConversationRouteWorker, *routeWorkerStu
 	return worker, stub
 }
 
+func TestConversationRouteWorkerFastStartsIndependentNewsLookup(t *testing.T) {
+	worker, stub := newRouteWorkerTest(t)
+	content := "帮我看看昨天有什么新闻"
+	stub.claim.Message = conversation.Message{ID: "m1234567", ConversationID: "c1234567", OwnerID: "u1234567", ActorID: "u1234567",
+		Role: conversation.RoleUser, Content: content, Sequence: 5, CreatedAt: time.Now()}
+	stub.snapshot.Context = app.ConversationRouteContext{ActorID: "u1234567", Content: "先前聊过项目。\n" + content}
+	if _, err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if stub.classifies != 0 || len(stub.applied) != 1 {
+		t.Fatalf("explicit independent news request did not bypass model classification: classified=%d applied=%+v", stub.classifies, stub.applied)
+	}
+	decision := stub.applied[0]
+	if decision.Action != app.ConversationRouteNew || !decision.Acknowledge ||
+		decision.AgentToolProfile != task.AgentToolProfileWebResearchParallel || decision.TaskTitle != "整理近期新闻" ||
+		decision.AcceptancePlan == "" || !app.ValidConversationRouteModelOutput(decision.ModelOutput) {
+		t.Fatalf("fast news route did not produce a safe, acknowledged parallel task: %+v", decision)
+	}
+}
+
+func TestConversationRouteWorkerDoesNotFastStartNewsWithTaskAmbiguity(t *testing.T) {
+	worker, stub := newRouteWorkerTest(t)
+	content := "帮我看看昨天有什么新闻"
+	stub.claim.Message = conversation.Message{ID: "m1234567", ConversationID: "c1234567", OwnerID: "u1234567", ActorID: "u1234567",
+		Role: conversation.RoleUser, Content: content, Sequence: 5, CreatedAt: time.Now()}
+	stub.snapshot.Context = app.ConversationRouteContext{ActorID: "u1234567", Content: content,
+		Candidates: []app.ConversationRouteCandidate{{TaskID: "q1234567", InitiatorID: "u1234567", Status: task.StatusRunning}}}
+	worked, err := worker.RunOnce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stub.classifies != 1 || len(stub.applied) != 1 {
+		t.Fatalf("task ambiguity skipped the existing classifier: worked=%t classified=%d applied=%+v deferred=%d failures=%v snapshot=%+v claim=%+v",
+			worked, stub.classifies, stub.applied, stub.deferred, stub.failures, stub.snapshot.Context, stub.claim)
+	}
+}
+
 func TestConversationRouteWorkerLoadsAndRevalidatesPersonalPreferences(t *testing.T) {
 	expiresAt := time.Now().Add(time.Hour)
 	claim := app.ConversationRouteClaim{

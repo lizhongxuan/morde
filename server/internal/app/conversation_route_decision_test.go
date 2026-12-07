@@ -1351,6 +1351,31 @@ func TestConversationRouteDirectReplyRequiresValidTargetlessText(t *testing.T) {
 	}
 }
 
+func TestConversationRouteExplicitNewsLookupIsNarrowAndRejectsNegation(t *testing.T) {
+	for _, content := range []string{
+		"帮我看看昨天有什么新闻",
+		"帮我看看最近的新闻",
+		"请查询今天的国际新闻",
+		"Show me the latest news",
+	} {
+		if !ConversationRouteExplicitNewsLookup(content) {
+			t.Errorf("clear standalone news lookup was not recognized: %q", content)
+		}
+	}
+	for _, content := range []string{
+		"我昨天看了新闻",
+		"帮我看看上面提到的新闻",
+		"帮我搜一下人工智能新闻",
+		"不要查今天的新闻，继续解释刚才的内容",
+		"帮我写一份新闻稿",
+		"This news story is interesting",
+	} {
+		if ConversationRouteExplicitNewsLookup(content) {
+			t.Errorf("non-lookup or negated news request was fast-routed: %q", content)
+		}
+	}
+}
+
 func TestConversationRouteWebLookupUsesTaskAgentAndSynthesis(t *testing.T) {
 	value := ConversationRouteContext{ActorID: "u1234567", Content: "请搜索公开网站关于日本央行利率政策的说明页"}
 	for _, test := range []struct {
