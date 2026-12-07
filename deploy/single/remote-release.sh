@@ -124,6 +124,20 @@ lines="$5"
 jobs="$6"
 no_fetch="$7"
 
+if [[ -n "$backup" ]]; then
+  safe_tmp_dir=""
+  for candidate_tmp_dir in "$(dirname -- "$backup")/.tmp" /var/backups/morde/.tmp; do
+    if [[ -d "$candidate_tmp_dir" && ! -L "$candidate_tmp_dir" ]] \
+      && [[ "$(stat -c '%u:%a' "$candidate_tmp_dir" 2>/dev/null || true)" == "0:700" ]]; then
+      safe_tmp_dir="$candidate_tmp_dir"
+      break
+    fi
+  done
+  [[ -n "$safe_tmp_dir" ]] || { echo "No root-owned mode-0700 temporary directory is available for backup verification" >&2; exit 6; }
+  TMPDIR="$safe_tmp_dir"
+  export TMPDIR
+fi
+
 assert_clean_source() {
   cd "$src_dir"
   if ! git diff --quiet || ! git diff --cached --quiet; then
