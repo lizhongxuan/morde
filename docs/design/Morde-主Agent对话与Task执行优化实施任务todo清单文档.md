@@ -23,7 +23,7 @@
 
   - **远端部署（2026-12-09）。** `release@838a4ebe` 已推送并由现有 `remote-release.sh` 拉取、备份和部署；数据库迁移从 `315` 到 `341`。Portal 重启后 `/healthz` 正常、`/readyz` 返回 200，`/api/capabilities` 公布 `conversation_result_confirmations_v1`。部署前 P0 smoke 为 `5 pass / 0 fail / 5 exception`；T01/T26/T36 因未配置 `CH_TEST_DATABASE_URL` 跳过数据库测试，T10/T43 要求真实 PC/DSH，均不构成通过证据。部署使用已验证完整性的既有备份；远端 DSH 镜像已切换为与本次 Runtime 源码匹配的固定摘要。
   - **真实客户端阻塞（2026-12-09）。** 当前源码版 `morde-pc` 已连接该 Portal；登录请求收到 HTTP 401“用户名或密码错误”。服务端确认 `admin` 账号存在、状态为 approved、角色为 super_admin，但给定凭据未通过验证；未继续重试、未修改账号。本地 PC 与 iOS 合成 UI 验收均已通过，但真实 PC/iOS 结果确认与真实模型交互尚未执行。此前授权的 DeepSeek 凭据探针也返回 HTTP 401，不能作为可用模型凭据。
-  - **发布进度（2026-12-09）。** MA01 服务端与 PC 功能提交 `838a4ebe` 已部署；当前 `release` 与 `origin/release` 对齐于 `dd963052`，iOS UI 用例和本 TODO 的最新验证记录已在该分支。远端只读复核仍显示源码 `release@838a4ebe`、Portal active、health `ok`、readiness `200`；尚未把 `838a4ebe` 之后的 release 内容再次部署到服务器。
+  - **发布进度（2026-12-09）。** MA01 服务端与 PC 功能提交 `838a4ebe` 已部署；`release` 后续已纳入 iOS UI 用例和本 TODO 的验证记录，并与 `origin/release` 对齐。远端只读复核仍显示源码 `release@838a4ebe`、Portal active、health `ok`、readiness `200`；尚未把 `838a4ebe` 之后的 release 内容再次部署到服务器。
   - **下一步。** 需要一个能登录该测试 Portal 的专用测试账号及可用密码；真实模型验收还需测试服务已配置的可用模型，或有效 DeepSeek API 凭据。收到后继续真实 PC 对话、结果确认和 iOS 同账号验收，并记录结果。MA01 完成前不开始 MA02。
 
 - [ ] **MA02（未开始，依赖 MA01）个人及项目消息进入 DSH 主 Agent**
