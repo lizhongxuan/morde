@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
-  ENGINE_VERSION, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, validChildSummary, validDelegateSelection, validDeferredToolResultFrame,
-  validLateChildTools, validMessageDelivery, validStart, validToolGateResolutionFrame,
+  ENGINE_VERSION, MAIN_CONVERSATION_IDENTITY_FIELDS, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, validChildSummary, validDelegateSelection,
+  validDeferredToolResultFrame, validLateChildTools, validMessageDelivery, validStart, validToolGateResolutionFrame,
 } from './engine.mjs'
 import { decodeToolImages, MAX_FRAME_BYTES } from './ipc.mjs'
 
@@ -12,14 +12,17 @@ const ID = /^[A-Za-z0-9_-]{1,128}$/
 const ACCOUNT_RUNTIME_PROTOCOL_VERSION = 3
 const MAX_CONCURRENT_TASKS = 16
 const MAX_CONCURRENT_COORDINATORS = 16
+const MAX_CONCURRENT_MAIN_CONVERSATIONS = 16
 const MAX_CONCURRENT_TASK_VALIDATION_REVIEWS = 16
 const MAX_COORDINATOR_MESSAGE_HISTORY = 4096
+const MAX_MAIN_CONVERSATION_MESSAGE_HISTORY = 4096
 // shortcut: retain at most 4096 outstanding tool identities from retired Tasks; raise only if measured Task churn needs a larger late-result window.
 const MAX_LATE_TOOL_RESULTS = 4096
 // shortcut: retain at most 4096 outstanding checkpoint/child replies from retired Tasks; older replies fail closed.
 const MAX_LATE_TASK_RESPONSES = 4096
 // shortcut: retain at most 4096 outstanding checkpoint replies from retired Coordinators; older replies fail closed.
 const MAX_LATE_COORDINATOR_RESPONSES = 4096
+const MAX_LATE_MAIN_CONVERSATION_RESPONSES = 4096
 const MAX_DELEGATE_OBJECTIVE_BYTES = 32 * 1024
 const MAX_TOOL_OUTPUT_BYTES = 1024 * 1024
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/
@@ -42,6 +45,7 @@ const TASK_FENCE_FIELDS = ['task_id', 'owner_id', 'agent_id', 'session_id', 'gen
 const TASK_AGENT_ACTIVITY_PHASES = new Set(['model', 'tool', 'subagent', 'checkpoint'])
 const TASK_AGENT_ACTIVITY_STATES = new Set(['started', 'waiting', 'completed', 'failed', 'cancelled'])
 const COORDINATOR_FENCE_FIELDS = ['context_role', 'conversation_id', 'message_id', 'owner_id', 'actor_id', 'agent_id', 'generation', 'authorization_version', 'session_id', 'purpose', 'operation_id']
+const MAIN_CONVERSATION_FENCE_FIELDS = MAIN_CONVERSATION_IDENTITY_FIELDS
 const TASK_VALIDATION_REVIEW_FENCE_FIELDS = TASK_VALIDATION_REVIEW_IDENTITY_FIELDS
 const RUNTIME_FIELDS = ['server_instance_id', 'owner_id', 'runtime_id', 'runtime_generation', 'max_concurrent_tasks']
 const RUNTIME_START_KEYS = ['type', 'version', ...RUNTIME_FIELDS]
@@ -56,6 +60,15 @@ const COORDINATOR_START_KEYS = [
   'type', 'version', ...COORDINATOR_FENCE_FIELDS, 'server_instance_id', 'runtime_id', 'runtime_generation',
   'runtime_sequence', 'model', 'tools', 'system_prompt', 'prompt', 'resume',
   'checkpoint_through_seq', 'checkpoint_sha256', 'max_tokens', 'context_window_tokens', 'source_messages', 'previous_summary', 'measure_only',
+]
+const MAIN_CONVERSATION_START_KEYS = [
+  'type', 'version', ...MAIN_CONVERSATION_FENCE_FIELDS, 'message_id', 'authorization_version', 'server_instance_id', 'runtime_id',
+  'runtime_generation', 'runtime_sequence', 'model', 'tools', 'system_prompt', 'initial_message', 'resume',
+  'checkpoint_through_seq', 'checkpoint_sha256', 'max_tokens', 'context_window_tokens',
+]
+const MAIN_CONVERSATION_PROCESS_ADMIT_KEYS = [
+  'type', 'server_instance_id', 'owner_id', 'runtime_id', 'runtime_generation', 'runtime_sequence',
+  ...MAIN_CONVERSATION_FENCE_FIELDS.filter(key => key !== 'owner_id'),
 ]
 const COORDINATOR_PROCESS_ADMIT_KEYS = [
   'type', 'server_instance_id', 'owner_id', 'runtime_id', 'runtime_generation', 'runtime_sequence',
@@ -331,8 +344,57 @@ function matchesLateCoordinatorResponse(frame, pending, runtime) {
     /^[a-f0-9]{64}$/.test(frame.sha256) && createHash('sha256').update(frame.payload).digest('hex') === frame.sha256
 }
 
+function mainConversationResponseKey(type, id, runtimeSequence) {
+  return JSON.stringify([runtimeSequence, type, id])
+}
+
+function pendingMainConversationResponse(frame, mainConversation) {
+  const responseType = ({ checkpoint: 'checkpoint_ack', checkpoint_read: 'checkpoint_page' })[frame.type]
+  if (!responseType) return undefined
+  if (!ID.test(frame.id ?? '') || !Number.isSafeInteger(mainConversation.runtimeSequence) || mainConversation.runtimeSequence < 1) {
+    throw new Error('invalid main conversation response identity')
+  }
+  const pending = { responseType, id: frame.id, runtimeSequence: mainConversation.runtimeSequence, fence: mainConversation.fence }
+  if (frame.type === 'checkpoint') {
+    pending.through = frame.through_seq
+    pending.digest = frame.sha256
+  } else {
+    pending.from = frame.from_seq
+  }
+  pending.key = mainConversationResponseKey(responseType, frame.id, mainConversation.runtimeSequence)
+  return pending
+}
+
+function matchesLateMainConversationResponse(frame, pending, runtime) {
+  const accountKeys = ['server_instance_id', 'runtime_id', 'runtime_generation', 'runtime_sequence']
+  if (frame.type !== pending.responseType || frame.id !== pending.id || frame.runtime_sequence !== pending.runtimeSequence ||
+      frame.server_instance_id !== runtime.server_instance_id || frame.runtime_id !== runtime.runtime_id ||
+      frame.runtime_generation !== runtime.runtime_generation ||
+      MAIN_CONVERSATION_FENCE_FIELDS.some(key => frame[key] !== pending.fence[key])) return false
+  const base = ['type', ...MAIN_CONVERSATION_FENCE_FIELDS, 'id', 'ok', ...accountKeys]
+  if (frame.type === 'checkpoint_ack') {
+    return exactKeys(frame, [...base, 'through_seq', 'sha256']) && typeof frame.ok === 'boolean' &&
+      frame.through_seq === pending.through && frame.sha256 === pending.digest
+  }
+  return exactKeys(frame, [...base, 'from_seq', 'through_seq', 'payload', 'sha256']) && typeof frame.ok === 'boolean' &&
+    frame.from_seq === pending.from && Number.isSafeInteger(frame.through_seq) && frame.through_seq >= frame.from_seq &&
+    typeof frame.payload === 'string' && Buffer.byteLength(frame.payload) <= MAX_FRAME_BYTES / 2 &&
+    /^[a-f0-9]{64}$/.test(frame.sha256) && createHash('sha256').update(frame.payload).digest('hex') === frame.sha256
+}
+
 function coordinatorFence(frame) {
   return Object.fromEntries(COORDINATOR_FENCE_FIELDS.map(key => [key, frame[key]]))
+}
+
+function mainConversationFence(frame) {
+  return Object.fromEntries(MAIN_CONVERSATION_FENCE_FIELDS.map(key => [key, frame[key]]))
+}
+
+function validMainConversationFence(fence) {
+  return fence.context_role === 'main_conversation' &&
+    MAIN_CONVERSATION_FENCE_FIELDS.filter(key => !['context_role', 'generation'].includes(key)).every(key =>
+      typeof fence[key] === 'string' && ID.test(fence[key])) &&
+    Number.isSafeInteger(fence.generation) && fence.generation > 0
 }
 
 function validCoordinatorFence(fence) {
@@ -361,6 +423,16 @@ function validTaskValidationReviewFence(fence) {
 
 function coordinatorMessageKey(fence) {
   return JSON.stringify([fence.conversation_id, fence.session_id, fence.message_id])
+}
+
+function mainConversationMessageKey(fence, messageID = '') {
+  return JSON.stringify([fence.conversation_id, fence.session_id, messageID])
+}
+
+function mainConversationStartContentDigest(frame) {
+  const content = { ...frame }
+  for (const field of ['runtime_sequence', 'resume', 'checkpoint_through_seq', 'checkpoint_sha256']) delete content[field]
+  return startDigest(content)
 }
 
 function coordinatorStartContentDigest(frame) {
@@ -409,6 +481,21 @@ function validAccountCoordinatorStart(frame, runtime) {
   return Object.keys(frame).every(key => COORDINATOR_START_KEYS.includes(key)) && frame.type === 'coordinator_start' && frame.version === 1 &&
     validCoordinatorFence(coordinatorFence(frame)) && Array.isArray(frame.tools) && frame.tools.length === 0 &&
     validStart(start) && Number.isSafeInteger(frame.runtime_sequence) && frame.runtime_sequence > 0 &&
+    frame.owner_id === runtime.owner_id && frame.server_instance_id === runtime.server_instance_id &&
+    frame.runtime_id === runtime.runtime_id && frame.runtime_generation === runtime.runtime_generation
+}
+
+function validAccountMainConversationStart(frame, runtime) {
+  const { server_instance_id: _serverInstanceID, runtime_id: _runtimeID,
+    runtime_generation: _runtimeGeneration, runtime_sequence: _runtimeSequence, ...start } = frame
+  start.type = 'start'
+  return Object.keys(frame).every(key => MAIN_CONVERSATION_START_KEYS.includes(key)) &&
+    MAIN_CONVERSATION_START_KEYS.filter(key => !['max_tokens', 'context_window_tokens', 'checkpoint_through_seq', 'checkpoint_sha256'].includes(key))
+      .every(key => Object.hasOwn(frame, key)) &&
+    frame.type === 'main_conversation_start' && frame.version === 1 && validMainConversationFence(mainConversationFence(frame)) &&
+    /^m[a-z0-9]{7}$/.test(frame.message_id ?? '') && Number.isSafeInteger(frame.authorization_version) && frame.authorization_version > 0 &&
+    Array.isArray(frame.tools) && frame.tools.length === 0 && validStart(start) &&
+    Number.isSafeInteger(frame.runtime_sequence) && frame.runtime_sequence > 0 &&
     frame.owner_id === runtime.owner_id && frame.server_instance_id === runtime.server_instance_id &&
     frame.runtime_id === runtime.runtime_id && frame.runtime_generation === runtime.runtime_generation
 }
@@ -539,6 +626,72 @@ function validCoordinatorResponseFrame(frame, identity) {
   return false
 }
 
+function validMainConversationChildFrame(frame, mainConversation) {
+  const base = ['type', ...MAIN_CONVERSATION_FENCE_FIELDS]
+  const identity = mainConversation.fence
+  if (!validMainConversationFence(mainConversationFence(frame)) ||
+      MAIN_CONVERSATION_FENCE_FIELDS.some(key => frame[key] !== identity[key])) return false
+  if (frame.type === 'checkpoint') {
+    return exactKeys(frame, [...base, 'id', 'from_seq', 'through_seq', 'payload', 'sha256']) && ID.test(frame.id ?? '') &&
+      Number.isSafeInteger(frame.from_seq) && frame.from_seq >= 0 && Number.isSafeInteger(frame.through_seq) &&
+      frame.through_seq >= frame.from_seq && typeof frame.payload === 'string' &&
+      Buffer.byteLength(frame.payload) <= MAX_FRAME_BYTES / 2 && /^[a-f0-9]{64}$/.test(frame.sha256)
+  }
+  if (frame.type === 'checkpoint_read') {
+    return exactKeys(frame, [...base, 'id', 'from_seq']) && ID.test(frame.id ?? '') &&
+      Number.isSafeInteger(frame.from_seq) && frame.from_seq >= 0
+  }
+  if (frame.type === 'model') {
+    const fields = ['id', 'through_seq', 'request', 'sha256']
+    if (Object.hasOwn(frame, 'purpose')) fields.push('purpose')
+    return exactKeys(frame, [...base, ...fields]) && (!Object.hasOwn(frame, 'purpose') || frame.purpose === 'compaction') &&
+      ID.test(frame.id ?? '') &&
+      Number.isSafeInteger(frame.through_seq) && frame.through_seq >= 0 && frame.request && typeof frame.request === 'object' &&
+      !Array.isArray(frame.request) && Array.isArray(frame.request.tools) && frame.request.tools.length === 0 &&
+      /^[a-f0-9]{64}$/.test(frame.sha256)
+  }
+  if (frame.type === 'model_cancel') return exactKeys(frame, [...base, 'id']) && ID.test(frame.id ?? '')
+  if (frame.type === 'main_conversation_settled') {
+    return exactKeys(frame, [...base, 'message_id', 'authorization_version', 'through_seq', 'result']) &&
+      frame.message_id === mainConversation.messageID && frame.authorization_version === mainConversation.authorizationVersion &&
+      Number.isSafeInteger(frame.through_seq) && frame.through_seq >= 0 && typeof frame.result === 'string' &&
+      frame.result.isWellFormed() && frame.result.trim() !== '' && Buffer.byteLength(frame.result, 'utf8') <= MAX_TOOL_OUTPUT_BYTES
+  }
+  if (frame.type === 'main_conversation_terminated') {
+    return exactKeys(frame, [...base, 'message_id', 'authorization_version', 'through_seq', 'reason']) &&
+      frame.message_id === mainConversation.messageID && frame.authorization_version === mainConversation.authorizationVersion &&
+      Number.isSafeInteger(frame.through_seq) && frame.through_seq >= -1 &&
+      typeof frame.reason === 'string' && frame.reason.length > 0 && frame.reason.length <= 128
+  }
+  return false
+}
+
+function validMainConversationResponseFrame(frame, identity) {
+  const base = ['type', ...MAIN_CONVERSATION_FENCE_FIELDS]
+  if (!validMainConversationFence(mainConversationFence(frame)) ||
+      MAIN_CONVERSATION_FENCE_FIELDS.some(key => frame[key] !== identity[key])) return false
+  if (frame.type === 'checkpoint_ack') {
+    return exactKeys(frame, [...base, 'id', 'ok', 'through_seq', 'sha256']) && ID.test(frame.id ?? '') &&
+      typeof frame.ok === 'boolean' && Number.isSafeInteger(frame.through_seq) && frame.through_seq >= 0 && /^[a-f0-9]{64}$/.test(frame.sha256)
+  }
+  if (frame.type === 'checkpoint_page') {
+    return exactKeys(frame, [...base, 'id', 'ok', 'from_seq', 'through_seq', 'payload', 'sha256']) && ID.test(frame.id ?? '') &&
+      typeof frame.ok === 'boolean' && Number.isSafeInteger(frame.from_seq) && frame.from_seq >= 0 &&
+      Number.isSafeInteger(frame.through_seq) && frame.through_seq >= frame.from_seq && typeof frame.payload === 'string' &&
+      Buffer.byteLength(frame.payload) <= MAX_FRAME_BYTES / 2 && /^[a-f0-9]{64}$/.test(frame.sha256)
+  }
+  if (frame.type === 'model_chunk') {
+    return exactKeys(frame, [...base, 'id', 'index', 'chunk']) && ID.test(frame.id ?? '') &&
+      Number.isSafeInteger(frame.index) && frame.index >= 0 && frame.chunk && typeof frame.chunk === 'object' && !Array.isArray(frame.chunk)
+  }
+  if (frame.type === 'model_end') {
+    if (exactKeys(frame, [...base, 'id', 'ok'])) return ID.test(frame.id ?? '') && typeof frame.ok === 'boolean'
+    return exactKeys(frame, [...base, 'id', 'ok', 'failure_code']) && ID.test(frame.id ?? '') && frame.ok === false &&
+      frame.failure_code === 'CONTEXT_WINDOW_EXCEEDED'
+  }
+  return false
+}
+
 function frameBytes(frame) {
   const bytes = Buffer.from(`${JSON.stringify(frame)}\n`)
   if (bytes.length > MAX_FRAME_BYTES) throw new Error('runtime frame exceeds limit')
@@ -567,14 +720,19 @@ export class AccountRuntime {
     this.lateToolResults = new Map()
     this.lateTaskResponses = new Map()
     this.lateCoordinatorResponses = new Map()
+    this.lateMainConversationResponses = new Map()
     this.coordinators = new Map()
+    this.mainConversations = new Map()
     this.taskValidationReviews = new Map()
     this.coordinatorMessages = new Map()
+    this.mainConversationMessages = new Map()
     this.activeTaskIDs = new Set()
     this.lastRuntimeSequence = 0
     this.lastAcceptedStart = undefined
     this.lastCoordinatorSequence = 0
     this.lastAcceptedCoordinatorStart = undefined
+    this.lastMainConversationSequence = 0
+    this.lastAcceptedMainConversationStart = undefined
     this.lastTaskValidationReviewSequence = 0
     this.lastAcceptedTaskValidationReviewStart = undefined
     this.buffer = Buffer.alloc(0)
@@ -684,6 +842,14 @@ export class AccountRuntime {
       await this.startCoordinator(frame)
       return
     }
+    if (frame.type === 'main_conversation_process_admit') {
+      await this.admitMainConversationProcess(frame)
+      return
+    }
+    if (frame.type === 'main_conversation_start') {
+      await this.startMainConversation(frame)
+      return
+    }
     if (frame.type === 'task_validation_review_process_admit') {
       await this.admitTaskValidationReviewProcess(frame)
       return
@@ -704,8 +870,16 @@ export class AccountRuntime {
       await this.routeCoordinatorFrame(frame)
       return
     }
+    if (frame.type === 'main_conversation_cancel') {
+      await this.routeMainConversationFrame(frame)
+      return
+    }
     if (frame.context_role === 'coordinator') {
       await this.routeCoordinatorFrame(frame)
+      return
+    }
+    if (frame.context_role === 'main_conversation') {
+      await this.routeMainConversationFrame(frame)
       return
     }
     await this.routeTaskFrame(frame)
@@ -898,6 +1072,125 @@ export class AccountRuntime {
     }
   }
 
+  async startMainConversation(frame) {
+    if (this.stopping) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), code: 'runtime_stopping' })
+      return
+    }
+    const fence = mainConversationFence(frame)
+    if (!validMainConversationFence(fence) || !validAccountMainConversationStart(frame, this.runtime)) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), code: frame.owner_id !== this.runtime.owner_id ? 'owner_mismatch' : 'invalid_main_conversation_start' })
+      return
+    }
+    const key = fence.session_id
+    const messageKey = mainConversationMessageKey(fence, frame.message_id)
+    const digest = startDigest(frame)
+    const contentDigest = mainConversationStartContentDigest(frame)
+    if (frame.runtime_sequence <= this.lastMainConversationSequence) {
+      if (frame.runtime_sequence < this.lastMainConversationSequence) {
+        await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'stale_runtime_sequence' })
+        return
+      }
+      const previous = this.lastAcceptedMainConversationStart
+      if (!previous || previous.digest !== digest) {
+        await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'runtime_sequence_conflict' })
+        return
+      }
+      if (!this.mainConversations.has(key)) {
+        const settled = this.mainConversationMessages.get(messageKey)?.terminal
+        if (settled && settled.message_id === frame.message_id && settled.authorization_version === frame.authorization_version) {
+          await this.send({ ...settled, ...runtimeFields(this.runtime), runtime_sequence: frame.runtime_sequence, ...fence })
+        } else {
+          await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, message_id: frame.message_id,
+            authorization_version: frame.authorization_version, code: 'main_conversation_start_already_settled' })
+        }
+        return
+      }
+      await this.send({ type: 'main_conversation_started', ...runtimeFields(this.runtime),
+        runtime_sequence: frame.runtime_sequence, ...fence, message_id: frame.message_id,
+        authorization_version: frame.authorization_version })
+      return
+    }
+    const active = this.mainConversations.get(key)
+    if (active) {
+      if (active.messageKey === messageKey && active.contentDigest === contentDigest) {
+        this.lastMainConversationSequence = frame.runtime_sequence
+        active.runtimeSequence = frame.runtime_sequence
+        this.lastAcceptedMainConversationStart = { digest, key, messageKey, runtimeSequence: frame.runtime_sequence }
+        await this.send({ type: 'main_conversation_started', ...runtimeFields(this.runtime),
+          runtime_sequence: frame.runtime_sequence, ...active.fence, message_id: active.startFrame.message_id,
+          authorization_version: active.startFrame.authorization_version })
+      } else {
+        await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence,
+          message_id: frame.message_id, authorization_version: frame.authorization_version, code: 'main_conversation_session_busy' })
+      }
+      return
+    }
+    const previousMessage = this.mainConversationMessages.get(messageKey)
+    if (previousMessage) {
+      if (previousMessage.contentDigest !== contentDigest) {
+        await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence,
+          message_id: frame.message_id, authorization_version: frame.authorization_version, code: 'main_conversation_message_conflict' })
+        return
+      }
+      if (previousMessage.state === 'starting' || previousMessage.state === 'active') {
+        await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence,
+          message_id: frame.message_id, authorization_version: frame.authorization_version, code: 'main_conversation_session_busy' })
+        return
+      }
+    }
+    if (this.mainConversations.size >= MAX_CONCURRENT_MAIN_CONVERSATIONS) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence,
+        message_id: frame.message_id, authorization_version: frame.authorization_version, code: 'main_conversation_capacity_exceeded' })
+      return
+    }
+
+    const mainConversation = {
+      fence, key, messageKey, contentDigest, runtimeSequence: frame.runtime_sequence,
+      messageID: frame.message_id, authorizationVersion: frame.authorization_version,
+      outputBuffer: Buffer.alloc(0), outputFrames: Promise.resolve(), ready: deferred(), started: deferred(),
+      spawned: deferred(), closed: deferred(), finished: deferred(), accepted: false, terminal: false,
+      terminating: false, terminated: false, startFrame: frame, admitted: false, pendingResponses: new Map(),
+    }
+    this.mainConversations.set(key, mainConversation)
+    this.rememberMainConversationMessage(messageKey, { contentDigest, state: 'starting' })
+    try {
+      mainConversation.child = spawn(process.execPath, [fileURLToPath(new URL('../bin.mjs', import.meta.url))], {
+        cwd: this.workspaceCwd,
+        env: taskEnvironment(),
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'ignore'],
+      })
+      mainConversation.child.once('spawn', () => mainConversation.spawned.resolve())
+      mainConversation.child.once('error', error => mainConversation.spawned.reject(error))
+      mainConversation.child.stdout.on('data', chunk => this.receiveMainConversationOutput(mainConversation, chunk))
+      mainConversation.child.once('close', (code, signal) => {
+        mainConversation.exit = { code, signal }
+        if (!mainConversation.readyReceived && !mainConversation.accepted) mainConversation.startFailed = true
+        mainConversation.closed.resolve(mainConversation.exit)
+        mainConversation.ready.reject(new Error('main conversation process closed before ready'))
+        void this.finishClosedMainConversation(mainConversation)
+      })
+      mainConversation.child.stdin.on('error', () => {})
+      await timeout(mainConversation.spawned.promise, TASK_START_TIMEOUT_MS)
+      this.lastMainConversationSequence = frame.runtime_sequence
+      mainConversation.startDigest = digest
+      await this.send({ type: 'main_conversation_process_ready', ...runtimeFields(this.runtime),
+        runtime_sequence: frame.runtime_sequence, ...fence, message_id: frame.message_id,
+        authorization_version: frame.authorization_version, container_pid: mainConversation.child.pid })
+    } catch {
+      mainConversation.startFailed = !mainConversation.accepted
+      mainConversation.startDispatchFailed = mainConversation.accepted
+      if (mainConversation.startDispatchFailed) {
+        mainConversation.terminating = true
+        mainConversation.terminateReason = 'main_conversation_start_dispatch_failed'
+      }
+      mainConversation.started.resolve()
+      await this.stopMainConversationProcess(mainConversation).catch(() => {})
+      await timeout(mainConversation.finished.promise, TASK_STOP_TIMEOUT_MS).catch(() => {})
+    }
+  }
+
   async startTaskValidationReview(frame) {
     if (this.stopping) {
       await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), code: 'runtime_stopping' })
@@ -1079,6 +1372,70 @@ export class AccountRuntime {
       coordinator.started.resolve()
       await this.stopCoordinatorProcess(coordinator).catch(() => {})
       await timeout(coordinator.finished.promise, TASK_STOP_TIMEOUT_MS).catch(() => {})
+    }
+  }
+
+  rememberMainConversationMessage(key, value) {
+    this.mainConversationMessages.set(key, value)
+    while (this.mainConversationMessages.size > MAX_MAIN_CONVERSATION_MESSAGE_HISTORY) {
+      let removed = false
+      for (const [candidate, message] of this.mainConversationMessages) {
+        if (message.state === 'starting' || message.state === 'active') continue
+        this.mainConversationMessages.delete(candidate)
+        removed = true
+        break
+      }
+      if (!removed) break
+    }
+  }
+
+  async admitMainConversationProcess(frame) {
+    const fence = mainConversationFence(frame)
+    if (!exactKeys(frame, MAIN_CONVERSATION_PROCESS_ADMIT_KEYS) || !validMainConversationFence(fence) ||
+        frame.server_instance_id !== this.runtime.server_instance_id || frame.owner_id !== this.runtime.owner_id ||
+        frame.runtime_id !== this.runtime.runtime_id || frame.runtime_generation !== this.runtime.runtime_generation) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), code: 'invalid_main_conversation_process_admission' })
+      return
+    }
+    const mainConversation = this.mainConversations.get(fence.session_id)
+    if (!mainConversation || MAIN_CONVERSATION_FENCE_FIELDS.some(key => mainConversation.fence[key] !== fence[key]) ||
+        mainConversation.runtimeSequence !== frame.runtime_sequence || mainConversation.admitted || mainConversation.accepted) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'main_conversation_process_admission_mismatch' })
+      return
+    }
+    mainConversation.admitted = true
+    void this.finishMainConversationStart(mainConversation)
+      .catch(() => this.terminateMainConversation(mainConversation, 'main_conversation_start_dispatch_failed'))
+  }
+
+  async finishMainConversationStart(mainConversation) {
+    try {
+      await mainConversation.spawned.promise
+      const { server_instance_id: _serverInstanceID, runtime_id: _runtimeID,
+        runtime_generation: _runtimeGeneration, runtime_sequence: _runtimeSequence, ...startFrame } = mainConversation.startFrame
+      await this.writeMainConversationInput(mainConversation, { ...startFrame, type: 'start' })
+      await timeout(mainConversation.ready.promise, TASK_START_TIMEOUT_MS)
+      if (mainConversation.exit) throw new Error('main conversation process exited before readiness')
+      if (!this.lastAcceptedMainConversationStart || mainConversation.runtimeSequence >= this.lastAcceptedMainConversationStart.runtimeSequence) {
+        this.lastAcceptedMainConversationStart = { digest: mainConversation.startDigest, key: mainConversation.key,
+          messageKey: mainConversation.messageKey, runtimeSequence: mainConversation.runtimeSequence }
+      }
+      mainConversation.accepted = true
+      this.mainConversationMessages.get(mainConversation.messageKey).state = 'active'
+      await this.send({ type: 'main_conversation_started', ...runtimeFields(this.runtime),
+        runtime_sequence: mainConversation.runtimeSequence, ...mainConversation.fence,
+        message_id: mainConversation.messageID, authorization_version: mainConversation.authorizationVersion })
+      mainConversation.started.resolve()
+    } catch {
+      mainConversation.startFailed = !mainConversation.accepted
+      mainConversation.startDispatchFailed = mainConversation.accepted
+      if (mainConversation.startDispatchFailed) {
+        mainConversation.terminating = true
+        mainConversation.terminateReason = 'main_conversation_start_dispatch_failed'
+      }
+      mainConversation.started.resolve()
+      await this.stopMainConversationProcess(mainConversation).catch(() => {})
+      await timeout(mainConversation.finished.promise, TASK_STOP_TIMEOUT_MS).catch(() => {})
     }
   }
 
@@ -1386,6 +1743,114 @@ export class AccountRuntime {
       throw error
     }
     if (pending) coordinator.pendingResponses.delete(responseKey)
+  }
+
+  async routeMainConversationFrame(frame) {
+    const fence = mainConversationFence(frame)
+    const accountScope = ['server_instance_id', 'runtime_id', 'runtime_generation']
+    if (!validMainConversationFence(fence)) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), code: 'main_conversation_fence_required' })
+      return
+    }
+    if (frame.owner_id !== this.runtime.owner_id) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'owner_mismatch' })
+      return
+    }
+    if (!Number.isSafeInteger(frame.runtime_sequence) || frame.runtime_sequence < 1 ||
+        accountScope.some(key => !Object.hasOwn(frame, key)) ||
+        accountScope.some(key => frame[key] !== this.runtime[key])) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'main_conversation_runtime_fence_mismatch' })
+      return
+    }
+    const cleanFrame = { ...frame }
+    for (const key of [...accountScope, 'runtime_sequence']) delete cleanFrame[key]
+    const mainConversation = this.mainConversations.get(fence.session_id)
+    const validFrame = frame.type === 'main_conversation_cancel'
+      ? exactKeys(cleanFrame, ['type', ...MAIN_CONVERSATION_FENCE_FIELDS, 'message_id', 'authorization_version']) &&
+        frame.message_id === mainConversation?.messageID && frame.authorization_version === mainConversation?.authorizationVersion
+      : ['checkpoint_ack', 'checkpoint_page', 'model_chunk', 'model_end'].includes(frame.type) &&
+        validMainConversationResponseFrame(cleanFrame, fence)
+    if (!validFrame) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'invalid_main_conversation_frame' })
+      return
+    }
+    const responseKey = ['checkpoint_ack', 'checkpoint_page'].includes(frame.type)
+      ? mainConversationResponseKey(frame.type, frame.id, frame.runtime_sequence) : undefined
+    if (responseKey && this.lateMainConversationResponses.has(responseKey)) {
+      const late = this.lateMainConversationResponses.get(responseKey)
+      if (!matchesLateMainConversationResponse(frame, late, this.runtime)) {
+        await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'late_main_conversation_response_mismatch' })
+        return
+      }
+      this.lateMainConversationResponses.delete(responseKey)
+      return
+    }
+    if (!mainConversation) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'unknown_main_conversation' })
+      return
+    }
+    if (MAIN_CONVERSATION_FENCE_FIELDS.some(key => mainConversation.fence[key] !== fence[key])) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'main_conversation_fence_mismatch' })
+      return
+    }
+    if (frame.runtime_sequence !== mainConversation.runtimeSequence) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'main_conversation_runtime_sequence_mismatch' })
+      return
+    }
+    const pending = responseKey ? mainConversation.pendingResponses.get(responseKey) : undefined
+    if (mainConversation.exit) {
+      if (pending && matchesLateMainConversationResponse(frame, pending, this.runtime)) {
+        mainConversation.pendingResponses.delete(responseKey)
+        return
+      }
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence,
+        code: pending ? 'late_main_conversation_response_mismatch' : 'main_conversation_process_exited' })
+      return
+    }
+    if (responseKey && (!pending || !matchesLateMainConversationResponse(frame, pending, this.runtime))) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'main_conversation_response_mismatch' })
+      return
+    }
+    if (frame.type === 'main_conversation_cancel') {
+      if (mainConversation.terminating) return
+      mainConversation.terminating = true
+      mainConversation.terminateReason = 'cancelled'
+      if (!mainConversation.accepted) {
+        void this.terminateMainConversation(mainConversation, 'cancelled')
+        return
+      }
+      await this.writeMainConversationInput(mainConversation, {
+        type: 'cancel', ...mainConversation.fence, message_id: mainConversation.messageID,
+        authorization_version: mainConversation.authorizationVersion,
+      }).catch(() => this.terminateMainConversation(mainConversation, 'cancel_failed'))
+      mainConversation.cancelTimer = setTimeout(() => void this.terminateMainConversation(mainConversation, 'cancel_timeout'), TASK_STOP_TIMEOUT_MS)
+      mainConversation.cancelTimer.unref?.()
+      return
+    }
+    if (!mainConversation.accepted) {
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'main_conversation_not_running' })
+      return
+    }
+    try {
+      await this.writeMainConversationInput(mainConversation, cleanFrame)
+    } catch {
+      if (mainConversation.exit && pending && matchesLateMainConversationResponse(frame, pending, this.runtime)) {
+        mainConversation.pendingResponses.delete(responseKey)
+        return
+      }
+      await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'main_conversation_response_dispatch_failed' })
+      return
+    }
+    if (pending) mainConversation.pendingResponses.delete(responseKey)
+  }
+
+  async writeMainConversationInput(mainConversation, frame) {
+    if (!mainConversation.child?.stdin || mainConversation.child.stdin.destroyed || mainConversation.exit) {
+      throw new Error('main conversation process input is unavailable')
+    }
+    await new Promise((resolve, reject) => {
+      mainConversation.child.stdin.write(frameBytes(frame), error => error ? reject(error) : resolve())
+    })
   }
 
   async routeTaskValidationReviewFrame(frame) {
@@ -1717,6 +2182,175 @@ export class AccountRuntime {
     }
   }
 
+  receiveMainConversationOutput(mainConversation, chunk) {
+    if (mainConversation.terminated) return
+    mainConversation.outputBuffer = Buffer.concat([mainConversation.outputBuffer,
+      Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)])
+    for (;;) {
+      const end = mainConversation.outputBuffer.indexOf(10)
+      if (end < 0) {
+        if (mainConversation.outputBuffer.length >= MAX_FRAME_BYTES) this.terminateMainConversation(mainConversation, 'internal_frame_too_large')
+        return
+      }
+      const line = mainConversation.outputBuffer.subarray(0, end)
+      mainConversation.outputBuffer = mainConversation.outputBuffer.subarray(end + 1)
+      if (end >= MAX_FRAME_BYTES) {
+        this.terminateMainConversation(mainConversation, 'internal_frame_too_large')
+        return
+      }
+      mainConversation.outputFrames = mainConversation.outputFrames.then(async () => {
+        let frame
+        try {
+          frame = JSON.parse(UTF8_DECODER.decode(line))
+        } catch {
+          return this.terminateMainConversation(mainConversation, 'invalid_internal_frame')
+        }
+        if (!frame || typeof frame !== 'object' || Array.isArray(frame) || typeof frame.type !== 'string') {
+          throw new Error('invalid internal main conversation frame')
+        }
+        if (!mainConversation.readyReceived) {
+          if (Object.keys(frame).sort().join(',') !== 'engine,engine_version,type,version' || frame.type !== 'ready' ||
+              frame.version !== 1 || frame.engine !== 'dsh' || frame.engine_version !== ENGINE_VERSION) {
+            throw new Error('invalid main conversation readiness frame')
+          }
+          mainConversation.readyReceived = true
+          mainConversation.ready.resolve()
+          return
+        }
+        if (frame.type === 'ready') throw new Error('duplicate main conversation readiness frame')
+        await mainConversation.started.promise
+        if (mainConversation.startDispatchFailed) return
+        if (frame.type === 'failed') {
+          const valid = exactKeys(frame, ['type', 'code']) || exactKeys(frame, ['type', 'code', 'reason'])
+          if (!valid || typeof frame.code !== 'string' || frame.code.length < 1 || frame.code.length > 128 ||
+              Object.hasOwn(frame, 'reason') && (typeof frame.reason !== 'string' || frame.reason.length > 1024)) {
+            throw new Error('invalid main conversation failure frame')
+          }
+          if (mainConversation.terminalFrame) throw new Error('duplicate main conversation terminal frame')
+          mainConversation.terminalFrame = { type: 'main_conversation_failed', code: frame.code,
+            ...(typeof frame.reason === 'string' ? { reason: frame.reason.slice(0, 1024) } : {}) }
+          mainConversation.terminal = true
+          return
+        }
+        if (!validMainConversationChildFrame(frame, mainConversation)) throw new Error('invalid main conversation output fence')
+        if (['main_conversation_settled', 'main_conversation_terminated'].includes(frame.type)) {
+          if (mainConversation.terminalFrame) throw new Error('duplicate main conversation terminal frame')
+          mainConversation.terminalFrame = frame
+          mainConversation.terminal = true
+          return
+        }
+        const pending = pendingMainConversationResponse(frame, mainConversation)
+        if (pending) {
+          if (mainConversation.pendingResponses.has(pending.key) || this.lateMainConversationResponses.has(pending.key) ||
+              mainConversation.pendingResponses.size >= MAX_LATE_MAIN_CONVERSATION_RESPONSES) {
+            throw new Error('duplicate or excessive main conversation response identity')
+          }
+          mainConversation.pendingResponses.set(pending.key, pending)
+        }
+        await this.send({ ...frame, ...runtimeFields(this.runtime), runtime_sequence: mainConversation.runtimeSequence,
+          ...mainConversation.fence })
+      }).catch(() => this.terminateMainConversation(mainConversation, 'output_failed'))
+    }
+  }
+
+  async finishClosedMainConversation(mainConversation) {
+    if (mainConversation.finishing) return mainConversation.finished.promise
+    mainConversation.finishing = true
+    await mainConversation.outputFrames
+    for (const [key, pending] of mainConversation.pendingResponses) {
+      this.lateMainConversationResponses.set(key, pending)
+      while (this.lateMainConversationResponses.size > MAX_LATE_MAIN_CONVERSATION_RESPONSES) {
+        this.lateMainConversationResponses.delete(this.lateMainConversationResponses.keys().next().value)
+      }
+    }
+    mainConversation.pendingResponses.clear()
+    clearTimeout(mainConversation.cancelTimer)
+    const message = this.mainConversationMessages.get(mainConversation.messageKey)
+    if (mainConversation.startFailed || !mainConversation.accepted || mainConversation.startDispatchFailed) {
+      const frame = { type: 'main_conversation_failed', ...runtimeFields(this.runtime),
+        runtime_sequence: mainConversation.runtimeSequence, ...mainConversation.fence,
+        message_id: mainConversation.messageID, authorization_version: mainConversation.authorizationVersion,
+        code: mainConversation.startDispatchFailed ? 'start_dispatch_failed' : 'runtime_unavailable', process_exited: true }
+      await this.send(frame).catch(() => {})
+      if (message) message.state = 'failed'
+    } else if (mainConversation.terminalFrame?.type === 'main_conversation_settled') {
+      const terminal = mainConversation.terminalFrame
+      const frame = { type: 'main_conversation_settled', ...runtimeFields(this.runtime),
+        runtime_sequence: mainConversation.runtimeSequence, ...mainConversation.fence,
+        message_id: mainConversation.messageID, authorization_version: mainConversation.authorizationVersion,
+        through_seq: terminal.through_seq, result: terminal.result }
+      await this.send(frame).catch(() => {})
+      if (message) {
+        message.state = 'settled'
+        message.terminal = { type: frame.type, ...mainConversation.fence, message_id: frame.message_id,
+          authorization_version: frame.authorization_version, through_seq: frame.through_seq, result: frame.result }
+      }
+    } else if (mainConversation.terminalFrame?.type === 'main_conversation_terminated' || mainConversation.terminating) {
+      const terminal = mainConversation.terminalFrame
+      const reason = terminal?.reason ?? mainConversation.terminateReason ?? 'cancelled'
+      const frame = { type: 'main_conversation_terminated', ...runtimeFields(this.runtime),
+        runtime_sequence: mainConversation.runtimeSequence, ...mainConversation.fence,
+        message_id: mainConversation.messageID, authorization_version: mainConversation.authorizationVersion,
+        reason, state: ['cancelled', 'cancel_timeout', 'runtime_shutdown'].includes(reason) ? 'cancelled' : 'unknown',
+        process_exited: true }
+      await this.send(frame).catch(() => {})
+      if (message) message.state = 'settled'
+    } else if (mainConversation.terminalFrame?.type === 'main_conversation_failed') {
+      await this.send({ type: 'main_conversation_failed', ...runtimeFields(this.runtime),
+        runtime_sequence: mainConversation.runtimeSequence, ...mainConversation.fence,
+        message_id: mainConversation.messageID, authorization_version: mainConversation.authorizationVersion,
+        code: mainConversation.terminalFrame.code,
+        ...(mainConversation.terminalFrame.reason ? { reason: mainConversation.terminalFrame.reason } : {}), process_exited: true }).catch(() => {})
+      if (message) message.state = 'failed'
+    } else {
+      await this.send({ type: 'main_conversation_failed', ...runtimeFields(this.runtime),
+        runtime_sequence: mainConversation.runtimeSequence, ...mainConversation.fence,
+        message_id: mainConversation.messageID, authorization_version: mainConversation.authorizationVersion,
+        code: 'runtime_unavailable', reason: 'child_exited_without_result', process_exited: true }).catch(() => {})
+      if (message) message.state = 'failed'
+    }
+    if (this.mainConversations.get(mainConversation.key) === mainConversation) this.mainConversations.delete(mainConversation.key)
+    mainConversation.terminated = true
+    mainConversation.finished.resolve()
+    this.finishShutdownIfIdle()
+  }
+
+  terminateMainConversation(mainConversation, reason) {
+    if (mainConversation.terminated || mainConversation.terminating && mainConversation.stopPromise) return mainConversation.finished.promise
+    mainConversation.terminating = true
+    mainConversation.terminateReason ??= reason
+    mainConversation.stopPromise = this.stopMainConversationProcess(mainConversation).catch(() => {
+      void this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...mainConversation.fence,
+        code: 'main_conversation_stop_unconfirmed' }).catch(() => {})
+    })
+    return mainConversation.stopPromise
+  }
+
+  async stopMainConversationProcess(mainConversation) {
+    if (mainConversation.exit) return mainConversation.exit
+    const spawned = await Promise.race([mainConversation.spawned.promise.then(() => true),
+      mainConversation.closed.promise.then(() => false)])
+    if (!spawned || mainConversation.exit) return mainConversation.exit
+    const signalGroup = signal => {
+      if (process.platform === 'win32') {
+        if (!mainConversation.child.kill(signal) && !mainConversation.exit) throw new Error('main conversation process could not be signalled')
+        return
+      }
+      try {
+        process.kill(-mainConversation.child.pid, signal)
+      } catch (error) {
+        if (error.code !== 'ESRCH') throw error
+      }
+    }
+    signalGroup('SIGTERM')
+    try {
+      return await timeout(mainConversation.closed.promise, 250)
+    } catch {
+      signalGroup('SIGKILL')
+      return timeout(mainConversation.closed.promise, TASK_STOP_TIMEOUT_MS)
+    }
+  }
+
   async writeTaskInput(task, frame) {
     if (!task.child?.stdin || task.child.stdin.destroyed || task.exit) throw new Error('task process input is unavailable')
     await new Promise((resolve, reject) => {
@@ -1923,6 +2557,18 @@ export class AccountRuntime {
         void this.terminateCoordinator(coordinator, 'runtime_shutdown')
       }
     }
+    for (const mainConversation of this.mainConversations.values()) {
+      mainConversation.terminating = true
+      mainConversation.terminateReason = 'runtime_shutdown'
+      if (mainConversation.accepted) {
+        void this.writeMainConversationInput(mainConversation, {
+          type: 'cancel', ...mainConversation.fence, message_id: mainConversation.messageID,
+          authorization_version: mainConversation.authorizationVersion,
+        }).catch(() => this.terminateMainConversation(mainConversation, 'cancel_failed'))
+      } else {
+        void this.terminateMainConversation(mainConversation, 'runtime_shutdown')
+      }
+    }
     for (const review of this.taskValidationReviews.values()) {
       review.terminating = true
       review.terminateReason = 'runtime_shutdown'
@@ -1935,6 +2581,7 @@ export class AccountRuntime {
     this.stopTimer = setTimeout(() => {
       for (const task of this.tasks.values()) void this.terminateTask(task, 'runtime_shutdown_timeout')
       for (const coordinator of this.coordinators.values()) void this.terminateCoordinator(coordinator, 'runtime_shutdown_timeout')
+      for (const mainConversation of this.mainConversations.values()) void this.terminateMainConversation(mainConversation, 'runtime_shutdown_timeout')
       for (const review of this.taskValidationReviews.values()) void this.terminateTaskValidationReview(review, 'runtime_shutdown_timeout')
     }, SHUTDOWN_TIMEOUT_MS)
     this.stopTimer.unref?.()
@@ -1942,7 +2589,8 @@ export class AccountRuntime {
   }
 
   finishShutdownIfIdle() {
-    if (!this.stopping || this.tasks.size !== 0 || this.coordinators.size !== 0 || this.taskValidationReviews.size !== 0 || this.stopSent) return
+    if (!this.stopping || this.tasks.size !== 0 || this.coordinators.size !== 0 || this.mainConversations.size !== 0 ||
+        this.taskValidationReviews.size !== 0 || this.stopSent) return
     this.stopSent = true
     clearTimeout(this.stopTimer)
     void this.send({ type: 'runtime_stopped', ...runtimeFields(this.runtime), reason: this.stopReason })

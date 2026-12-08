@@ -21,6 +21,7 @@ import (
 const (
 	ConversationSummaryPersonalScope     = "personal"
 	ConversationSummaryProjectScope      = "project"
+	ConversationSummaryMainAgentScope    = "dsh_main_agent"
 	ConversationSummarySourceMessage     = "message"
 	ConversationSummarySourceTask        = "task_result"
 	ConversationSummarySourceMemory      = "memory"
@@ -129,6 +130,7 @@ type ConversationSummaryModelOutput struct {
 
 type ClaimConversationSummaryOperation struct {
 	Claim           ConversationRouteClaim
+	Identity        ConversationSummaryIdentity
 	OperationID     string
 	InputSHA256     []byte
 	BaselineVersion int64
@@ -138,6 +140,7 @@ type ClaimConversationSummaryOperation struct {
 
 type ConversationSummaryCheckpoint struct {
 	Claim        ConversationRouteClaim
+	Identity     ConversationSummaryIdentity
 	OperationID  string
 	LeaseOwner   string
 	LeaseVersion int64
@@ -163,6 +166,7 @@ type ConversationSummaryCommit struct {
 
 type ConversationSummaryOperationRelease struct {
 	Claim        ConversationRouteClaim
+	Identity     ConversationSummaryIdentity
 	OperationID  string
 	LeaseOwner   string
 	LeaseVersion int64
@@ -181,6 +185,8 @@ type ConversationSummarySourceInvalidation struct {
 
 type ConversationSummaryStore interface {
 	ReadConversationSummaryHead(context.Context, ConversationRouteClaim) (ConversationSummaryHead, error)
+	ReadConversationSummaryHeadForIdentity(context.Context, ConversationRouteClaim, ConversationSummaryIdentity) (ConversationSummaryHead, error)
+	FinalizeAppliedConversationMainAgentCompaction(context.Context, ConversationRouteClaim, ConversationSummaryIdentity, string, int64) (bool, error)
 	ReadConversationSummary(context.Context, ConversationRouteClaim) (StoredConversationSummary, bool, error)
 	ClaimConversationSummaryOperation(context.Context, ClaimConversationSummaryOperation) (ConversationSummaryOperation, bool, error)
 	SaveConversationSummaryCheckpoint(context.Context, ConversationSummaryCheckpoint) (bool, error)
@@ -188,6 +194,45 @@ type ConversationSummaryStore interface {
 	CommitConversationSummary(context.Context, ConversationSummaryCommit) error
 	ReleaseConversationSummaryOperation(context.Context, ConversationSummaryOperationRelease) error
 	InvalidateConversationSummarySource(context.Context, ConversationSummarySourceInvalidation) (int64, error)
+}
+
+// ConversationMainAgentCompactionScopeForClaim creates an isolated scope for
+// DSH's in-session compaction calls. It does not share the personal/project
+// summary head used by conversation-history compaction.
+func ConversationMainAgentCompactionScopeForClaim(claim ConversationRouteClaim, sessionID string) (ConversationSummaryIdentity, error) {
+	identity, err := ConversationSummaryScopeForClaim(claim)
+	mainAgent := ConversationMainAgentIdentityForClaim(claim)
+	if err != nil || !conversationMainAgentIDPattern.MatchString(sessionID) || sessionID != mainAgent.SessionID {
+		return ConversationSummaryIdentity{}, domain.InvalidArgument("conversation_summary", "main Agent compaction scope is invalid")
+	}
+	identity.ScopeKind = ConversationSummaryMainAgentScope
+	identity.ScopeID = sessionID
+	identity.ScopeVersion = 0
+	return identity, nil
+}
+
+// ConversationSummaryIdentityMatchesClaim validates either the normal
+// personal/project summary scope or a separately keyed DSH main Agent scope.
+func ConversationSummaryIdentityMatchesClaim(identity, claimIdentity ConversationSummaryIdentity) bool {
+	if identity.ServiceInstanceID != claimIdentity.ServiceInstanceID || identity.OwnerID != claimIdentity.OwnerID ||
+		identity.ActorID != claimIdentity.ActorID || identity.ConversationID != claimIdentity.ConversationID ||
+		identity.AuthorizationVersion != claimIdentity.AuthorizationVersion {
+		return false
+	}
+	switch identity.ScopeKind {
+	case ConversationSummaryPersonalScope:
+		return claimIdentity.ScopeKind == ConversationSummaryPersonalScope && identity.ScopeID == "" && identity.ScopeVersion == 0
+	case ConversationSummaryProjectScope:
+		return claimIdentity.ScopeKind == ConversationSummaryProjectScope && identity.ScopeID == claimIdentity.ScopeID &&
+			identity.ScopeVersion > 0 && (claimIdentity.ScopeVersion == 0 || identity.ScopeVersion == claimIdentity.ScopeVersion)
+	case ConversationSummaryMainAgentScope:
+		mainAgent := ConversationMainAgentIdentityForClaim(ConversationRouteClaim{ServiceInstanceID: claimIdentity.ServiceInstanceID,
+			Message: conversation.Message{OwnerID: claimIdentity.OwnerID, ActorID: claimIdentity.ActorID,
+				ConversationID: claimIdentity.ConversationID}})
+		return identity.ScopeVersion == 0 && identity.ScopeID == mainAgent.SessionID
+	default:
+		return false
+	}
 }
 
 type TaskConversationSummaryValidator interface {
@@ -521,7 +566,10 @@ func validConversationSummaryIdentity(value ConversationSummaryIdentity) bool {
 	if value.ScopeKind == ConversationSummaryPersonalScope {
 		return value.ScopeID == "" && value.ActorID == value.OwnerID && value.ScopeVersion == 0
 	}
-	return value.ScopeKind == ConversationSummaryProjectScope && project.ValidID(value.ScopeID) && value.ScopeVersion > 0
+	if value.ScopeKind == ConversationSummaryProjectScope {
+		return project.ValidID(value.ScopeID) && value.ScopeVersion > 0
+	}
+	return value.ScopeKind == ConversationSummaryMainAgentScope && conversationMainAgentIDPattern.MatchString(value.ScopeID) && value.ScopeVersion == 0
 }
 
 func sameConversationSummarySources(left, right []ConversationSummarySource) bool {

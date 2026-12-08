@@ -420,6 +420,46 @@ type ConversationForkMessageContent struct {
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 }
 
+type ConversationMainAgentCheckpointHead struct {
+	ServiceInstanceID pgtype.UUID        `json:"service_instance_id"`
+	OwnerID           string             `json:"owner_id"`
+	ActorID           string             `json:"actor_id"`
+	ConversationID    string             `json:"conversation_id"`
+	SessionID         string             `json:"session_id"`
+	AgentID           string             `json:"agent_id"`
+	Generation        int64              `json:"generation"`
+	ThroughSequence   int64              `json:"through_sequence"`
+	Digest            []byte             `json:"digest"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
+type ConversationMainAgentCheckpointPage struct {
+	ServiceInstanceID pgtype.UUID        `json:"service_instance_id"`
+	OwnerID           string             `json:"owner_id"`
+	ActorID           string             `json:"actor_id"`
+	ConversationID    string             `json:"conversation_id"`
+	SessionID         string             `json:"session_id"`
+	FromSequence      int64              `json:"from_sequence"`
+	ThroughSequence   int64              `json:"through_sequence"`
+	Digest            []byte             `json:"digest"`
+	Ciphertext        []byte             `json:"ciphertext"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
+type ConversationMainAgentSessionLease struct {
+	ServiceInstanceID pgtype.UUID        `json:"service_instance_id"`
+	OwnerID           string             `json:"owner_id"`
+	ActorID           string             `json:"actor_id"`
+	ConversationID    string             `json:"conversation_id"`
+	ActiveMessageID   pgtype.Text        `json:"active_message_id"`
+	LeaseOwner        string             `json:"lease_owner"`
+	LeaseVersion      int64              `json:"lease_version"`
+	LeaseExpiresAt    pgtype.Timestamptz `json:"lease_expires_at"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
 type ConversationMessage struct {
 	ID                        string             `json:"id"`
 	ConversationID            string             `json:"conversation_id"`
@@ -486,6 +526,7 @@ type ConversationMessageRoute struct {
 	AcknowledgementRequested bool               `json:"acknowledgement_requested"`
 	AgentAcknowledged        bool               `json:"agent_acknowledged"`
 	CancelRequestedAt        pgtype.Timestamptz `json:"cancel_requested_at"`
+	ExecutionVersion         int16              `json:"execution_version"`
 }
 
 type ConversationMessageUpload struct {
@@ -555,6 +596,18 @@ type ConversationResultBatch struct {
 	AuthorizationVersion int64              `json:"authorization_version"`
 	TriggerMessageID     pgtype.Text        `json:"trigger_message_id"`
 	RetryAttempt         int64              `json:"retry_attempt"`
+}
+
+type ConversationResultConfirmation struct {
+	ActorID         string             `json:"actor_id"`
+	OwnerID         string             `json:"owner_id"`
+	TaskID          string             `json:"task_id"`
+	ConversationID  string             `json:"conversation_id"`
+	TaskRevision    int64              `json:"task_revision"`
+	PublicationKind string             `json:"publication_kind"`
+	MessageID       string             `json:"message_id"`
+	ContentSha256   []byte             `json:"content_sha256"`
+	ConfirmedAt     pgtype.Timestamptz `json:"confirmed_at"`
 }
 
 type ConversationResultReadReceipt struct {

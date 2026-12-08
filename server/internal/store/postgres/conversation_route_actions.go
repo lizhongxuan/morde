@@ -193,6 +193,9 @@ WHERE message_id=$1 AND state='processing' AND aggregation_state='open'
 		if result.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "conversation aggregation window changed")
 		}
+		if err := releaseConversationMainAgentSessionLeaseInTx(ctx, tx, claim); err != nil {
+			return err
+		}
 		if err := syncConversationDuplicateMessages(ctx, tx, claim.Message.ID); err != nil {
 			return err
 		}
@@ -234,6 +237,9 @@ WHERE message_id=$1 AND state='processing' AND lease_owner=$4 AND lease_version=
 		}
 		if result.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "conversation route lease is no longer current")
+		}
+		if err := releaseConversationMainAgentSessionLeaseInTx(ctx, tx, claim); err != nil {
+			return err
 		}
 		if err := wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx, tx,
 			claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID); err != nil {
@@ -1390,6 +1396,9 @@ WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3 AND actor_i
 	}
 	if result.RowsAffected() != 1 {
 		return domain.NewError(domain.CodeConflict, "conversation route lease changed before reclassification")
+	}
+	if err := releaseConversationMainAgentSessionLeaseInTx(ctx, tx, claim); err != nil {
+		return err
 	}
 	if err := syncConversationDuplicateMessages(ctx, tx, claim.Message.ID); err != nil {
 		return err
@@ -2927,6 +2936,9 @@ lease_owner='',lease_expires_at=NULL,lease_version=lease_version+1,
 failure_reason='',awaiting_predecessor=false,updated_at=clock_timestamp() WHERE message_id=$1`, claim.Message.ID, state); err != nil {
 		return fmt.Errorf("complete conversation route: %w", err)
 	}
+	if err := releaseConversationMainAgentSessionLeaseInTx(ctx, tx, claim); err != nil {
+		return err
+	}
 	if err := wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx, tx,
 		claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID); err != nil {
 		return err
@@ -3016,6 +3028,9 @@ FROM service_identity i WHERE i.singleton=true AND i.instance_id=r.service_insta
 					claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID); err != nil {
 					return err
 				}
+				if err := releaseConversationMainAgentSessionLeaseInTx(ctx, tx, claim); err != nil {
+					return err
+				}
 				return recordTaskResultReviewChanges(ctx, tx, claim, taskIDs)
 			}
 		}
@@ -3031,6 +3046,9 @@ FROM service_identity i WHERE i.singleton=true AND i.instance_id=r.service_insta
 		}
 		if result.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "conversation route lease is no longer current")
+		}
+		if err := releaseConversationMainAgentSessionLeaseInTx(ctx, tx, claim); err != nil {
+			return err
 		}
 		if err := wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx, tx,
 			claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID); err != nil {

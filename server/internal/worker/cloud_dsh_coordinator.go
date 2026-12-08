@@ -109,17 +109,19 @@ func (s cloudDSHCoordinatorAccountStream) read(ctx context.Context) (cloudDSHCoo
 func (s cloudDSHCoordinatorAccountStream) runtimeSequence() int64 { return s.coordinator.sequence }
 
 type CloudDSHConversationCoordinatorOptions struct {
-	AccountRuntimes *CloudDSHAccountRuntimeManager
-	Models          CloudDSHCoordinatorModelGateway
-	Checkpoints     CloudDSHCoordinatorCheckpoints
-	SummaryStore    app.ConversationSummaryStore
+	AccountRuntimes      *CloudDSHAccountRuntimeManager
+	Models               CloudDSHCoordinatorModelGateway
+	Checkpoints          CloudDSHCoordinatorCheckpoints
+	MainAgentCheckpoints *app.ConversationMainAgentCheckpointService
+	SummaryStore         app.ConversationSummaryStore
 }
 
 // CloudDSHConversationCoordinator runs one isolated DSH turn for one persisted
 // message route. It has no Task identity and exposes no tools.
 type CloudDSHConversationCoordinator struct {
-	options  CloudDSHConversationCoordinatorOptions
-	runtimes cloudDSHCoordinatorRuntimeManager
+	options      CloudDSHConversationCoordinatorOptions
+	runtimes     cloudDSHCoordinatorRuntimeManager
+	mainRuntimes cloudDSHMainConversationRuntimeManager
 }
 
 func NewCloudDSHConversationCoordinator(options CloudDSHConversationCoordinatorOptions) (*CloudDSHConversationCoordinator, error) {
@@ -127,7 +129,8 @@ func NewCloudDSHConversationCoordinator(options CloudDSHConversationCoordinatorO
 		return nil, errors.New("DSH conversation coordinator requires runtime, model gateway and checkpoint services")
 	}
 	return &CloudDSHConversationCoordinator{options: options,
-		runtimes: cloudDSHCoordinatorAccountRuntimeManager{manager: options.AccountRuntimes}}, nil
+		runtimes:     cloudDSHCoordinatorAccountRuntimeManager{manager: options.AccountRuntimes},
+		mainRuntimes: cloudDSHMainConversationAccountRuntimeManager{manager: options.AccountRuntimes}}, nil
 }
 
 func (c *CloudDSHConversationCoordinator) ResolveConversationRouteModel(ctx context.Context, claim app.ConversationRouteClaim) (string, error) {
@@ -205,6 +208,9 @@ func coordinatorRouteOutputTokens(ctx context.Context, coordinator *CloudDSHConv
 
 func (c *CloudDSHConversationCoordinator) ClassifyConversationRoute(ctx context.Context, claim app.ConversationRouteClaim,
 	value app.ConversationRouteContext) (app.ConversationRouteDecision, error) {
+	if claim.ExecutionVersion == app.ConversationRouteExecutionVersionMainAgent {
+		return c.ClassifyMainConversation(ctx, claim, value)
+	}
 	if ctx == nil || value.ModelID == "" || claim.Message.ID == "" || value.ActorID != claim.Message.ActorID ||
 		!coordinatorRouteContentMatchesClaim(value, claim) {
 		return app.ConversationRouteDecision{}, domain.InvalidArgument("coordinator", "coordinator route context is invalid")

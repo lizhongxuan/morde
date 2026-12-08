@@ -982,8 +982,13 @@ func serve(ctx context.Context, configPath string) error {
 		if err != nil {
 			return err
 		}
+		mainAgentCheckpoints, err := app.NewConversationMainAgentCheckpointService(store, sealer)
+		if err != nil {
+			return err
+		}
 		coordinator, err := worker.NewCloudDSHConversationCoordinator(worker.CloudDSHConversationCoordinatorOptions{
-			AccountRuntimes: cloudDSHWorkers.accountRuntimes, Models: modelGateway, Checkpoints: coordinatorCheckpoints, SummaryStore: store,
+			AccountRuntimes: cloudDSHWorkers.accountRuntimes, Models: modelGateway, Checkpoints: coordinatorCheckpoints,
+			MainAgentCheckpoints: mainAgentCheckpoints, SummaryStore: store,
 		})
 		if err != nil {
 			return err

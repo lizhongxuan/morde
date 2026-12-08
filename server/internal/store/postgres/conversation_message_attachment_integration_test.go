@@ -63,6 +63,9 @@ func TestConversationAttachmentAssociationGatesOnlyItsMessage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if _, err := pool.Exec(ctx, `UPDATE conversation_message_routes SET execution_version=1 WHERE message_id=$1`, message.ID); err != nil {
+			t.Fatalf("set legacy attachment route execution version: %v", err)
+		}
 		return message
 	}
 	withAttachment := receive("attachment-message-001", []string{"client-attachment-001"})

@@ -67,6 +67,10 @@ func TestConversationRouteClaimExcludesConcurrentAndStaleWorkers(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE conversation_message_routes SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE message_id=$1`, message.ID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := pool.Exec(ctx, `UPDATE conversation_main_agent_session_leases
+SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE active_message_id=$1`, message.ID); err != nil {
+		t.Fatal(err)
+	}
 	second, found, err := store.ClaimConversationRoute(ctx, "route-worker-new", time.Minute)
 	if err != nil || !found || second.Message.ID != message.ID || second.LeaseVersion != 2 {
 		t.Fatalf("recover expired claim = %+v found=%t err=%v", second, found, err)
@@ -99,6 +103,9 @@ func TestConversationRouteClaimExcludesConcurrentAndStaleWorkers(t *testing.T) {
 	independent, found, err := store.ClaimConversationRoute(ctx, "route-worker-independent", time.Minute)
 	if err != nil || !found || independent.Message.ID != other.ID {
 		t.Fatalf("deferred predecessor blocked another message: %+v found=%t err=%v", independent, found, err)
+	}
+	if err := store.ReleaseConversationRoute(ctx, independent); err != nil {
+		t.Fatalf("release independent message before resuming deferred predecessor: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE conversation_message_routes SET available_after=clock_timestamp()-interval '1 second' WHERE message_id=$1`, message.ID); err != nil {
 		t.Fatal(err)

@@ -234,6 +234,23 @@ func TestConversationRouteWorkerFastStartsIndependentNewsLookup(t *testing.T) {
 	}
 }
 
+func TestConversationRouteWorkerMainAgentDecidesNewsTask(t *testing.T) {
+	worker, stub := newRouteWorkerTest(t)
+	content := "帮我看看昨天有什么新闻"
+	stub.claim.ExecutionVersion = app.ConversationRouteExecutionVersionMainAgent
+	stub.claim.Message = conversation.Message{ID: "m1234567", ConversationID: "c1234567", OwnerID: "u1234567", ActorID: "u1234567",
+		Role: conversation.RoleUser, Content: content, Sequence: 5, CreatedAt: time.Now()}
+	stub.snapshot.Context = app.ConversationRouteContext{ActorID: "u1234567", Content: content}
+	stub.decision = app.ConversationRouteDecision{Action: app.ConversationRouteReply, Reply: "我可以帮你查。"}
+	if _, err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if stub.classifies != 1 || len(stub.applied) != 1 || stub.applied[0].Action != app.ConversationRouteReply ||
+		stub.applied[0].Reply != "我可以帮你查。" {
+		t.Fatalf("main Agent did not control the news route: classifications=%d applied=%+v", stub.classifies, stub.applied)
+	}
+}
+
 func TestConversationRouteWorkerDoesNotFastStartNewsWithTaskAmbiguity(t *testing.T) {
 	worker, stub := newRouteWorkerTest(t)
 	content := "帮我看看昨天有什么新闻"

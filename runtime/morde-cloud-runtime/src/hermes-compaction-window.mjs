@@ -73,7 +73,7 @@ export function hermesCompactionMadeProgress(beforeTokens, afterTokens, shadowed
 // and balancedBefore is DSH's tool-pair balance at that cut. A pinned Task retains its
 // opening brief. The latest user input is never removed: DSH has no verbatim turn replay.
 export function planHermesCompaction(rows, { contextWindow, outputTokens = 0, repeated = false, pinTask = false,
-  tailTokens }) {
+  tailTokens, preserveOpening = true }) {
   const defaultBudget = hermesCompactionBudget(contextWindow, outputTokens)
   const selectedTailTokens = tailTokens ?? defaultBudget.tailTokens
   if (!Array.isArray(rows) || rows.some(row => !row || !Number.isFinite(row.tokens) || row.tokens < 0 ||
@@ -91,7 +91,7 @@ export function planHermesCompaction(rows, { contextWindow, outputTokens = 0, re
     const taskBrief = rows.findIndex((row, index) => index >= systemHead && row.isUserInput)
     start = taskBrief >= systemHead ? taskBrief + 1 : systemHead + 1
   } else {
-    start = systemHead + (repeated || resumedSummary ? 0 : 3)
+    start = systemHead + (repeated || resumedSummary || !preserveOpening ? 0 : 3)
   }
   start = Math.min(n, start)
   while (start < n && !rows[start].balancedBefore) start++
@@ -166,7 +166,7 @@ export function planHermesCompaction(rows, { contextWindow, outputTokens = 0, re
 }
 
 export function selectHermesCompactionRange(session, measurement, { contextWindow, outputTokens = 0, pinTask = false,
-  tailTokens }) {
+  tailTokens, preserveOpening = true }) {
   const rows = measurement.nodes.map(node => {
     const event = session.eventAt(node.seq)
     const message = event && session.deriveEventMessage(event)
@@ -182,7 +182,7 @@ export function selectHermesCompactionRange(session, measurement, { contextWindo
     }
   })
   const range = planHermesCompaction(rows, {
-    contextWindow, outputTokens, repeated: rows.some(row => row.isSummary), pinTask, tailTokens,
+    contextWindow, outputTokens, repeated: rows.some(row => row.isSummary), pinTask, tailTokens, preserveOpening,
   })
   return range === null ? null : {
     start: measurement.nodes[range.start].seq,

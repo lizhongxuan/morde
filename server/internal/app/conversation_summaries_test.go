@@ -100,6 +100,20 @@ func TestConversationSummaryScopeAndSourcesRejectInvalidClaims(t *testing.T) {
 	if err != nil || identity.ScopeKind != ConversationSummaryProjectScope || identity.ScopeID != "j1234567" {
 		t.Fatalf("project summary scope = %+v, %v", identity, err)
 	}
+	projectIdentity := identity
+	projectIdentity.ScopeVersion = 3
+	if !ConversationSummaryIdentityMatchesClaim(projectIdentity, identity) {
+		t.Fatal("accepted project summary identity did not allow its separately loaded current membership version")
+	}
+	currentMembership := identity
+	currentMembership.ScopeVersion = 3
+	if !ConversationSummaryIdentityMatchesClaim(projectIdentity, currentMembership) {
+		t.Fatal("project summary identity did not match the current membership version")
+	}
+	currentMembership.ScopeVersion++
+	if ConversationSummaryIdentityMatchesClaim(projectIdentity, currentMembership) {
+		t.Fatal("project summary identity matched a stale membership version")
+	}
 	claim.Input.ResultReviewID = "m7654321"
 	if _, err := ConversationSummaryScopeForClaim(claim); err == nil {
 		t.Fatal("accepted an internal result review as a user summary route")
@@ -112,6 +126,44 @@ func TestConversationSummaryScopeAndSourcesRejectInvalidClaims(t *testing.T) {
 	}
 	if _, err := ConversationSummarySourcesDigest([]ConversationSummarySource{source}); err != nil {
 		t.Fatalf("valid summary source rejected: %v", err)
+	}
+}
+
+func TestMainAgentCompactionScopeIsBoundToStableConversationSession(t *testing.T) {
+	claim := ConversationRouteClaim{
+		Message: conversation.Message{ID: "m1234567", OwnerID: "u1234567", ActorID: "u1234567", ConversationID: "c1234567",
+			Role: conversation.RoleUser, Sequence: 1},
+		ServiceInstanceID: "00000000-0000-4000-8000-000000000001", Authorization: taskAuthorizationForSummary(),
+		LeaseOwner: "route-worker", LeaseVersion: 1,
+	}
+	mainAgent := ConversationMainAgentIdentityForClaim(claim)
+	identity, err := ConversationMainAgentCompactionScopeForClaim(claim, mainAgent.SessionID)
+	if err != nil || identity.ScopeKind != ConversationSummaryMainAgentScope || identity.ScopeID != mainAgent.SessionID ||
+		identity.ScopeVersion != 0 {
+		t.Fatalf("main Agent compaction scope = %+v, %v", identity, err)
+	}
+	claim.Message.ID = "m2345678"
+	claim.Authorization.Version++
+	if other := ConversationMainAgentIdentityForClaim(claim); other != mainAgent {
+		t.Fatalf("stable main Agent identity changed across turns: first=%+v next=%+v", mainAgent, other)
+	}
+	if _, err := ConversationMainAgentCompactionScopeForClaim(claim, "main_session_forged"); err == nil {
+		t.Fatal("accepted an unbound main Agent compaction scope")
+	}
+	identity, err = ConversationMainAgentCompactionScopeForClaim(claim, mainAgent.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := ConversationSummaryScopeForClaim(claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ConversationSummaryIdentityMatchesClaim(identity, base) {
+		t.Fatal("main Agent compaction scope did not match its authorized conversation")
+	}
+	identity.ScopeID = "main_session_forged"
+	if ConversationSummaryIdentityMatchesClaim(identity, base) {
+		t.Fatal("matched a forged main Agent compaction session")
 	}
 }
 

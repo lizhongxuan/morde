@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { LlmError, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import {
-  coordinatorCompactionModelCallID, coordinatorModelCallID, modelCallID, MODEL_FAILURE_SUMMARIES, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS,
+  coordinatorCompactionModelCallID, coordinatorModelCallID, mainConversationModelCallID, modelCallID, MODEL_FAILURE_SUMMARIES,
+  MAIN_CONVERSATION_IDENTITY_FIELDS, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS,
   MODEL_BUDGET_CONTEXT_PRESSURE_CODE, taskValidationReviewModelCallID, trimGoSpace, validChildSummary, validDelegateSelection, validLateChildTools, validMessageDelivery,
   validDeferredToolResultFrame, validToolGateResolutionFrame,
 } from './engine.mjs'
@@ -174,6 +175,8 @@ function childPendingKey(kind, sessionID, callID) {
 function validModelEndFrame(frame, identity) {
   const fence = identity.context_role === 'coordinator'
     ? COORDINATOR_IDENTITY_FIELDS
+    : identity.context_role === 'main_conversation'
+      ? MAIN_CONVERSATION_IDENTITY_FIELDS
     : identity.context_role === 'task_validation_review'
       ? TASK_VALIDATION_REVIEW_IDENTITY_FIELDS
       : ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id']
@@ -187,6 +190,19 @@ function validModelEndFrame(frame, identity) {
 
 function matchesCoordinatorIdentity(frame, identity) {
   return identity?.context_role === 'coordinator' && COORDINATOR_IDENTITY_FIELDS.every(key => frame[key] === identity[key])
+}
+
+function matchesMainConversationIdentity(frame, identity) {
+  return identity?.context_role === 'main_conversation' &&
+    MAIN_CONVERSATION_IDENTITY_FIELDS.every(key => frame[key] === identity[key])
+}
+
+function validMainConversationIdentity(identity) {
+  return isObject(identity) && exactKeys(identity, MAIN_CONVERSATION_IDENTITY_FIELDS) &&
+    identity.context_role === 'main_conversation' &&
+    MAIN_CONVERSATION_IDENTITY_FIELDS.filter(key => !['context_role', 'generation'].includes(key)).every(key =>
+      typeof identity[key] === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(identity[key])) &&
+    Number.isSafeInteger(identity.generation) && identity.generation > 0
 }
 
 function matchesTaskValidationReviewIdentity(frame, identity) {
@@ -512,6 +528,12 @@ export class WorkerIPC {
           (!exactKeys(frame, ['type', ...COORDINATOR_IDENTITY_FIELDS]) || !matchesCoordinatorIdentity(frame, this.startFrame))) {
         throw new Error('invalid coordinator cancellation fence')
       }
+      if (this.startFrame.context_role === 'main_conversation' &&
+          (!exactKeys(frame, ['type', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'message_id', 'authorization_version']) ||
+            !matchesMainConversationIdentity(frame, this.startFrame) || frame.message_id !== this.startFrame.message_id ||
+            frame.authorization_version !== this.startFrame.authorization_version)) {
+        throw new Error('invalid main conversation cancellation fence')
+      }
       if (this.startFrame.context_role === 'task_validation_review' &&
           (!exactKeys(frame, ['type', ...TASK_VALIDATION_REVIEW_IDENTITY_FIELDS]) ||
             !matchesTaskValidationReviewIdentity(frame, this.startFrame))) {
@@ -645,6 +667,9 @@ export class WorkerIPC {
       if (pending.identity.context_role === 'coordinator' &&
           (!exactKeys(frame, ['type', ...COORDINATOR_IDENTITY_FIELDS, 'id', 'ok', 'through_seq', 'sha256']) ||
             !matchesCoordinatorIdentity(frame, pending.identity))) throw new Error('invalid coordinator checkpoint acknowledgment')
+      if (pending.identity.context_role === 'main_conversation' &&
+          (!exactKeys(frame, ['type', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'id', 'ok', 'through_seq', 'sha256']) ||
+            !matchesMainConversationIdentity(frame, pending.identity))) throw new Error('invalid main conversation checkpoint acknowledgment')
       if (pending.identity.context_role === 'task_validation_review' &&
           (!exactKeys(frame, ['type', ...TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, 'id', 'ok', 'through_seq', 'sha256']) ||
             !matchesTaskValidationReviewIdentity(frame, pending.identity))) throw new Error('invalid Task validation review checkpoint acknowledgment')
@@ -669,6 +694,9 @@ export class WorkerIPC {
       if (pending.identity.context_role === 'coordinator' &&
           (!exactKeys(frame, ['type', ...COORDINATOR_IDENTITY_FIELDS, 'id', 'ok', 'from_seq', 'through_seq', 'payload', 'sha256']) ||
             !matchesCoordinatorIdentity(frame, pending.identity))) throw new Error('invalid coordinator checkpoint page')
+      if (pending.identity.context_role === 'main_conversation' &&
+          (!exactKeys(frame, ['type', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'id', 'ok', 'from_seq', 'through_seq', 'payload', 'sha256']) ||
+            !matchesMainConversationIdentity(frame, pending.identity))) throw new Error('invalid main conversation checkpoint page')
       if (pending.identity.context_role === 'task_validation_review' &&
           (!exactKeys(frame, ['type', ...TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, 'id', 'ok', 'from_seq', 'through_seq', 'payload', 'sha256']) ||
             !matchesTaskValidationReviewIdentity(frame, pending.identity))) throw new Error('invalid Task validation review checkpoint page')
@@ -758,6 +786,9 @@ export class WorkerIPC {
             (!exactKeys(frame, frame.type === 'model_chunk'
               ? ['type', ...COORDINATOR_IDENTITY_FIELDS, 'id', 'index', 'chunk']
               : ['type', ...COORDINATOR_IDENTITY_FIELDS, 'id', 'ok']) || !matchesCoordinatorIdentity(frame, cancelledIdentity)) ||
+            frame.type === 'model_chunk' && cancelledIdentity.context_role === 'main_conversation' &&
+            (!exactKeys(frame, ['type', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'id', 'index', 'chunk']) ||
+              !matchesMainConversationIdentity(frame, cancelledIdentity)) ||
             frame.type === 'model_chunk' && cancelledIdentity.context_role === 'task_validation_review' &&
             (!exactKeys(frame, frame.type === 'model_chunk'
               ? ['type', ...TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, 'id', 'index', 'chunk']
@@ -776,6 +807,9 @@ export class WorkerIPC {
           (!exactKeys(frame, frame.type === 'model_chunk'
             ? ['type', ...COORDINATOR_IDENTITY_FIELDS, 'id', 'index', 'chunk']
             : ['type', ...COORDINATOR_IDENTITY_FIELDS, 'id', 'ok']) || !matchesCoordinatorIdentity(frame, model.identity)) ||
+          frame.type === 'model_chunk' && model.identity.context_role === 'main_conversation' &&
+          (!exactKeys(frame, ['type', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'id', 'index', 'chunk']) ||
+            !matchesMainConversationIdentity(frame, model.identity)) ||
           frame.type === 'model_chunk' && model.identity.context_role === 'task_validation_review' &&
           (!exactKeys(frame, frame.type === 'model_chunk'
             ? ['type', ...TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, 'id', 'index', 'chunk']
@@ -1239,7 +1273,7 @@ export class WorkerIPC {
     }
   }
 
-  async *streamModel(identity, id, through, request, signal, budgetAdmission) {
+  async *streamModel(identity, id, through, request, signal, budgetAdmission, purpose) {
     if (this.models.size >= 17 || this.models.has(id) || this.cancelledModels.has(id)) throw new Error('too many active model requests')
     if (identity.context_role === 'task_validation_review') {
       if (!validTaskValidationReviewIdentity(identity) ||
@@ -1255,8 +1289,18 @@ export class WorkerIPC {
       if (id !== expectedID || identity.purpose !== (identity.operation_id ? 'compaction' : 'conversation')) {
         throw new Error('model call does not match the coordinator purpose')
       }
+    } else if (identity.context_role === 'main_conversation') {
+      if (!validMainConversationIdentity(identity) || !Array.isArray(request.tools) || request.tools.length !== 0 ||
+          id !== mainConversationModelCallID(identity.conversation_id, this.startFrame.message_id, identity.session_id, through)) {
+        throw new Error('model call does not match the main conversation fence')
+      }
     } else if (Object.hasOwn(identity, 'purpose') || Object.hasOwn(identity, 'operation_id')) {
       throw new Error('Task model call cannot use a coordinator purpose')
+    }
+    if (identity.context_role === 'main_conversation' && purpose !== undefined && purpose !== 'compaction' ||
+        identity.context_role === 'coordinator' && (identity.purpose === 'compaction' ? purpose !== 'compaction' : purpose !== undefined) ||
+        identity.context_role !== 'main_conversation' && identity.context_role !== 'coordinator' && purpose !== undefined) {
+      throw new Error('model call purpose does not match its DSH session')
     }
     signal?.throwIfAborted()
     const queue = []
@@ -1326,7 +1370,8 @@ export class WorkerIPC {
       request = modelRequestWithImages(request, this.images)
       let budgetFields
       const recovery = this.startFrame?.model_recovery
-      const taskContext = identity.context_role !== 'coordinator' && identity.context_role !== 'task_validation_review'
+      const taskContext = identity.context_role !== 'coordinator' && identity.context_role !== 'main_conversation' &&
+        identity.context_role !== 'task_validation_review'
       if (taskContext) {
         const recoveryFrame = recovery && !this.recoveryModelCallUsed && id === recovery.recovery_dsh_call_id &&
           this.startFrame?.resume === true && through >= this.startFrame.checkpoint_through_seq &&
@@ -1335,7 +1380,10 @@ export class WorkerIPC {
               budgetAdmission?.dsh_call_id === recovery.recovery_dsh_call_id
             : budgetAdmission === undefined)
         const expectedID = recoveryFrame
-          ? recovery.recovery_dsh_call_id : modelCallID(identity.task_id, identity.session_id, through)
+          ? recovery.recovery_dsh_call_id
+          : identity.context_role === 'main_conversation'
+            ? mainConversationModelCallID(identity.conversation_id, this.startFrame.message_id, identity.session_id, through)
+            : modelCallID(identity.task_id, identity.session_id, through)
         if (id !== expectedID) throw new Error('model call identity does not match the authorized Task frame')
         if (recoveryFrame) this.recoveryModelCallUsed = true
       }
@@ -1363,7 +1411,9 @@ export class WorkerIPC {
         throw new Error('model budget plan is missing')
       }
       const digest = createHash('sha256').update(JSON.stringify(request), 'utf8').digest('hex')
-      await this.send({ type: 'model', id, ...identity, through_seq: through, request, sha256: digest, ...budgetFields })
+      await this.send({ type: 'model', id, ...identity, through_seq: through, request, sha256: digest,
+        ...(identity.context_role === 'main_conversation' && purpose === 'compaction' ? { purpose: 'compaction' } : {}),
+        ...budgetFields })
       for (;;) {
         signal?.throwIfAborted()
         if (queue.length) {

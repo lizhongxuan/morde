@@ -93,6 +93,9 @@ func (f projectAttachmentFixture) receive(t *testing.T, clientID string, slots [
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_message_routes SET execution_version=1 WHERE message_id=$1`, message.ID); err != nil {
+		t.Fatalf("prepare attachment fixture on the legacy route handler: %v", err)
+	}
 	scopes := make([]app.ProjectConversationAttachmentScope, 0, len(slots))
 	for _, slot := range slots {
 		scopes = append(scopes, app.ProjectConversationAttachmentScope{ProjectID: f.projectID, ConversationID: f.conversationID,

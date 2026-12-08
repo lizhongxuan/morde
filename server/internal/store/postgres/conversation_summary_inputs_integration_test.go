@@ -62,6 +62,9 @@ VALUES ($1::uuid,$2,$3)`, f.instanceID, f.ownerID, suppressed.Message.ID); err !
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_message_routes SET execution_version=1 WHERE message_id=$1`, child.ID); err != nil {
+		t.Fatalf("prepare summary descendant on the legacy route handler: %v", err)
+	}
 	if _, found, err := f.store.ClaimConversationRoute(ctx, "summary-child-held", time.Minute); err != nil || !found {
 		t.Fatalf("claim early-sequence descendant: found=%t err=%v", found, err)
 	}

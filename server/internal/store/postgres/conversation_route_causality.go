@@ -62,6 +62,9 @@ WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3 AND actor_i
 		if result.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "conversation route lease is no longer current")
 		}
+		if err := releaseConversationMainAgentSessionLeaseInTx(ctx, tx, claim); err != nil {
+			return err
+		}
 		if err := syncConversationDuplicateMessages(ctx, tx, claim.Message.ID); err != nil {
 			return err
 		}
@@ -208,6 +211,9 @@ WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3 AND actor_i
 		if result.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "conversation route lease is no longer current")
 		}
+		if err := releaseConversationMainAgentSessionLeaseInTx(ctx, tx, claim); err != nil {
+			return err
+		}
 		if err := syncConversationDuplicateMessages(ctx, tx, claim.Message.ID); err != nil {
 			return err
 		}
@@ -261,6 +267,9 @@ WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3 AND actor_i
 		}
 		if result.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "conversation route lease is no longer current")
+		}
+		if err := releaseConversationMainAgentSessionLeaseInTx(ctx, tx, claim); err != nil {
+			return err
 		}
 		if err := syncConversationDuplicateMessages(ctx, tx, claim.Message.ID); err != nil {
 			return err

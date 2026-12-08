@@ -75,6 +75,26 @@ test('Hermes windows keep the system/head, last user and assistant, and whole to
   assert.equal(withContext.start, 3, 'pin the actual task input after trusted context')
 })
 
+test('main conversation compaction can summarize the opening turns when the request window is exceeded', () => {
+  const rows = [
+    { role: 'system', tokens: 20, balancedBefore: true },
+    { role: 'user', tokens: 300, balancedBefore: true, isUserInput: true },
+    { role: 'assistant', tokens: 200, balancedBefore: true, hasText: true },
+    { role: 'user', tokens: 300, balancedBefore: true, isUserInput: true },
+    { role: 'assistant', tokens: 200, balancedBefore: true, hasText: true },
+    { role: 'user', tokens: 300, balancedBefore: true, isUserInput: true },
+  ]
+  const defaultSession = planHermesCompaction(rows, { contextWindow: 4096, outputTokens: 512 })
+  const mainConversation = planHermesCompaction(rows, {
+    contextWindow: 4096, outputTokens: 512, preserveOpening: false,
+  })
+  assert.ok(defaultSession)
+  assert.ok(mainConversation)
+  assert.ok(mainConversation.start < defaultSession.start,
+    `main conversation must be able to compact its opening turns: default=${JSON.stringify(defaultSession)} main=${JSON.stringify(mainConversation)}`)
+  assert.equal(rows[mainConversation.end].role, 'user', 'keep the latest user request outside the summary')
+})
+
 test('adaptive Task compaction keeps a bounded recent message tail', () => {
   const rows = [
     { role: 'system', tokens: 20, balancedBefore: true },

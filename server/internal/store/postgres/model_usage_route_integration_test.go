@@ -823,14 +823,23 @@ context_window_tokens=32768,context_window_override_tokens=32768,context_window_
 		}
 		return message
 	}
+	useLegacyRouteHandler := func(message conversation.Message) {
+		t.Helper()
+		if _, err := store.pool.Exec(ctx, `UPDATE conversation_message_routes SET execution_version=1 WHERE message_id=$1 AND state='pending'`,
+			message.ID); err != nil {
+			t.Fatalf("prepare route-model fixture on the legacy handler: %v", err)
+		}
+	}
 	for index, priorContent := range priorContents {
 		prior := accept(priorContent, fmt.Sprintf("route-prior-%03d", index))
+		useLegacyRouteHandler(prior)
 		claimed, found, err := store.ClaimConversationRoute(ctx, "route-prior-worker", time.Minute)
 		if err != nil || !found || claimed.Message.ID != prior.ID {
 			t.Fatalf("claim prior route: message=%s found=%t err=%v", claimed.Message.ID, found, err)
 		}
 	}
 	message := accept(content, "route-client-message-01")
+	useLegacyRouteHandler(message)
 	claim, ok, err := store.ClaimConversationRoute(ctx, "route-worker-1", time.Minute)
 	if err != nil || !ok || claim.Message.ID != message.ID {
 		t.Fatalf("claim route: message=%s found=%t err=%v", claim.Message.ID, ok, err)
@@ -1325,8 +1334,14 @@ func TestConversationRouteRetryAttemptsMigrationKeepsUnknownEvidence(t *testing.
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("restore current schema before exercising the route worker: %v", err)
 	}
+	messageID := claim.Message.ID
+	recovered, found, err := store.ClaimConversationRoute(ctx, "route-unknown-migration-recovery", time.Minute)
+	if err != nil || !found || recovered.Message.ID != messageID {
+		t.Fatalf("reclaim route after execution-version migration: found=%t err=%v", found, err)
+	}
+	claim = recovered
 	if err := store.pool.QueryRow(ctx, `SELECT aggregation_started_at,aggregation_deadline,aggregation_state
-FROM conversation_message_routes WHERE message_id=$1`, claim.Message.ID).
+FROM conversation_message_routes WHERE message_id=$1`, messageID).
 		Scan(&claim.AggregationStartedAt, &claim.AggregationDeadline, &claim.AggregationState); err != nil {
 		t.Fatalf("reload the migrated route claim: %v", err)
 	}

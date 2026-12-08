@@ -140,13 +140,7 @@ func (s *ModelGatewayService) CompleteConversationSummaryModel(ctx context.Conte
 	if err != nil {
 		return ModelResponse{}, err
 	}
-	if !validConversationSummaryIdentity(fence.Identity) ||
-		fence.Identity.ServiceInstanceID != claimIdentity.ServiceInstanceID || fence.Identity.OwnerID != claimIdentity.OwnerID ||
-		fence.Identity.ActorID != claimIdentity.ActorID || fence.Identity.ConversationID != claimIdentity.ConversationID ||
-		fence.Identity.ScopeKind != claimIdentity.ScopeKind || fence.Identity.ScopeID != claimIdentity.ScopeID ||
-		fence.Identity.AuthorizationVersion != claimIdentity.AuthorizationVersion ||
-		(fence.Identity.ScopeKind == ConversationSummaryPersonalScope && fence.Identity.ScopeVersion != 0) ||
-		(fence.Identity.ScopeKind == ConversationSummaryProjectScope && fence.Identity.ScopeVersion < 1) {
+	if !ConversationSummaryIdentityMatchesClaim(fence.Identity, claimIdentity) || !validConversationSummaryIdentity(fence.Identity) {
 		return ModelResponse{}, domain.NewError(domain.CodeConflict, "conversation summary authorization identity changed")
 	}
 	if err := validateGatewayModelInput(request.Input, nil); err != nil {

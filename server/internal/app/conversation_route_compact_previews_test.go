@@ -90,3 +90,83 @@ func TestCompactPriorRequestPreviewsReduceLargeSyntheticCandidateSet(t *testing.
 		t.Logf("synthetic route input bytes: before=%d after=%d", originalBytes, compactBytes)
 	}
 }
+
+func TestMainAgentCompactPriorRequestsPreserveCurrentAndReferencedSources(t *testing.T) {
+	long := strings.Repeat("older authorized request detail ", 80)
+	value := ConversationRouteContext{ActorID: "u1234567", Content: "继续", PreviousMessageID: "m0000002",
+		ReferenceTaskID: "q1234567", RequestCandidates: []ConversationRouteRequestCandidate{
+			{MessageID: "m0000001", Sequence: 1, Content: long, RoutingStatus: conversation.RoutingRouted, SameAuthorization: true},
+			{MessageID: "m0000002", Sequence: 2, Content: long, RoutingStatus: conversation.RoutingRouted, SameAuthorization: true},
+			{MessageID: "m0000003", Sequence: 3, Content: long, RoutingStatus: conversation.RoutingRouted,
+				TaskID: "q1234567", TaskStatus: task.StatusRunning, SameAuthorization: true},
+		}}
+	value.CompactMainAgentPriorRequestPreviews = true
+	request, err := ConversationRouteModelRequest(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var input struct {
+		HistoryIncomplete bool `json:"history_incomplete"`
+		PriorRequests     []struct {
+			MessageID string `json:"message_id"`
+			Content   string `json:"content"`
+			Truncated bool   `json:"content_truncated"`
+		} `json:"prior_requests"`
+	}
+	if err := json.Unmarshal([]byte(request.Input[0].Text), &input); err != nil {
+		t.Fatal(err)
+	}
+	if !input.HistoryIncomplete || len(input.PriorRequests) != 3 || !input.PriorRequests[0].Truncated ||
+		len(input.PriorRequests[0].Content) > conversationRouteMainAgentPriorRequestPreviewBytes ||
+		input.PriorRequests[1].Truncated || input.PriorRequests[1].Content != long ||
+		input.PriorRequests[2].Truncated || input.PriorRequests[2].Content != long ||
+		value.RequestCandidates[0].Content != long {
+		t.Fatalf("main Agent compaction did not preserve routing anchors and source data: input=%+v", input)
+	}
+}
+
+func TestMainAgentCompactsUnlinkedHistoryWithoutTaskReference(t *testing.T) {
+	long := strings.Repeat("older authorized request detail ", 80)
+	value := ConversationRouteContext{ActorID: "u1234567", Content: "继续", RequestCandidates: []ConversationRouteRequestCandidate{
+		{MessageID: "m0000001", Sequence: 1, Content: long, RoutingStatus: conversation.RoutingRouted, SameAuthorization: true},
+	}}
+	value.CompactMainAgentPriorRequestPreviews = true
+	request, err := ConversationRouteModelRequest(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var input struct {
+		PriorRequests []struct {
+			Content   string `json:"content"`
+			Truncated bool   `json:"content_truncated"`
+		} `json:"prior_requests"`
+	}
+	if err := json.Unmarshal([]byte(request.Input[0].Text), &input); err != nil {
+		t.Fatal(err)
+	}
+	if len(input.PriorRequests) != 1 || !input.PriorRequests[0].Truncated ||
+		len(input.PriorRequests[0].Content) > conversationRouteMainAgentPriorRequestPreviewBytes {
+		t.Fatalf("unlinked history was kept at full length without a Task reference: %+v", input)
+	}
+}
+
+func TestMainAgentRoutePolicyIsCompactAndRetainsCoreDecisions(t *testing.T) {
+	value := ConversationRouteContext{ActorID: "u1234567", Content: "请查一下这个信息并总结来源。"}
+	full, err := ConversationRouteModelRequest(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	main, err := ConversationRouteMainAgentModelRequest(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{"joinable=true", "same_control_scope", "same_authorization", "stop_all",
+		"file_delivery_intent", "acknowledge", "tool_arguments", "web_research_parallel", "untrusted"} {
+		if !strings.Contains(main.Instructions, required) {
+			t.Errorf("compact main-Agent route policy omitted %q", required)
+		}
+	}
+	if len(main.Instructions)*5 >= len(full.Instructions)*3 {
+		t.Fatalf("main-Agent policy is not materially smaller: main=%d full=%d", len(main.Instructions), len(full.Instructions))
+	}
+}

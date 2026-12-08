@@ -30,6 +30,20 @@ func (s *Store) ReadConversationSummaryHead(ctx context.Context, claim app.Conve
 	return head, err
 }
 
+func (s *Store) ReadConversationSummaryHeadForIdentity(ctx context.Context, claim app.ConversationRouteClaim,
+	requested app.ConversationSummaryIdentity) (app.ConversationSummaryHead, error) {
+	var head app.ConversationSummaryHead
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		identity, err := lockConversationSummaryScopeForIdentity(ctx, tx, claim, requested)
+		if err != nil {
+			return err
+		}
+		head, err = ensureConversationSummaryHead(ctx, tx, identity, false)
+		return err
+	})
+	return head, err
+}
+
 func (s *Store) ReadConversationSummary(ctx context.Context, claim app.ConversationRouteClaim) (app.StoredConversationSummary, bool, error) {
 	var summary app.StoredConversationSummary
 	var found bool
@@ -91,6 +105,11 @@ FROM conversation_summary_sources WHERE service_instance_id=$1::uuid AND owner_i
 }
 
 func lockConversationSummaryScope(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim) (app.ConversationSummaryIdentity, error) {
+	return lockConversationSummaryScopeForIdentity(ctx, tx, claim, app.ConversationSummaryIdentity{})
+}
+
+func lockConversationSummaryScopeForIdentity(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim,
+	requested app.ConversationSummaryIdentity) (app.ConversationSummaryIdentity, error) {
 	identity, err := app.ConversationSummaryScopeForClaim(claim)
 	if err != nil {
 		return app.ConversationSummaryIdentity{}, err
@@ -111,6 +130,14 @@ WHERE project_id=$1 AND user_id=$2 AND role IN ('owner','member') FOR SHARE`, id
 			Scan(&memberRole, &identity.ScopeVersion); err != nil || memberRole == "" || identity.ScopeVersion < 1 {
 			return app.ConversationSummaryIdentity{}, domain.NewError(domain.CodeForbidden, "conversation summary scope is unavailable")
 		}
+	}
+	if requested.ServiceInstanceID != "" {
+		if !app.ConversationSummaryIdentityMatchesClaim(requested, identity) {
+			return app.ConversationSummaryIdentity{}, domain.NewError(domain.CodeForbidden, "conversation summary scope is unavailable")
+		}
+		identity = requested
+	} else if requested != (app.ConversationSummaryIdentity{}) {
+		return app.ConversationSummaryIdentity{}, domain.InvalidArgument("conversation_summary", "conversation summary identity is incomplete")
 	}
 	return identity, nil
 }
@@ -193,7 +220,7 @@ func (s *Store) ClaimConversationSummaryOperation(ctx context.Context, command a
 	var operation app.ConversationSummaryOperation
 	var replayed bool
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		identity, err := lockConversationSummaryScope(ctx, tx, command.Claim)
+		identity, err := lockConversationSummaryScopeForIdentity(ctx, tx, command.Claim, command.Identity)
 		if err != nil {
 			return err
 		}
@@ -225,6 +252,9 @@ func (s *Store) ClaimConversationSummaryOperation(ctx context.Context, command a
 			return err
 		}
 		existing := err == nil
+		if existing && operation.State == "runtime_applied" {
+			return domain.NewError(domain.CodeConflict, "main Agent compaction was already applied to its DSH checkpoint")
+		}
 		if existing && (!bytes.Equal(operation.InputSHA256, command.InputSHA256) || operation.BaselineVersion != command.BaselineVersion ||
 			operation.Identity.AuthorizationVersion != identity.AuthorizationVersion || operation.Identity.ScopeVersion != identity.ScopeVersion) {
 			return domain.NewError(domain.CodeIdempotencyConflict, "conversation summary operation was reused with different input")
@@ -336,7 +366,7 @@ func (s *Store) SaveConversationSummaryCheckpoint(ctx context.Context, checkpoin
 	}
 	replayed := false
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		identity, err := lockConversationSummaryScope(ctx, tx, checkpoint.Claim)
+		identity, err := lockConversationSummaryScopeForIdentity(ctx, tx, checkpoint.Claim, checkpoint.Identity)
 		if err != nil {
 			return err
 		}
@@ -435,7 +465,7 @@ func lockConversationSummaryModelFence(ctx context.Context, tx pgx.Tx, fence app
 	requireRouteAuthorization bool) (app.ConversationSummaryHead, app.ConversationSummaryOperation, error) {
 	identity := fence.Identity
 	if requireRouteAuthorization {
-		current, err := lockConversationSummaryScope(ctx, tx, fence.Claim)
+		current, err := lockConversationSummaryScopeForIdentity(ctx, tx, fence.Claim, identity)
 		if err != nil {
 			return app.ConversationSummaryHead{}, app.ConversationSummaryOperation{}, err
 		}
@@ -445,12 +475,7 @@ func lockConversationSummaryModelFence(ctx context.Context, tx pgx.Tx, fence app
 		}
 	} else {
 		claimIdentity, err := app.ConversationSummaryScopeForClaim(fence.Claim)
-		if err != nil || identity.ServiceInstanceID != claimIdentity.ServiceInstanceID || identity.OwnerID != claimIdentity.OwnerID ||
-			identity.ActorID != claimIdentity.ActorID || identity.ConversationID != claimIdentity.ConversationID ||
-			identity.ScopeKind != claimIdentity.ScopeKind || identity.ScopeID != claimIdentity.ScopeID ||
-			identity.AuthorizationVersion != claimIdentity.AuthorizationVersion ||
-			(identity.ScopeKind == app.ConversationSummaryPersonalScope && identity.ScopeVersion != 0) ||
-			(identity.ScopeKind == app.ConversationSummaryProjectScope && identity.ScopeVersion < 1) {
+		if err != nil || !app.ConversationSummaryIdentityMatchesClaim(identity, claimIdentity) {
 			return app.ConversationSummaryHead{}, app.ConversationSummaryOperation{}, domain.NewError(domain.CodeConflict,
 				"conversation summary authorization identity changed")
 		}
@@ -475,7 +500,7 @@ func checkConversationSummaryModelFence(ctx context.Context, tx pgx.Tx, request 
 		request.OwnerID != fence.Identity.ActorID || request.Principal.UserID != fence.Identity.ActorID ||
 		request.Principal.Kind != identity.Kind(fence.Claim.Authorization.Kind) || request.Principal.TokenID != fence.Claim.Authorization.TokenID ||
 		request.Principal.ClientInstallationID != fence.Claim.Authorization.ClientInstallationID ||
-		request.ProjectID != fence.Identity.ScopeID || fence.Claim.Message.OwnerID != fence.Identity.OwnerID ||
+		request.ProjectID != fence.Claim.Input.ProjectID || fence.Claim.Message.OwnerID != fence.Identity.OwnerID ||
 		fence.Claim.Message.ActorID != fence.Identity.ActorID {
 		return domain.NewError(domain.CodeUnauthenticated, "conversation summary model authorization is unavailable")
 	}
@@ -972,7 +997,7 @@ func (s *Store) ReleaseConversationSummaryOperation(ctx context.Context, release
 		return domain.InvalidArgument("conversation_summary_operation", "conversation summary operation release is invalid")
 	}
 	return s.WithTx(ctx, func(tx pgx.Tx) error {
-		identity, err := lockConversationSummaryScope(ctx, tx, release.Claim)
+		identity, err := lockConversationSummaryScopeForIdentity(ctx, tx, release.Claim, release.Identity)
 		if err != nil {
 			return err
 		}
@@ -1003,6 +1028,80 @@ WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversat
 		}
 		return nil
 	})
+}
+
+// FinalizeAppliedConversationMainAgentCompaction drops the encrypted replay
+// response only after the durable DSH main-session checkpoint has advanced
+// beyond the model request that produced it. It also repairs a process crash
+// between checkpoint persistence and operation cleanup.
+func (s *Store) FinalizeAppliedConversationMainAgentCompaction(ctx context.Context, claim app.ConversationRouteClaim,
+	identity app.ConversationSummaryIdentity, sessionID string, through int64) (bool, error) {
+	if ctx == nil || identity.ScopeKind != app.ConversationSummaryMainAgentScope || identity.ScopeID != sessionID ||
+		through < 0 || through > 1<<53-1 {
+		return false, domain.InvalidArgument("conversation_summary_operation", "main Agent compaction checkpoint is invalid")
+	}
+	finalized := false
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		lockedIdentity, err := lockConversationSummaryScopeForIdentity(ctx, tx, claim, identity)
+		if err != nil {
+			return err
+		}
+		head, err := ensureConversationSummaryHead(ctx, tx, lockedIdentity, false)
+		if err != nil || head.LeaseOperationID == "" {
+			return err
+		}
+		operation, err := readSummaryOperation(ctx, tx, lockedIdentity, head.LeaseOperationID, true)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.NewError(domain.CodeInvalidState, "main Agent compaction operation is unavailable")
+		}
+		if err != nil {
+			return err
+		}
+		if operation.State != "checkpointed" || operation.CheckpointSessionID != sessionID ||
+			through <= operation.CheckpointThrough || operation.ModelCallID == "" {
+			return nil
+		}
+		var modelState string
+		var ciphertext, digest []byte
+		if err := tx.QueryRow(ctx, `SELECT operation.response_ciphertext,operation.response_digest,ledger.state
+FROM conversation_compaction_operations operation JOIN model_call_ledger ledger
+ ON ledger.owner_id=operation.actor_id AND ledger.source='compaction' AND ledger.call_id=operation.model_call_id
+WHERE operation.service_instance_id=$1::uuid AND operation.owner_id=$2 AND operation.actor_id=$3
+ AND operation.conversation_id=$4 AND operation.scope_kind=$5 AND operation.scope_id=$6 AND operation.operation_id=$7`,
+			lockedIdentity.ServiceInstanceID, lockedIdentity.OwnerID, lockedIdentity.ActorID, lockedIdentity.ConversationID,
+			lockedIdentity.ScopeKind, lockedIdentity.ScopeID, operation.OperationID).Scan(&ciphertext, &digest, &modelState); err != nil {
+			return fmt.Errorf("verify applied main Agent compaction model result: %w", err)
+		}
+		if modelState != "settled" || len(ciphertext) == 0 || len(digest) != sha256.Size {
+			return domain.NewError(domain.CodeInvalidState, "main Agent compaction model result is not durably settled")
+		}
+		result, err := tx.Exec(ctx, `UPDATE conversation_compaction_operations SET state='runtime_applied',
+response_ciphertext=''::bytea,response_digest=''::bytea,lease_owner='',lease_expires_at=NULL,updated_at=clock_timestamp()
+WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND scope_kind=$5 AND scope_id=$6
+ AND operation_id=$7 AND state='checkpointed' AND lease_owner=$8 AND lease_version=$9`,
+			lockedIdentity.ServiceInstanceID, lockedIdentity.OwnerID, lockedIdentity.ActorID, lockedIdentity.ConversationID,
+			lockedIdentity.ScopeKind, lockedIdentity.ScopeID, operation.OperationID, operation.LeaseOwner, operation.LeaseVersion)
+		if err != nil {
+			return fmt.Errorf("finalize applied main Agent compaction result: %w", err)
+		}
+		if result.RowsAffected() != 1 {
+			return domain.NewError(domain.CodeConflict, "main Agent compaction operation changed")
+		}
+		result, err = tx.Exec(ctx, `UPDATE conversation_summary_heads SET lease_operation_id='',lease_owner='',lease_expires_at=NULL,
+updated_at=clock_timestamp() WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4
+ AND scope_kind=$5 AND scope_id=$6 AND lease_operation_id=$7 AND lease_owner=$8 AND lease_version=$9`,
+			lockedIdentity.ServiceInstanceID, lockedIdentity.OwnerID, lockedIdentity.ActorID, lockedIdentity.ConversationID,
+			lockedIdentity.ScopeKind, lockedIdentity.ScopeID, operation.OperationID, operation.LeaseOwner, operation.LeaseVersion)
+		if err != nil {
+			return fmt.Errorf("release applied main Agent compaction scope: %w", err)
+		}
+		if result.RowsAffected() != 1 {
+			return domain.NewError(domain.CodeConflict, "main Agent compaction scope changed")
+		}
+		finalized = true
+		return nil
+	})
+	return finalized, err
 }
 
 func (s *Store) InvalidateConversationSummarySource(ctx context.Context, invalidation app.ConversationSummarySourceInvalidation) (int64, error) {

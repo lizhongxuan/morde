@@ -171,7 +171,12 @@ VALUES ('p1234567',$1,'route test','http://127.0.0.1','test',decode(repeat('01',
 }
 
 func (f routeActionsTestFixture) receive(t *testing.T, clientID, content string, input app.ConversationRoutingInput) app.ConversationRouteClaim {
-	return f.receiveInConversation(t, f.conversation.ID, clientID, content, input)
+	return f.receiveVersion(t, f.conversation.ID, clientID, content, input, 1)
+}
+
+func (f routeActionsTestFixture) receiveMainAgent(t *testing.T, clientID, content string,
+	input app.ConversationRoutingInput) app.ConversationRouteClaim {
+	return f.receiveVersion(t, f.conversation.ID, clientID, content, input, app.ConversationRouteExecutionVersionMainAgent)
 }
 
 func TestConversationRoutePersistsValidatedWebResearchToolProfile(t *testing.T) {
@@ -244,6 +249,11 @@ func TestConversationRoutePersistsExplicitWebResearchProfile(t *testing.T) {
 
 func (f routeActionsTestFixture) receiveInConversation(t *testing.T, conversationID, clientID, content string,
 	input app.ConversationRoutingInput) app.ConversationRouteClaim {
+	return f.receiveVersion(t, conversationID, clientID, content, input, 1)
+}
+
+func (f routeActionsTestFixture) receiveVersion(t *testing.T, conversationID, clientID, content string,
+	input app.ConversationRoutingInput, executionVersion int16) app.ConversationRouteClaim {
 	t.Helper()
 	ctx := context.Background()
 	if f.projectID != "" {
@@ -259,6 +269,10 @@ func (f routeActionsTestFixture) receiveInConversation(t *testing.T, conversatio
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_message_routes SET execution_version=$2
+WHERE message_id=$1 AND state='pending'`, message.ID, executionVersion); err != nil {
+		t.Fatalf("set test conversation route execution version: %v", err)
 	}
 	claim, found, err := f.store.ClaimConversationRoute(ctx, "route-actions-test", time.Minute)
 	if err != nil || !found || claim.Message.ID != message.ID {

@@ -168,6 +168,9 @@ func acceptAggregationMessage(t *testing.T, f routeActionsTestFixture, clientID,
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.store.pool.Exec(context.Background(), `UPDATE conversation_message_routes SET execution_version=1 WHERE message_id=$1`, message.ID); err != nil {
+		t.Fatalf("set legacy aggregation route execution version: %v", err)
+	}
 	return message
 }
 

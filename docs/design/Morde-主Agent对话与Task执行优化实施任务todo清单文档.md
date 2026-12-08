@@ -26,10 +26,11 @@
   - **iOS 同账号只读验收（2026-12-09）。** 当前源码构建成功；隔离的 iPhone 17 / iOS 27.2 Simulator 运行现有 `testE02ReadsExistingPCConversationWithoutSending`，用同一 Portal 账号登录并读取 PC 主会话中的该最终结果，消息恰好出现一次、输入框保持为空；测试 1/1 通过（xcresult：`/tmp/morde-ma01-ios-remote-read-20261209c.xcresult`）。本机原生 UI 合成服务测试另已验证确认按钮及单次 POST。Xcode 构建有既有 Swift 并发和图标配置警告，不影响本次构建与 UI 测试通过。
   - **发布记录（2026-12-09）。** MA01 服务端和 PC 实现提交 `838a4ebe` 已部署，迁移从 `315` 到 `341`；Portal health 为 200、readiness 为 200，确认能力已发布。当前代码在 `release`，TODO 验收记录提交后推送至 `origin/release`；服务器保留已部署的 MA01 功能版本，后续仅文档与验收记录变更未重新部署。旧版 `admin` 登录 401 是误用 SSH 密码造成，账号未修改。
 
-- [ ] **MA02（未开始，依赖 MA01）个人及项目消息进入 DSH 主 Agent**
+- [ ] **MA02（待验证，依赖 MA01）个人及项目消息进入 DSH 主 Agent**
   - **改动。** 扩展消息受理和会话 Worker，复用 `POST/GET /api/conversations/{id}/messages` 及 `POST/GET /api/projects/{id}/conversations/{conversation_id}/messages`。受理沿用 `Idempotency-Key = client_message_id`，持久记录所属会话、执行版本、租约与检查点。新版消息直接进主 Agent，显式任务控制继续核验授权。加载授权历史，普通问答沿用交互容量，在同一个 DSH 会话内确保单写入者。[消息受理](../../server/internal/app/conversation_message_routing.go) · [会话 Worker](../../server/internal/worker/conversation_route_worker.go)
   - **验收。** 在实际客户端对个人、项目会话验证普通问答和追问。没有云电脑也可答复，Task 数量不变。重放此前落到 `unknown` 的故障，每条已受理消息都有明确回告。覆盖重复提交、Worker 重启、任务满载时对话仍可推进、跨账号隔离，以及切换前后每条已受理消息只走一个处理版本。
   - **需你处理。** 通常无。双端验收若缺可用的 native 测试环境或账号，提供对应的 iOS 测试设备或模拟器访问条件，或指定测试账号。
+  - **实施与本地验证（2026-12-09）。** 已接入执行版本 2、稳定 DSH 主会话、加密分页检查点、会话级单写者和 Worker 恢复；协调器仍无工具。额外修复路由回队时未释放主会话租约的问题。`make it` 全量 Go 集成通过；`make test race cover`、`make lint` 通过；DSH runtime 381/381 通过。尚待部署后用真实 `morde-pc` 与 iOS 验收个人/项目会话、重启恢复和跨账号隔离，因此本项未完成。
 
 - [ ] **MA03（未开始，依赖 MA02）在普通回合接通公开搜索和网页读取**
   - **改动。** 把 `morde_web_search` 和 `morde_web_read` 接入普通 Turn，由 Broker 核定只读权限、出站和用量。新版由主 Agent 按需建 Task。将拒绝、未配置、超时和单条来源失败交给主 Agent 处理。新闻回答标明是否现搜，引用实际使用的来源和可核日期。[已有搜索与读取工具](../../server/internal/app/cloud_dsh_mcp_builtin.go)

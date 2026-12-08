@@ -280,7 +280,10 @@ func TestA30TaskFileFetchRunsFromChatThroughPostgresHubAndPCBridge(t *testing.T)
 		var message conversation.Message
 		var found, routed bool
 		var err error
-		routeDeadline := time.Now().Add(10 * time.Second)
+		// The deterministic classifier can finish inside the 350 ms batching
+		// window, which deliberately gives same-turn followups the full wait
+		// interval before finalizing a new Task.
+		routeDeadline := time.Now().Add(app.ConversationRouteAggregationMaxWait + 2*time.Second)
 		for time.Now().Before(routeDeadline) {
 			if _, err = routeWorker.RunOnce(ctx); err != nil {
 				t.Fatalf("route ordinary chat message into a Task: %v", err)

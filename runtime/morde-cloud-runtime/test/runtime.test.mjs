@@ -9,8 +9,9 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { AccountRuntime, workspaceWorkingDirectory } from '../src/account-runtime.mjs'
 import {
-  coordinatorCompactionModelCallID, coordinatorModelCallID, DurableSession, ENGINE_VERSION, modelCallID, modelRecoveryCallIDs,
-  MAX_CHILD_SUMMARY_UTF16_UNITS, shortChildSummary, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, runAgent,
+  coordinatorCompactionModelCallID, coordinatorModelCallID, DurableSession, ENGINE_VERSION, mainConversationModelCallID,
+  MAIN_CONVERSATION_IDENTITY_FIELDS, modelCallID, modelRecoveryCallIDs, MAX_CHILD_SUMMARY_UTF16_UNITS, shortChildSummary,
+  TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, runAgent,
   taskValidationReviewModelCallID, validChildSummary, validDelegateSelection, validLateChildTools,
   validMessageDelivery, validStart,
 } from '../src/engine.mjs'
@@ -245,6 +246,40 @@ function coordinatorStart(messageID = 'm1234567', runtimeSequence = 1) {
   }
 }
 
+function mainConversationFence(frame) {
+  return Object.fromEntries(MAIN_CONVERSATION_IDENTITY_FIELDS.map(key => [key, frame[key]]))
+}
+
+function mainConversationStart(messageID = 'm1234567', runtimeSequence = 1, content = 'Hello from the main conversation.', resume = false,
+  checkpoint) {
+  return {
+    type: 'main_conversation_start', version: 1, context_role: 'main_conversation', conversation_id: 'conversation_main_123',
+    owner_id: account.owner_id, actor_id: 'actor_main_123', agent_id: 'agent_main_123', generation: 1,
+    session_id: 'session_main_123456', message_id: messageID, authorization_version: 1,
+    server_instance_id: account.server_instance_id, runtime_id: account.runtime_id, runtime_generation: account.runtime_generation,
+    runtime_sequence: runtimeSequence, model: 'test-model', tools: [],
+    system_prompt: 'Answer the user directly and do not use tools.',
+    initial_message: { message_id: messageID, content, attachment_ids: [] }, resume,
+    ...(checkpoint ? { checkpoint_through_seq: checkpoint.through_seq, checkpoint_sha256: checkpoint.sha256 } : {}),
+  }
+}
+
+function mainConversationProcessAdmission(frame) {
+  return {
+    type: 'main_conversation_process_admit', server_instance_id: frame.server_instance_id, owner_id: frame.owner_id,
+    runtime_id: frame.runtime_id, runtime_generation: frame.runtime_generation, runtime_sequence: frame.runtime_sequence,
+    ...mainConversationFence(frame),
+  }
+}
+
+function mainConversationAccountResponse(startFrame, frame) {
+  return {
+    server_instance_id: account.server_instance_id, owner_id: startFrame.owner_id, runtime_id: account.runtime_id,
+    runtime_generation: account.runtime_generation, runtime_sequence: startFrame.runtime_sequence,
+    ...mainConversationFence(startFrame), ...frame,
+  }
+}
+
 function coordinatorProcessAdmission(frame) {
   return {
     type: 'coordinator_process_admit', server_instance_id: frame.server_instance_id, owner_id: frame.owner_id,
@@ -291,6 +326,22 @@ function launchCoordinatorAccount(onFrame) {
     onFrame(frame, proc)
     if (frame.type === 'coordinator_process_ready') send(proc, coordinatorProcessAdmission(frame))
     if (frame.type === 'task_process_ready') send(proc, taskProcessAdmission(frame))
+  }, {}, 'bin-account.mjs')
+}
+
+function launchMainConversationAccount(onFrame) {
+  return launch((frame, proc) => {
+    if (frame.context_role === 'main_conversation' && Number.isSafeInteger(frame.runtime_sequence)) {
+      const fence = {
+        server_instance_id: frame.server_instance_id, runtime_id: frame.runtime_id,
+        runtime_generation: frame.runtime_generation, runtime_sequence: frame.runtime_sequence,
+        ...mainConversationFence(frame),
+      }
+      proc.mainConversationFences ??= new Map()
+      proc.mainConversationFences.set(frame.session_id, fence)
+    }
+    onFrame(frame, proc)
+    if (frame.type === 'main_conversation_process_ready') send(proc, mainConversationProcessAdmission(frame))
   }, {}, 'bin-account.mjs')
 }
 
@@ -421,6 +472,19 @@ function replyCoordinatorWithText(proc, frame, text) {
   ]
   chunks.forEach((chunk, index) => send(proc, { type: 'model_chunk', ...coordinatorFence(frame), id: frame.id, index, chunk }))
   send(proc, { type: 'model_end', ...coordinatorFence(frame), id: frame.id, ok: true })
+}
+
+function replyMainConversationWithText(proc, frame, text) {
+  const chunks = [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text },
+    { type: 'block-end', index: 0, block: { type: 'text', text } },
+    { type: 'usage', usage: { inputTokens: 2, outputTokens: 1 } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
+  chunks.forEach((chunk, index) => send(proc, mainConversationAccountResponse(frame,
+    { type: 'model_chunk', id: frame.id, index, chunk })))
+  send(proc, mainConversationAccountResponse(frame, { type: 'model_end', id: frame.id, ok: true }))
 }
 
 function replyTaskValidationReviewWithText(proc, startFrame, frame, text) {
@@ -703,6 +767,20 @@ test('coordinator model ID has a stable cross-language test vector', () => {
   assert.equal(coordinatorModelCallID('conversation_123', 'm1234567', 'session_coord', 7),
     'mdl_c7855d4cc4fc2b54a9fed295b0f0fc27754995f60151893aa5ad949a14136ed1')
   assert.throws(() => coordinatorModelCallID('conversation_123', 'm1234567', 'session_coord', -1))
+})
+
+test('main conversation model IDs bind the stable DSH session to the current server message', () => {
+  assert.equal(mainConversationModelCallID('conversation_123', 'm1234567', 'session_coord', 7),
+    coordinatorModelCallID('conversation_123', 'm1234567', 'session_coord', 7))
+  assert.notEqual(mainConversationModelCallID('conversation_123', 'm1234567', 'session_coord', 7),
+    mainConversationModelCallID('conversation_123', 'm2345678', 'session_coord', 7))
+  const valid = mainConversationStart()
+  const { type: _type, server_instance_id: _server, runtime_id: _runtime, runtime_generation: _generation,
+    runtime_sequence: _sequence, ...childStart } = valid
+  assert.equal(validStart({ ...childStart, type: 'start' }), true)
+  assert.equal(validStart({ ...childStart, type: 'start', tools: [{ name: 'unauthorized' }] }), false)
+  assert.equal(validStart({ ...childStart, type: 'start', authorization_version: undefined }), false)
+  assert.equal(validStart({ ...childStart, type: 'start', unexpected: true }), false)
 })
 
 test('Task validation review model ID matches the server seed and field order', () => {
@@ -7629,6 +7707,96 @@ test('account runtime starts and settles a fenced coordinator outside the Task m
     assert.deepEqual(coordinatorFence(frame), coordinatorFence(startFrame))
     assert.equal(Object.hasOwn(frame, 'task_id'), false)
   }
+})
+
+test('account runtime resumes one no-tool main DSH session and reconciles message identity', async t => {
+  const first = mainConversationStart()
+  const starts = new Map([[first.runtime_sequence, first]])
+  const checkpointPages = []
+  const models = []
+  const settled = []
+  let conflictRetried = false
+  let distinctSubmitted = false
+  const { child, frames } = launchMainConversationAccount((frame, proc) => {
+    if (frame.type === 'runtime_ready') send(proc, first)
+    if (frame.type === 'checkpoint') {
+      checkpointPages.push({ from_seq: frame.from_seq, through_seq: frame.through_seq, payload: frame.payload, sha256: frame.sha256 })
+      send(proc, mainConversationAccountResponse(frame,
+        { type: 'checkpoint_ack', id: frame.id, ok: true, through_seq: frame.through_seq, sha256: frame.sha256 }))
+    }
+    if (frame.type === 'checkpoint_read') {
+      const page = checkpointPages.find(candidate => candidate.from_seq === frame.from_seq)
+      assert.ok(page, `missing checkpoint page from ${frame.from_seq}`)
+      send(proc, mainConversationAccountResponse(frame, { type: 'checkpoint_page', id: frame.id, ok: true,
+        from_seq: page.from_seq, through_seq: page.through_seq, payload: page.payload, sha256: page.sha256 }))
+    }
+    if (frame.type === 'model') {
+      const activeStart = starts.get(frame.runtime_sequence)
+      assert.ok(activeStart, `missing main conversation route ${frame.runtime_sequence}`)
+      assert.deepEqual(mainConversationFence(frame), mainConversationFence(activeStart))
+      assert.equal(Object.hasOwn(frame, 'message_id'), false)
+      assert.equal(Object.hasOwn(frame, 'authorization_version'), false)
+      assert.deepEqual(frame.request.tools, [])
+      assert.equal(frame.id, mainConversationModelCallID(activeStart.conversation_id, activeStart.message_id,
+        activeStart.session_id, frame.through_seq))
+      models.push({ message_id: activeStart.message_id, through_seq: frame.through_seq, id: frame.id })
+      replyMainConversationWithText(proc, frame, activeStart.message_id === 'm2345678' ? 'new message answer' : 'first answer')
+    }
+    if (frame.type === 'main_conversation_settled') {
+      settled.push(frame)
+      if (settled.length === 1) {
+        const latest = checkpointPages.reduce((best, page) => !best || page.through_seq > best.through_seq ? page : best, undefined)
+        assert.ok(latest, 'first turn must be checkpointed before settlement')
+        const duplicate = mainConversationStart(first.message_id, 2, first.initial_message.content, true, latest)
+        starts.set(duplicate.runtime_sequence, duplicate)
+        send(proc, duplicate)
+      } else if (settled.length === 2) {
+        assert.equal(frame.result, 'first answer')
+        const latest = checkpointPages.reduce((best, page) => !best || page.through_seq > best.through_seq ? page : best, undefined)
+        const conflict = mainConversationStart(first.message_id, 3, 'different content under the same message id', true, latest)
+        starts.set(conflict.runtime_sequence, conflict)
+        send(proc, conflict)
+      } else if (settled.length === 3) {
+        assert.equal(frame.result, 'new message answer')
+        send(proc, { ...account, type: 'runtime_shutdown' })
+      }
+    }
+    if (frame.type === 'protocol_error' && frame.code === 'main_conversation_message_conflict' && !conflictRetried) {
+      conflictRetried = true
+      const latest = checkpointPages.reduce((best, page) => !best || page.through_seq > best.through_seq ? page : best, undefined)
+      const distinct = mainConversationStart('m2345678', 3, first.initial_message.content, true, latest)
+      starts.set(distinct.runtime_sequence, distinct)
+      distinctSubmitted = true
+      send(proc, distinct)
+    }
+    if (frame.type === 'runtime_stopped') proc.stdin.end()
+  })
+  t.after(() => child.kill())
+  const closed = once(child, 'close')
+  send(child, account)
+  const [code] = await closed
+  assert.equal(code, 0, `frames: ${frames.map(frame => frame.type).join(', ')}`)
+  assert.equal(frames.some(frame => frame.type === 'protocol_error' && frame.code !== 'main_conversation_message_conflict'), false,
+    `protocol errors: ${JSON.stringify(frames.filter(frame => frame.type === 'protocol_error'))}`)
+  assert.equal(conflictRetried, true)
+  assert.equal(distinctSubmitted, true)
+  assert.equal(models.length, 2, 'exact duplicate should replay its settled result without another model call')
+  assert.deepEqual(models.map(model => model.message_id), ['m1234567', 'm2345678'])
+  assert.equal(settled.length, 3)
+  assert.deepEqual(settled.map(frame => frame.result), ['first answer', 'first answer', 'new message answer'])
+  assert.equal(settled[0].session_id, settled[2].session_id)
+  assert.equal(settled[0].authorization_version, 1)
+  for (const frame of frames.filter(value => ['checkpoint', 'checkpoint_read', 'model'].includes(value.type))) {
+    assert.deepEqual(mainConversationFence(frame), mainConversationFence(first))
+    assert.equal(Object.hasOwn(frame, 'message_id'), false)
+    assert.equal(Object.hasOwn(frame, 'authorization_version'), false)
+  }
+  const events = checkpointPages.flatMap(page => JSON.parse(page.payload).events)
+  assert.equal(events.filter(event => event.type === 'user/message' && event.data.id === 'm1234567').length, 1)
+  assert.equal(events.filter(event => event.type === 'user/message' && event.data.id === 'm2345678').length, 1)
+  assert.ok(frames.some(frame => frame.type === 'main_conversation_process_ready'))
+  assert.ok(frames.some(frame => frame.type === 'main_conversation_started'))
+  assert.equal(frames.some(frame => frame.type === 'tool_call'), false)
 })
 
 test('account runtime compacts a bounded text-only conversation through the DSH plugin', async t => {

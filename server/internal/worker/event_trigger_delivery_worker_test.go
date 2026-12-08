@@ -16,7 +16,7 @@ import (
 )
 
 func TestEventTriggerDeliveryWorkerDispatchesAndCompletesClaim(t *testing.T) {
-	now := time.Date(2026, 12, 8, 10, 11, 12, 0, time.UTC)
+	now := time.Now().UTC()
 	service := &eventTriggerDeliveryProcessorStub{claims: []app.EventTriggerDeliveryRecord{workerDeliveryClaim(now)}, payload: []byte("signed body")}
 	dispatcher := &eventTriggerDeliveryDispatchStub{}
 	worker := newTestEventTriggerDeliveryWorker(t, service, dispatcher)
@@ -53,7 +53,7 @@ func TestEventTriggerDeliveryWorkerFailsUnsupportedActionWithoutRetry(t *testing
 }
 
 func TestEventTriggerDeliveryWorkerRetriesTransientFailuresWithBoundedBackoff(t *testing.T) {
-	now := time.Date(2026, 12, 8, 10, 11, 12, 0, time.UTC)
+	now := time.Now().UTC()
 	service := &eventTriggerDeliveryProcessorStub{claims: []app.EventTriggerDeliveryRecord{workerDeliveryClaim(now)}, payload: []byte("payload")}
 	upstreamErr := domain.NewError(domain.CodeRateLimited, "service is busy")
 	upstreamErr.RetryAfter = 8 * time.Second

@@ -268,7 +268,9 @@ func (m *CloudDSHAccountRuntimeManager) Acquire(ctx context.Context, ownerID, co
 	session = &cloudDSHAccountRuntimeSession{manager: m, runtime: ready, process: process, frames: frames,
 		leaseExpiresAt: ready.LeaseExpiresAt, tasks: make(map[app.AgentInstanceFence]*cloudDSHAccountTask),
 		coordinators: make(map[string]*cloudDSHAccountCoordinator), coordinatorSlots: make(chan struct{}, max(1, ready.MaxConcurrentTasks)),
-		reviews: make(map[string]*cloudDSHTaskValidationReview), reviewSlots: make(chan struct{}, max(1, ready.MaxConcurrentTasks)),
+		mainConversations:     make(map[string]*cloudDSHAccountMainConversation),
+		mainConversationSlots: make(chan struct{}, max(1, ready.MaxConcurrentTasks)),
+		reviews:               make(map[string]*cloudDSHTaskValidationReview), reviewSlots: make(chan struct{}, max(1, ready.MaxConcurrentTasks)),
 		stopped: make(map[cloudDSHTaskRuntimeIdentity]struct{}),
 		input:   &cloudDSHRuntimeInput{target: process.Input}}
 	go session.route()
@@ -413,7 +415,7 @@ func (m *CloudDSHAccountRuntimeManager) renewIdleSessions(ctx context.Context) e
 			continue
 		}
 		session.mu.Lock()
-		idle := session.failed == nil && len(session.tasks) == 0
+		idle := session.failed == nil && !session.hasActiveWorkLocked(nil)
 		session.mu.Unlock()
 		if !idle {
 			unlock()
@@ -590,27 +592,30 @@ func (m *CloudDSHAccountRuntimeManager) renewAccountRuntime(ctx context.Context,
 }
 
 type cloudDSHAccountRuntimeSession struct {
-	manager             *CloudDSHAccountRuntimeManager
-	runtime             app.AccountAgentRuntime
-	leaseExpiresAt      time.Time
-	process             CloudDSHAccountRuntimeProcess
-	frames              <-chan cloudDSHRead
-	input               *cloudDSHRuntimeInput
-	mu                  sync.Mutex
-	startMu             sync.Mutex
-	coordinatorStartMu  sync.Mutex
-	reviewStartMu       sync.Mutex
-	renewMu             sync.Mutex
-	tasks               map[app.AgentInstanceFence]*cloudDSHAccountTask
-	coordinators        map[string]*cloudDSHAccountCoordinator
-	reviews             map[string]*cloudDSHTaskValidationReview
-	coordinatorSlots    chan struct{}
-	coordinatorSequence int64
-	reviewSlots         chan struct{}
-	reviewSequence      int64
-	stopped             map[cloudDSHTaskRuntimeIdentity]struct{}
-	failed              error
-	stopping            bool
+	manager                  *CloudDSHAccountRuntimeManager
+	runtime                  app.AccountAgentRuntime
+	leaseExpiresAt           time.Time
+	process                  CloudDSHAccountRuntimeProcess
+	frames                   <-chan cloudDSHRead
+	input                    *cloudDSHRuntimeInput
+	mu                       sync.Mutex
+	startMu                  sync.Mutex
+	coordinatorStartMu       sync.Mutex
+	reviewStartMu            sync.Mutex
+	renewMu                  sync.Mutex
+	tasks                    map[app.AgentInstanceFence]*cloudDSHAccountTask
+	coordinators             map[string]*cloudDSHAccountCoordinator
+	mainConversations        map[string]*cloudDSHAccountMainConversation
+	reviews                  map[string]*cloudDSHTaskValidationReview
+	coordinatorSlots         chan struct{}
+	coordinatorSequence      int64
+	mainConversationSlots    chan struct{}
+	mainConversationSequence int64
+	reviewSlots              chan struct{}
+	reviewSequence           int64
+	stopped                  map[cloudDSHTaskRuntimeIdentity]struct{}
+	failed                   error
+	stopping                 bool
 }
 
 type cloudDSHTaskRuntimeIdentity struct {
@@ -634,6 +639,11 @@ func (s *cloudDSHAccountRuntimeSession) hasActiveWorkLocked(exceptTask *cloudDSH
 	}
 	for _, coordinator := range s.coordinators {
 		if coordinator != nil {
+			return true
+		}
+	}
+	for _, mainConversation := range s.mainConversations {
+		if mainConversation != nil {
 			return true
 		}
 	}
@@ -663,6 +673,10 @@ func (s *cloudDSHAccountRuntimeSession) fail(err error) {
 	for _, coordinator := range s.coordinators {
 		coordinators = append(coordinators, coordinator)
 	}
+	mainConversations := make([]*cloudDSHAccountMainConversation, 0, len(s.mainConversations))
+	for _, mainConversation := range s.mainConversations {
+		mainConversations = append(mainConversations, mainConversation)
+	}
 	reviews := make([]*cloudDSHTaskValidationReview, 0, len(s.reviews))
 	for _, review := range s.reviews {
 		reviews = append(reviews, review)
@@ -673,6 +687,9 @@ func (s *cloudDSHAccountRuntimeSession) fail(err error) {
 	}
 	for _, coordinator := range coordinators {
 		coordinator.fail(err)
+	}
+	for _, mainConversation := range mainConversations {
+		mainConversation.fail(err)
 	}
 	for _, review := range reviews {
 		review.fail(err)
@@ -757,6 +774,10 @@ func (s *cloudDSHAccountRuntimeSession) routeFrame(raw []byte) error {
 		kind == "task_validation_review_cancelled" || kind == "task_validation_review_failed" ||
 		kind == "task_validation_review_terminated" {
 		return s.routeTaskValidationReviewFrame(kind, frame)
+	}
+	if role == cloudDSHMainConversationRole || kind == "main_conversation_process_ready" || kind == "main_conversation_started" ||
+		kind == "main_conversation_settled" || kind == "main_conversation_failed" || kind == "main_conversation_terminated" {
+		return s.routeMainConversationFrame(kind, frame)
 	}
 	if role == "coordinator" || kind == "coordinator_process_ready" || kind == "coordinator_started" ||
 		kind == "coordinator_settled" || kind == "coordinator_failed" || kind == "coordinator_terminated" {

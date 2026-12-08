@@ -776,6 +776,10 @@ func TestConversationSummaryDSHMainAndSideChatsContinueAfterLongHistoryRestart(t
 	if err != nil {
 		t.Fatal(err)
 	}
+	mainAgentCheckpoints, err := app.NewConversationMainAgentCheckpointService(store, sealer)
+	if err != nil {
+		t.Fatal(err)
+	}
 	supervisors := make(map[string]*f01RecoveringNodeAccountSupervisor, len(conversationIDs)+1)
 	managerRunCancels := make(map[string]context.CancelFunc, len(conversationIDs)+1)
 	managerRunDone := make(map[string]<-chan struct{}, len(conversationIDs)+1)
@@ -837,7 +841,7 @@ func TestConversationSummaryDSHMainAndSideChatsContinueAfterLongHistoryRestart(t
 		}()
 		coordinator, err := NewCloudDSHConversationCoordinator(CloudDSHConversationCoordinatorOptions{
 			AccountRuntimes: manager, Models: gateway,
-			Checkpoints: checkpoints, SummaryStore: store,
+			Checkpoints: checkpoints, MainAgentCheckpoints: mainAgentCheckpoints, SummaryStore: store,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -882,7 +886,8 @@ FROM conversation_message_routes WHERE message_id=$1`, message.ID).
 				break
 			}
 			if state == "failed" {
-				t.Fatalf("message %q route failed: reason=%q aggregation=%q attempt=%d", clientID, failureReason, aggregationState, routeAttempt)
+				t.Fatalf("message %q route failed: reason=%q aggregation=%q attempt=%d diagnostics=%v",
+					clientID, failureReason, aggregationState, routeAttempt, routeModels.diagnostics(message.ID))
 			}
 			if time.Now().After(routeDeadline) {
 				modelCalls := make([]string, 0)
@@ -1093,24 +1098,35 @@ SELECT count(*) FILTER (WHERE client_message_id LIKE 'context-history-%') FROM c
 	if _, err := accountRuntimes.Renew(ctx, oldMainFence, app.MaxAgentLease); err == nil {
 		t.Fatal("old main account Runtime fence remained usable after restart")
 	}
-	var settledCompactions, committedOperations int
+	var settledCompactions, committedOperations, mainAgentCompactions, pendingMainAgentCompactions int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE state='settled'), count(*)
-FROM model_call_ledger WHERE owner_id=$1 AND source='compaction'`, owner.ID).Scan(&settledCompactions, &committedOperations); err != nil || settledCompactions != expectedCompactions {
-		t.Fatalf("DSH compaction model calls settled=%d, want %d; err=%v", settledCompactions, expectedCompactions, err)
+FROM model_call_ledger WHERE owner_id=$1 AND source='compaction'`, owner.ID).Scan(&settledCompactions, &committedOperations); err != nil {
+		t.Fatalf("count settled DSH compaction model calls: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE state='runtime_applied'),
+count(*) FILTER (WHERE state IN ('claimed','checkpointed','unknown'))
+FROM conversation_compaction_operations WHERE owner_id=$1 AND scope_kind='dsh_main_agent'`, owner.ID).
+		Scan(&mainAgentCompactions, &pendingMainAgentCompactions); err != nil {
+		t.Fatalf("count main Agent DSH compactions: %v", err)
+	}
+	if settledCompactions != expectedCompactions+mainAgentCompactions || pendingMainAgentCompactions != 0 {
+		t.Fatalf("settled compaction calls=%d; summary versions=%d; main Agent applied=%d pending=%d; want all model calls settled and applied",
+			settledCompactions, expectedCompactions, mainAgentCompactions, pendingMainAgentCompactions)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM conversation_compaction_operations WHERE owner_id=$1 AND state='committed'`, owner.ID).Scan(&committedOperations); err != nil || committedOperations != expectedCompactions {
 		t.Fatalf("committed DSH compaction operations=%d, want %d; err=%v", committedOperations, expectedCompactions, err)
 	}
 	var retainedResponses int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM conversation_compaction_operations
-WHERE owner_id=$1 AND state='committed' AND octet_length(response_ciphertext)>0`, owner.ID).Scan(&retainedResponses); err != nil || retainedResponses != 0 {
-		t.Fatalf("committed compaction operations retain %d temporary model responses: %v", retainedResponses, err)
+WHERE owner_id=$1 AND state IN ('committed','runtime_applied') AND octet_length(response_ciphertext)>0`, owner.ID).Scan(&retainedResponses); err != nil || retainedResponses != 0 {
+		t.Fatalf("settled compaction operations retain %d temporary model responses: %v", retainedResponses, err)
 	}
 	modelClient.mu.Lock()
 	summaryCalls, routeCalls := modelClient.summaryCalls, modelClient.routeCalls
 	modelClient.mu.Unlock()
-	if summaryCalls != expectedCompactions || routeCalls != 39 {
-		t.Fatalf("synthetic model calls: summaries=%d routes=%d, want %d summaries and 39 routes", summaryCalls, routeCalls, expectedCompactions)
+	if summaryCalls != expectedCompactions+mainAgentCompactions || routeCalls != 39 {
+		t.Fatalf("synthetic model calls: summaries=%d routes=%d, want %d history summaries, %d main Agent compactions, and 39 routes",
+			summaryCalls, routeCalls, expectedCompactions, mainAgentCompactions)
 	}
 	var claimed task.Task
 	claimed, found, err = store.ClaimNextTask(ctx, "context-e2e-history-task", time.Minute)
@@ -1373,7 +1389,7 @@ LEFT JOIN tasks task ON task.id=message.task_id WHERE message.id=$1`, steerMessa
 	if pages < 2 || listed < 840 || foundSentinel != 1 {
 		t.Fatalf("authorized original-history pagination: pages=%d listed=%d sentinel=%d", pages, listed, foundSentinel)
 	}
-	concurrentRouteBarrier := &conversationContextE2ERouteBarrier{expected: 4, ready: make(chan struct{})}
+	concurrentRouteBarrier := &conversationContextE2ERouteBarrier{expected: 1, ready: make(chan struct{})}
 	modelClient.mu.Lock()
 	modelClient.routeBarrier = concurrentRouteBarrier
 	modelClient.mu.Unlock()
@@ -1498,18 +1514,26 @@ func (c *conversationContextE2EModelClient) Complete(ctx context.Context, reques
 			candidates = append(candidates, part.Text)
 		}
 		for _, candidate := range candidates {
-			var routeInput struct {
-				Message string `json:"message"`
-			}
-			if json.Unmarshal([]byte(candidate), &routeInput) == nil && routeInput.Message != "" {
-				currentMessage = routeInput.Message
+			if message := conversationContextE2ECurrentMessage(candidate, 0); message != "" {
+				currentMessage = message
 			}
 		}
 	}
 	response := `{"action":"reply","reply":"已收到，继续保留在当前会话。","acknowledge":false}`
 	var routeBarrier *conversationContextE2ERouteBarrier
 	c.mu.Lock()
-	if currentMessage == "" {
+	isMainAgentCompaction := strings.Contains(request.Instructions, "持续进行的 Morde AI 对话压缩")
+	for _, input := range request.Input {
+		if strings.Contains(input.Text, "持续进行的 Morde AI 对话压缩") {
+			isMainAgentCompaction = true
+		}
+		for _, part := range input.Parts {
+			if strings.Contains(part.Text, "持续进行的 Morde AI 对话压缩") {
+				isMainAgentCompaction = true
+			}
+		}
+	}
+	if currentMessage == "" || isMainAgentCompaction {
 		c.summaryCalls++
 		response = "持续会话摘要：保留已确认资料、决策与约束，后续继续从当前消息推进。"
 	} else {
@@ -1532,6 +1556,25 @@ func (c *conversationContextE2EModelClient) Complete(ctx context.Context, reques
 		}
 	}
 	return app.ModelResponse{Text: response, Usage: app.ModelUsage{InputTokens: 128, OutputTokens: 32, Known: true}, StopReason: "stop"}, nil
+}
+
+func conversationContextE2ECurrentMessage(candidate string, depth int) string {
+	if depth > 3 {
+		return ""
+	}
+	var value map[string]json.RawMessage
+	if json.Unmarshal([]byte(candidate), &value) != nil {
+		return ""
+	}
+	var message string
+	if json.Unmarshal(value["message"], &message) == nil && message != "" {
+		return message
+	}
+	var authorizedContext string
+	if json.Unmarshal(value["authorized_route_context"], &authorizedContext) == nil && authorizedContext != "" {
+		return conversationContextE2ECurrentMessage(authorizedContext, depth+1)
+	}
+	return ""
 }
 
 func (*conversationContextE2EModelClient) Check(context.Context, app.ModelEndpoint) (app.ModelCapabilities, error) {
