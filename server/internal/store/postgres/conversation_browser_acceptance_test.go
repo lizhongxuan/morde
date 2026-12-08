@@ -272,6 +272,10 @@ FROM conversation_messages WHERE conversation_id=$1`, mainConversation.Conversat
 	if err != nil {
 		t.Fatal(err)
 	}
+	resultConfirmations, err := app.NewConversationResultConfirmationService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var activity *browserAcceptanceActivity
 	var executor worker.TaskExecutor = browserAcceptanceExecutor{store: store}
 	var obsoletePredecessorErrorResponses atomic.Int32
@@ -474,7 +478,8 @@ FROM conversation_messages WHERE conversation_id=$1`, mainConversation.Conversat
 		PersonalAttachments:      personalAttachments,
 		TaskExperienceCandidates: taskExperienceCandidates,
 		ModelConnections:         models, ModelGateway: gateway, ExecutionControl: execution,
-		HostSharing: nativeAcceptanceSharing{}, MCPDisabled: true,
+		ResultConfirmations: resultConfirmations,
+		HostSharing:         nativeAcceptanceSharing{}, MCPDisabled: true,
 	}
 	if projects != nil {
 		apiDeps.Projects = projects

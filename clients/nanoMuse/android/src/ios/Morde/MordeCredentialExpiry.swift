@@ -2070,11 +2070,41 @@ struct MordeProjectConversationMessage: Decodable, Identifiable {
 }
 
 struct MordeTaskOutcomeProjection: Decodable, Hashable {
+    private enum CodingKeys: String, CodingKey {
+        case version, state, task_revision, kind, message_id, confirmation
+    }
+
     let version: Int
     let state: String
     let task_revision: Int64
     let kind: String
     let message_id: String
+    let confirmation: MordeTaskOutcomeConfirmationProjection?
+
+    init(version: Int, state: String, task_revision: Int64, kind: String, message_id: String,
+         confirmation: MordeTaskOutcomeConfirmationProjection? = nil) {
+        self.version = version
+        self.state = state
+        self.task_revision = task_revision
+        self.kind = kind
+        self.message_id = message_id
+        self.confirmation = confirmation
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(Int.self, forKey: .version)
+        state = try container.decode(String.self, forKey: .state)
+        task_revision = try container.decode(Int64.self, forKey: .task_revision)
+        kind = try container.decode(String.self, forKey: .kind)
+        message_id = try container.decode(String.self, forKey: .message_id)
+        confirmation = try container.decodeIfPresent(MordeTaskOutcomeConfirmationProjection.self, forKey: .confirmation)
+    }
+}
+
+struct MordeTaskOutcomeConfirmationProjection: Decodable, Hashable {
+    let state: String
+    let confirmed_at: String?
 }
 
 struct MordeConversationFinalReceipt: Hashable {
