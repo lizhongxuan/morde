@@ -13,12 +13,15 @@
 
 ## 一、消息可回告，主 Agent 按需建单
 
-- [ ] **MA01（阻塞：测试服务器不可达，待真实验收）补齐原会话回告与发布去重**
+- [ ] **MA01（进行中：本地验收完成，待远端真实验收）补齐原会话回告与发布去重**
   - **改动。** 在消息受理、路由异常和 Task 结果发布入口接入同一归属规则，将 Turn 或 Task 当前修订的结案与 outbox 同事务保存。承接、每次等待及最终结果各有稳定事件身份，重连补读。主 Agent 选择回复内容。主 Agent 不可用时，系统按已确认事实回告，仍可恢复时发布阶段状态。存储受理失败直接返回错误。[Task 结果发布](../../server/internal/store/postgres/task_outcome_publication.go) · [投递记录](../../server/internal/store/postgres/task_terminal_delivery_outbox.go)
   - **验收。** 在旧入口复现模型预算预留拒绝、工具无回执和结果未知，记录首次有用反馈与正式交付基线。注入重复投递、发布后断线及 Agent 回复与兜底并发，原会话每个事件只出现一次，最终结论只有一份。先前的等待说明与后来确认的结果均可补读，投递、用户已读和用户确认分别记录。保留可重放基线输入和环境。
   - **验证进度（2026-12-08）。** 已实现 Task 最终结果的显式点击确认，发布、已读、确认分开记录；服务端以发起人、会话、Task 修订和正式结果消息绑定，重复点击幂等。定向 Go/API/PostgreSQL 并发测试、Worker 预算拒绝/缺回执/未知结果回归通过；`make lint`、PC 按钮测试与 `npm run typecheck` 通过。iOS 确认解码用例 1/1 通过；将本次暂存补丁应用到干净源码副本后，Xcode Simulator `build-for-testing` 退出码 0。可回放输入：预算预留拒绝“看看今天有什么新闻。”、缺回执“Find the synthetic research update.”、终态结果未知不重派发。以上用隔离数据库与模拟执行，没有有效的真实“受理→首次有用反馈→正式交付”耗时基线。实际 `make pc` 已启动，但当时服务器未公布新能力，未点击任何真实任务；iOS UI 同样未完成端到端点击验收。
-  - **发布进度。** 服务端改动已提交并推送 `release@0742e299`，PC 改动已推送 `release@a89f34bc`；iOS 改动本地提交为 `1b685f0d`，设计与 TODO 文档本地提交为 `54cc42a4`。`github.com` API 确认远端 `release` 仍停在 `a89f34bc`，本地领先 2 个提交；两次 HTTPS 推送均超时，SSH 虽可连接但没有可用公钥。测试服务器上的既有备份 `/var/backups/morde/morde-20261207T020511Z` 完整性校验通过；候选 DSH Runtime 已按源码构建、导入专用引擎并通过逐文件 digest 校验。为预演，`/etc/cloudhost/cloudhost.env` 的 `CH_CLOUD_DSH_IMAGE` 暂时指向候选摘要，原文件备份在 `/etc/cloudhost/cloudhost.env.ma01-backup-20261208`。P0 smoke 预演期间 SSH 与 HTTPS 失去响应；最后一次健康检查曾通过，但候选 smoke 退出码未知。尚未运行迁移、重启服务或完成客户端点击。
-  - **需你处理。** 请恢复测试服务器 `120.25.178.93` 的 SSH/HTTPS，并恢复当前开发环境到 `github.com:443` 的出站访问（或配置可用的 GitHub SSH key），然后告知我已恢复。恢复服务器前不要重启 Portal；当前环境文件已指向候选 DSH 镜像，而服务仍未更新。连接恢复后我会先核对后台预演退出码和运行状态，必要时恢复环境文件，再推送本地两个提交并继续真实客户端验收。MA01 完成前不开始 MA02。
+  - **本地 PC 验收（2026-12-09）。** 为让隔离服务与生产一样公布确认能力并注册确认接口，`conversation_browser_acceptance_test.go` 注入 `ConversationResultConfirmationService`。通过 `make pc` 连接 loopback 隔离服务，以合成模型验证直接回复、主 Agent 建立后台 Task、最终结果回到原会话；点击“确认收到结果”后界面显示“已确认收到”，数据库留下唯一确认记录，绑定当前用户、会话、Task 修订及正式结果消息。`TestConversationBrowserAcceptance` 通过（244.999 秒）。这是本地 UI 与合成模型验收，不代表真实模型或远端部署验收。
+  - **远端核查（2026-12-09）。** SSH 与 Portal API 已恢复；`/api/capabilities` 返回 200，但当前服务未公布 `conversation_result_confirmations_v1`。远端 Portal 自 12 月 7 日运行，`NRestarts=0`；远端源码仍在 `0742e299`。找到的 `/opt/morde/smoke-record.json` 对该提交记录 `5 pass / 1 fail / 4 exception`，测试数据库为 `unset`：T01 映射的两个 PostgreSQL 测试缺失，T26/T36 因数据库未设置而跳过，T10/T43 需真实 PC/DSH 验收。该记录不能作为发布验收。候选镜像尚未被当前 Portal 进程使用；当前 DSH 配置无运行中容器。
+  - **环境恢复（2026-12-09）。** 将 `/etc/cloudhost/cloudhost.env` 的 `CH_CLOUD_DSH_IMAGE` 恢复为备份值；当前文件与 `/etc/cloudhost/cloudhost.env.ma01-backup-20261208` 的 SHA-256 一致。未重启 Portal，也未运行迁移。
+  - **发布进度。** 服务端改动已提交并推送 `release@0742e299`，PC 改动已推送 `release@a89f34bc`；iOS 改动本地提交为 `1b685f0d`，设计与 TODO 文档本地提交为 `54cc42a4`。2026-12-09 GitHub API 核对显示远端 `release` 停在 `a89f34bc`；本地 `release` 有 4 个 MA01 待推送提交。尚未将这 4 个提交推送或在远端更新服务。
+  - **下一步。** 推送前再次确认远端 `release` 仍以 `a89f34bc` 为基点；推送后先按现有部署脚本更新远端源码并核对迁移与运行状态，再配置隔离 PostgreSQL/模型验收，完成重复投递、断线补读及真实 PC/iOS 结果确认。MA01 完成前不开始 MA02。若部署需要未授权的第三方测试账号或服务额度，再向你说明具体缺项。
 
 - [ ] **MA02（未开始，依赖 MA01）个人及项目消息进入 DSH 主 Agent**
   - **改动。** 扩展消息受理和会话 Worker，复用 `POST/GET /api/conversations/{id}/messages` 及 `POST/GET /api/projects/{id}/conversations/{conversation_id}/messages`。受理沿用 `Idempotency-Key = client_message_id`，持久记录所属会话、执行版本、租约与检查点。新版消息直接进主 Agent，显式任务控制继续核验授权。加载授权历史，普通问答沿用交互容量，在同一个 DSH 会话内确保单写入者。[消息受理](../../server/internal/app/conversation_message_routing.go) · [会话 Worker](../../server/internal/worker/conversation_route_worker.go)
