@@ -2520,6 +2520,87 @@ describe('Assistant durable tasks', () => {
     expect(observeReply).toHaveBeenCalledWith(task.id, completedReply.id, 4);
   });
 
+  it('records a Task result read only after the exact published final message is visible', async () => {
+    const observers: { notify: (visible: boolean) => void }[] = [];
+    class ResultReadIntersectionObserver {
+      private target: Element | null = null;
+      constructor(private readonly callback: IntersectionObserverCallback) { observers.push(this); }
+      observe(target: Element) { this.target = target; }
+      disconnect() { this.target = null; }
+      notify(visible: boolean) {
+        if (!this.target) throw new Error('no observed message target');
+        const box = { height: visible ? 80 : 0, width: visible ? 120 : 0 };
+        this.callback([{ target: this.target, isIntersecting: visible, intersectionRatio: visible ? 0.5 : 0,
+          intersectionRect: box, boundingClientRect: { height: 120, width: 180 } } as IntersectionObserverEntry],
+          this as unknown as IntersectionObserver);
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', ResultReadIntersectionObserver);
+    const finalTask: Task = {
+      ...task, current_revision: 4, desired_revision: 4, result_message_pending: false, result_message_published: true,
+      outcome: { version: 1, state: 'published', kind: 'final', task_revision: 4, message_id: reply.id },
+    };
+    const recordRead = vi.spyOn(portalApi, 'recordConversationResultReadReceipt').mockResolvedValue();
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(finalTask);
+    renderPage();
+
+    await screen.findByText(reply.content);
+    await waitFor(() => expect(observers.length).toBeGreaterThan(0));
+    const observer = observers.at(-1);
+    if (!observer) throw new Error('no result visibility observer was created');
+    act(() => observer.notify(false));
+    await new Promise((resolve) => window.setTimeout(resolve, 750));
+    expect(recordRead).not.toHaveBeenCalled();
+
+    act(() => observer.notify(true));
+    await waitFor(() => expect(recordRead).toHaveBeenCalledOnce(), { timeout: 1_500 });
+    expect(recordRead).toHaveBeenCalledWith({
+      conversation_id: conversation.id, task_id: task.id, task_revision: 4, message_id: reply.id,
+    });
+  });
+
+  it('records result confirmation only after the user explicitly clicks the button', async () => {
+    const finalTask: Task = {
+      ...task, current_revision: 4, desired_revision: 4, result_message_pending: false, result_message_published: true,
+      outcome: { version: 1, state: 'published', kind: 'final', task_revision: 4, message_id: reply.id,
+        confirmation: { state: 'pending', confirmed_at: null } },
+    };
+    const capabilities = clientContract.capabilities.cloud_execution;
+    const confirmResult = vi.spyOn(portalApi, 'confirmConversationResult').mockResolvedValue();
+    const recordRead = vi.spyOn(portalApi, 'recordConversationResultReadReceipt').mockResolvedValue();
+    mockCommon({ conversations: [conversation], messages: [message, reply], capabilities: {
+      ...capabilities, supported_features: [...capabilities.supported_features, 'conversation_result_confirmations_v1'],
+    } });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(finalTask);
+    renderPage();
+
+    await screen.findByText(reply.content);
+    const confirmButton = await screen.findByRole('button', { name: '确认收到结果' });
+    expect(confirmResult).not.toHaveBeenCalled();
+    expect(recordRead).not.toHaveBeenCalled();
+    fireEvent.click(confirmButton);
+    await waitFor(() => expect(confirmResult).toHaveBeenCalledOnce());
+    expect(confirmResult).toHaveBeenCalledWith({
+      conversation_id: conversation.id, task_id: task.id, task_revision: 4, message_id: reply.id,
+    });
+    expect(await screen.findByText('已确认收到')).toBeInTheDocument();
+  });
+
+  it('does not treat a published stage reply as the final Task result read', async () => {
+    const stageTask: Task = {
+      ...task, current_revision: 4, desired_revision: 4, result_message_pending: false, result_message_published: true,
+      outcome: { version: 1, state: 'published', kind: 'stage', task_revision: 4, message_id: reply.id },
+    };
+    const recordRead = vi.spyOn(portalApi, 'recordConversationResultReadReceipt').mockResolvedValue();
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(stageTask);
+    renderPage();
+
+    await screen.findByText(reply.content);
+    expect(recordRead).not.toHaveBeenCalled();
+  });
+
   it('does not offer a legacy Workbench observation action from Task Dynamics', async () => {
     const hostTask = { ...task, status: 'running' as const, result: null, host_id: targetHost.id, finished_at: null };
     mockCommon({ conversations: [conversation], messages: [message], hosts: [targetHost] });

@@ -439,6 +439,22 @@ export const portalApi = {
     });
     if (!response.ok) await throwResponseError(response);
   },
+  recordConversationResultReadReceipt: async (receipt: {
+    conversation_id: string; task_id: string; task_revision: number; message_id: string;
+  }) => {
+    const response = await requestFetch('/api/conversation-result-read-receipts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(receipt),
+    });
+    if (!response.ok) await throwResponseError(response);
+  },
+  confirmConversationResult: async (confirmation: {
+    conversation_id: string; task_id: string; task_revision: number; message_id: string;
+  }) => {
+    const response = await requestFetch('/api/conversation-result-confirmations', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(confirmation),
+    });
+    if (!response.ok) await throwResponseError(response);
+  },
   conversationMessageRetryEligibility: async (conversationID: string, messageID: string, serviceInstanceID: string, actorID: string) => {
     if (!serviceInstanceID || !actorID) throw new Error('服务或账号身份尚未确认。');
     return unwrapApiResponse(await api.GET('/api/conversations/{id}/messages/{message_id}/retry-eligibility', {

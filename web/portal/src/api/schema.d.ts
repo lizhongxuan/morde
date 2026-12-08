@@ -4180,6 +4180,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/conversation-result-confirmations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm receipt of a published final Task result
+         * @description Records an explicit click by the Task initiator. It is idempotent per Task revision and exact final message, and is independent of message delivery or automatic read receipts.
+         */
+        post: operations["confirmConversationResult"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/conversation-delivery-receipts": {
         parameters: {
             query?: never;
@@ -10930,6 +10950,13 @@ export interface components {
              */
             kind: "stage" | "final";
             message_id: components["schemas"]["MessageId"];
+            /** @description Explicit receipt acknowledgement by the Task initiator. It does not mean the result passed acceptance review. */
+            confirmation?: {
+                /** @enum {string} */
+                state: "pending" | "confirmed";
+                /** Format: date-time */
+                confirmed_at: string | null;
+            };
         };
         /** @description Independent review state, orthogonal to Task.status. The server emits pending until a trusted, revision-bound validation record exists; ResultReview is not a validation verdict. */
         TaskValidationSummary: {
@@ -20777,6 +20804,37 @@ export interface operations {
         };
         responses: {
             /** @description The exact published result read was recorded or this Task revision was already recorded */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    confirmConversationResult: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    conversation_id: components["schemas"]["ConversationId"];
+                    task_id: string;
+                    task_revision: number;
+                    message_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The exact published result confirmation was recorded or this Task revision was already confirmed */
             204: {
                 headers: {
                     [name: string]: unknown;

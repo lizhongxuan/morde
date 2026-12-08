@@ -2241,6 +2241,21 @@ function taskReplyHasCurrentOutcome(task: Task, message: AssistantDisplayMessage
   );
 }
 
+function isPublishedFinalTaskResultMessage(task: Task | undefined, message: AssistantDisplayMessage,
+  conversationID: string | null | undefined, actorID: string | undefined): task is Task {
+  const outcome = task?.outcome;
+  const revision = task?.current_revision;
+  return Boolean(task && actorID && conversationID && task.initiator_id === actorID &&
+    task.conversation_id === conversationID && message.conversation_id === conversationID &&
+    message.role === 'assistant' && message.delivery_status === 'applied' &&
+    message.snapshotStatus !== 'streaming' && message.snapshotStatus !== 'interrupted' &&
+    message.output_status !== 'streaming' && message.output_status !== 'interrupted' &&
+    Number.isSafeInteger(revision) && revision === task.desired_revision &&
+    task.result_message_pending !== true && task.result_message_published === true &&
+    outcome?.version === 1 && outcome.state === 'published' && outcome.kind === 'final' &&
+    outcome.task_revision === revision && outcome.message_id === message.id);
+}
+
 function uniqueTaskForFormalOutcomeMessage(
   message: AssistantDisplayMessage,
   candidates: readonly Task[],
@@ -3011,6 +3026,126 @@ function PCDeliveryVisibilityObservation(props: { taskID: string; messageID: str
     };
   }, [messageID, taskID, taskRevision]);
   return null;
+}
+
+function PCResultReadVisibilityObservation(props: {
+  conversationID: string; taskID: string; taskRevision: number; messageID: string;
+}) {
+  const { conversationID, taskID, taskRevision, messageID } = props;
+  useEffect(() => {
+    const target = document.getElementById(`conversation-message-${encodeURIComponent(messageID)}`);
+    if (!target || typeof IntersectionObserver === 'undefined') return;
+
+    let visible = false;
+    let recorded = false;
+    let inFlight = false;
+    let attempts = 0;
+    let retryDelay = 0;
+    let timer: number | undefined;
+    const schedule = () => {
+      if (!visible || document.visibilityState !== 'visible' || recorded || inFlight || attempts >= 3 || timer !== undefined) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        attempts += 1;
+        inFlight = true;
+        void portalApi.recordConversationResultReadReceipt({
+          conversation_id: conversationID, task_id: taskID, task_revision: taskRevision, message_id: messageID,
+        }).then(() => { recorded = true; }).catch((error: unknown) => {
+          const retryable = !(error instanceof ApiError) || error.status === 408 || error.status === 425 ||
+            error.status === 429 || error.status >= 500;
+          if (retryable && attempts < 3 && visible && document.visibilityState === 'visible') retryDelay = attempts * 1000;
+        }).finally(() => {
+          inFlight = false;
+          if (retryDelay > 0) {
+            const delay = retryDelay;
+            retryDelay = 0;
+            timer = window.setTimeout(() => { timer = undefined; schedule(); }, delay);
+          }
+        });
+      }, 700);
+    };
+    const observer = new IntersectionObserver((entries) => {
+      const entry = entries.find((item) => item.target === target);
+      visible = Boolean(entry?.isIntersecting && entry.intersectionRect.height >= Math.min(32, entry.boundingClientRect.height) &&
+        entry.intersectionRect.width >= Math.min(48, entry.boundingClientRect.width) &&
+        entry.intersectionRect.height > 0 && entry.intersectionRect.width > 0);
+      if (!visible && timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      } else {
+        schedule();
+      }
+    }, { threshold: [0] });
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') {
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          timer = undefined;
+        }
+      } else {
+        schedule();
+      }
+    };
+    const onOnline = () => schedule();
+    observer.observe(target);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('online', onOnline);
+    return () => {
+      observer.disconnect();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('online', onOnline);
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [conversationID, messageID, taskID, taskRevision]);
+  return null;
+}
+
+function TaskResultConfirmationActions({ tasks }: { tasks: Task[] }) {
+  const queryClient = useQueryClient();
+  const [pendingTaskID, setPendingTaskID] = useState<string | null>(null);
+  const [confirmedTaskKeys, setConfirmedTaskKeys] = useState<Set<string>>(() => new Set());
+  const [error, setError] = useState<string | null>(null);
+  if (!tasks.length) return null;
+
+  const confirm = async (task: Task) => {
+    const revision = task.current_revision;
+    const messageID = task.outcome?.message_id;
+    if (!Number.isSafeInteger(revision) || revision === undefined || !messageID || pendingTaskID) return;
+    setPendingTaskID(task.id);
+    setError(null);
+    try {
+      await portalApi.confirmConversationResult({
+        conversation_id: task.conversation_id, task_id: task.id, task_revision: revision, message_id: messageID,
+      });
+      setConfirmedTaskKeys((previous) => new Set(previous).add(task.id + ':' + revision));
+      await queryClient.invalidateQueries({ queryKey: ['task', task.id] });
+    } catch {
+      setError('暂时无法记录确认，请重试。');
+    } finally {
+      setPendingTaskID(null);
+    }
+  };
+
+  return <section className="task-activity-k2 task-result-confirmation" aria-label="任务结果确认">
+    <p>确认只表示你已收到结果，不代表结果已通过验收。</p>
+    {tasks.map((task) => {
+      const revision = task.current_revision;
+      const confirmed = task.outcome?.confirmation?.state === 'confirmed' ||
+        (Number.isSafeInteger(revision) && confirmedTaskKeys.has(task.id + ':' + revision));
+      const title = task.display_title || task.objective || '任务';
+      return <div key={task.id + ':' + (revision ?? 'unknown')}>
+        <span>{tasks.length > 1 ? title : '任务结果'}</span>
+        {confirmed
+          ? <p role="status">已确认收到</p>
+          : <button type="button" className="button button-small button-secondary"
+            disabled={pendingTaskID !== null}
+            onClick={() => void confirm(task)}>
+            {pendingTaskID === task.id ? '正在记录…' : '确认收到结果'}
+          </button>}
+      </div>;
+    })}
+    {error && <p role="alert">{error}</p>}
+  </section>;
 }
 
 export function Assistant() {
@@ -3924,7 +4059,9 @@ export function Assistant() {
   const taskIDs = [...new Set([
     ...conversationTaskItems.map((item) => item.id),
     ...filePanelRecentTaskIDs,
-    ...conversationMessageItems.flatMap((message) => [message.task_id, message.related_task_id].filter((id): id is string => Boolean(id))),
+    ...conversationMessageItems.flatMap((message) => [
+      message.task_id, message.related_task_id, ...(message.sources ?? []).map((source) => source.task_id),
+    ].filter((id): id is string => Boolean(id))),
     ...(waitingAccountTasks.data?.items.map((item) => item.id) ?? []),
     ...taskPanelPreviewTaskIDs,
     ...(taskDetailTaskID ? [taskDetailTaskID] : []),
@@ -3932,7 +4069,9 @@ export function Assistant() {
   const currentConversationTaskIDs = new Set([
     ...conversationTaskItems.map((item) => item.id),
     ...filePanelRecentTaskIDs,
-    ...conversationMessageItems.flatMap((message) => [message.task_id, message.related_task_id].filter((id): id is string => Boolean(id))),
+    ...conversationMessageItems.flatMap((message) => [
+      message.task_id, message.related_task_id, ...(message.sources ?? []).map((source) => source.task_id),
+    ].filter((id): id is string => Boolean(id))),
     ...(waitingAccountTasks.data?.items ?? []).filter((item) => item.conversation_id === conversationID).map((item) => item.id),
   ]);
   const taskQueries = useQueries({ queries: taskIDs.map((id) => ({
@@ -6525,6 +6664,12 @@ export function Assistant() {
                       && message.output_status === 'completed' && typeof message.output_task_revision === 'number'
                       && Number.isSafeInteger(message.output_task_revision) && typeof message.output_result_event_sequence === 'number'
                       && <PCDeliveryVisibilityObservation taskID={message.task_id} messageID={message.id} taskRevision={message.output_task_revision} />}
+                    {isPublishedFinalTaskResultMessage(messageTask, message, conversationID, user?.id) &&
+                      <PCResultReadVisibilityObservation conversationID={conversationID!} taskID={messageTask.id}
+                        taskRevision={messageTask.current_revision!} messageID={message.id} />}
+                    {capabilities.data?.supported_features.includes('conversation_result_confirmations_v1') &&
+                      <TaskResultConfirmationActions tasks={allTasks.filter((candidate) =>
+                        isPublishedFinalTaskResultMessage(candidate, message, conversationID, user?.id))} />}
                     {showTaskExternalWait && taskExternalWait && <section className="chat-message-task-wait" role="status"
                       aria-label={`任务状态：${taskExternalWait.label}`}>
                       <strong>{taskExternalWait.label}</strong>

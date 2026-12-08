@@ -404,6 +404,44 @@ describe('typed Portal API client', () => {
     ]);
   });
 
+  it('records a final Task result read against its exact published message anchor', async () => {
+    let request: Request | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      request = new Request(new URL(typeof input === 'string' ? input : input.toString(), window.location.origin), init);
+      return new Response(null, { status: 204 });
+    }));
+
+    await portalApi.recordConversationResultReadReceipt({
+      conversation_id: 'c1234567', task_id: 'q1234567', task_revision: 4, message_id: 'm1234567',
+    });
+
+    expect([request!.method, new URL(request!.url).pathname]).toEqual(['POST', '/api/conversation-result-read-receipts']);
+    expect(request!.headers.get('Content-Type')).toBe('application/json');
+    expect(await request!.json()).toEqual({
+      conversation_id: 'c1234567', task_id: 'q1234567', task_revision: 4, message_id: 'm1234567',
+    });
+    expect(request!.credentials).toBe('include');
+  });
+
+  it('confirms a final Task result only through the explicit confirmation endpoint', async () => {
+    let request: Request | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      request = new Request(new URL(typeof input === 'string' ? input : input.toString(), window.location.origin), init);
+      return new Response(null, { status: 204 });
+    }));
+
+    await portalApi.confirmConversationResult({
+      conversation_id: 'c1234567', task_id: 'q1234567', task_revision: 4, message_id: 'm1234567',
+    });
+
+    expect([request!.method, new URL(request!.url).pathname]).toEqual(['POST', '/api/conversation-result-confirmations']);
+    expect(request!.headers.get('Content-Type')).toBe('application/json');
+    expect(await request!.json()).toEqual({
+      conversation_id: 'c1234567', task_id: 'q1234567', task_revision: 4, message_id: 'm1234567',
+    });
+    expect(request!.credentials).toBe('include');
+  });
+
   it('sends only the username and password during registration', async () => {
     let request: Request | undefined;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
