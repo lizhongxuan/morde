@@ -291,11 +291,11 @@ private final class IOS03ExternalWaitPortalFixture {
 }
 
 final class IOS03SimulatorAcceptanceUITests: XCTestCase {
-    private var externalWaitFixtureServer: IOS03ExternalWaitPortalFixture?
+    private var localPortalFixtureServer: IOS03ExternalWaitPortalFixture?
 
     override func tearDown() {
-        externalWaitFixtureServer?.stop()
-        externalWaitFixtureServer = nil
+        localPortalFixtureServer?.stop()
+        localPortalFixtureServer = nil
         super.tearDown()
     }
 
@@ -2729,7 +2729,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let confirmed = app.descendants(matching: .any)["morde.chat.task-result.confirmed.q0000202"]
         XCTAssertTrue(confirmed.waitForExistence(timeout: 10),
                       "The native chat should reflect the confirmed receipt after the server accepts it.")
-        XCTAssertEqual(externalWaitFixtureServer?.recordedResultConfirmationRequests(), 1,
+        XCTAssertEqual(localPortalFixtureServer?.recordedResultConfirmationRequests(), 1,
                        "The confirmation action should send exactly one request to the local Portal fixture.")
     }
 
@@ -7110,7 +7110,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         if useExternalWaitHTTPFixture || useResultConfirmationHTTPFixture {
             do {
                 let fixture = try IOS03ExternalWaitPortalFixture(resultConfirmationFixture: useResultConfirmationHTTPFixture)
-                externalWaitFixtureServer = fixture
+                localPortalFixtureServer = fixture
                 localOrigin = fixture.origin
             } catch {
                 XCTFail("Could not start the simulator-local Portal fixture: \(error.localizedDescription)")
