@@ -65,9 +65,13 @@ private final class IOS03ExternalWaitPortalFixture {
 
     private let listener: NWListener
     private let queue = DispatchQueue(label: "morde.ios03.external-wait-portal-fixture")
+    private let resultConfirmationFixture: Bool
+    private let confirmationLock = NSLock()
+    private var confirmationRequestCount = 0
     private(set) var origin = ""
 
-    init() throws {
+    init(resultConfirmationFixture: Bool = false) throws {
+        self.resultConfirmationFixture = resultConfirmationFixture
         let listener = try NWListener(using: .tcp, on: .any)
         self.listener = listener
         let started = DispatchSemaphore(value: 0)
@@ -104,6 +108,11 @@ private final class IOS03ExternalWaitPortalFixture {
 
     func stop() { listener.cancel() }
 
+    func recordedResultConfirmationRequests() -> Int {
+        confirmationLock.lock(); defer { confirmationLock.unlock() }
+        return confirmationRequestCount
+    }
+
     private func serve(_ connection: NWConnection) {
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard case .ready = state, let self, let connection else { return }
@@ -128,8 +137,8 @@ private final class IOS03ExternalWaitPortalFixture {
     }
 
     private func respond(to request: (method: String, path: String), on connection: NWConnection) {
-        let response = Self.response(method: request.method, path: request.path)
-        let reason = response.status == 200 ? "OK" : "Not Found"
+        let response = response(method: request.method, path: request.path)
+        let reason = response.status == 200 ? "OK" : response.status == 204 ? "No Content" : "Not Found"
         var headers = response.headers
         headers["Content-Type"] = headers["Content-Type"] ?? "application/json"
         headers["Content-Length"] = String(response.body.count)
@@ -163,10 +172,11 @@ private final class IOS03ExternalWaitPortalFixture {
         json(["items": items, "next_cursor": NSNull()])
     }
 
-    private static func response(method: String, path: String) -> Response {
-        let emptyPage = page([])
+    private func response(method: String, path: String) -> Response {
+        let emptyPage = Self.page([])
         if method == "GET", path == "/api/capabilities" {
-            return Response(status: 200, body: Data(#"{"service_instance_id":"00000000-0000-0000-0000-000000000001","api_version":"1","supported_features":["password_login","client_installations","ordered_client_login","task_api","cloud_tasks","workspace_sync"]}"#.utf8), headers: [:])
+            let resultConfirmationFeature = resultConfirmationFixture ? ",\"conversation_result_confirmations_v1\"" : ""
+            return Response(status: 200, body: Data(#"{"service_instance_id":"00000000-0000-0000-0000-000000000001","api_version":"1","supported_features":["password_login","client_installations","ordered_client_login","task_api","cloud_tasks","workspace_sync"\#(resultConfirmationFeature)]}"#.utf8), headers: [:])
         }
         if method == "POST", path == "/api/auth/login" {
             let body = Data(#"{"user":{"id":"u_localtest1","name":"morde-test-user"}}"#.utf8)
@@ -198,16 +208,27 @@ private final class IOS03ExternalWaitPortalFixture {
             return Response(status: 200, body: Data(#"{"items":[{"id":"c1234567","host_id":null,"title":"Local external wait fixture","is_main":true}],"next_cursor":null}"#.utf8), headers: [:])
         }
         if method == "GET", path == "/api/conversations/c1234567/messages" {
+            if resultConfirmationFixture {
+                return Response(status: 200, body: Data(#"{"items":[{"id":"m0000201","conversation_id":"c1234567","task_id":null,"role":"user","content":"Confirm the synthetic result.","status":"completed","created_at":"2026-11-04T00:00:00Z"},{"id":"m0000202","conversation_id":"c1234567","task_id":null,"related_task_id":"q0000202","role":"assistant","content":"The synthetic task is complete.","delivery_status":"applied","output_status":"completed","output_task_revision":1,"created_at":"2026-11-04T00:00:01Z"}],"next_cursor":null}"#.utf8), headers: [:])
+            }
             return Response(status: 200, body: Data(#"{"items":[{"id":"m0000201","conversation_id":"c1234567","task_id":null,"role":"user","content":"Wait for the connector and demo workspace.","status":"completed","created_at":"2026-11-04T00:00:00Z"}],"next_cursor":null}"#.utf8), headers: [:])
         }
         if method == "GET", path == "/api/conversations/c1234567/tasks" || path == "/api/tasks" {
-            return Response(status: 200, body: page(tasks), headers: [:])
+            if resultConfirmationFixture { return Response(status: 200, body: Self.page([Self.resultConfirmationTask]), headers: [:]) }
+            return Response(status: 200, body: Self.page(Self.tasks), headers: [:])
         }
-        if method == "GET", let task = tasks.first(where: { item in
+        if resultConfirmationFixture, method == "POST", path == "/api/conversation-result-confirmations" {
+            confirmationLock.lock(); confirmationRequestCount += 1; confirmationLock.unlock()
+            return Response(status: 204, body: Data(), headers: [:])
+        }
+        if resultConfirmationFixture, method == "GET", path == "/api/tasks/q0000202" {
+            return Response(status: 200, body: Self.json(Self.resultConfirmationTask), headers: [:])
+        }
+        if method == "GET", let task = Self.tasks.first(where: { item in
             guard let id = item["id"] as? String else { return false }
             return path == "/api/tasks/\(id)"
         }) {
-            return Response(status: 200, body: json(task), headers: [:])
+            return Response(status: 200, body: Self.json(task), headers: [:])
         }
         if method == "GET", path == "/api/hosts" || path == "/api/shared-hosts" ||
             path == "/api/workspaces" || path == "/api/notifications" || path == "/api/projects" {
@@ -253,6 +274,20 @@ private final class IOS03ExternalWaitPortalFixture {
         ]
         return [active, stale]
     }()
+
+    private static let resultConfirmationTask: [String: Any] = [
+        "id": "q0000202", "owner_id": "u_localtest1", "initiator_id": "u_localtest1",
+        "conversation_id": "c1234567", "host_id": NSNull(), "execution_location": "server",
+        "workspace_id": NSNull(), "input_revision": NSNull(), "objective": "Synthetic result confirmation",
+        "display_title": "Synthetic result confirmation", "status": "completed", "event_sequence": 7,
+        "current_revision": 1, "desired_revision": 1, "current_revision_started": true,
+        "result": "The synthetic task is complete.", "result_message_pending": false,
+        "result_message_published": true,
+        "outcome": ["version": 1, "state": "published", "task_revision": 1, "kind": "final",
+                    "message_id": "m0000202", "confirmation": ["state": "pending", "confirmed_at": NSNull()]],
+        "current_step": NSNull(), "waiting_reason": NSNull(), "step_count": 1,
+        "completed_step_count": 1, "steps": [], "artifacts": [], "updated_at": "2026-11-04T00:00:02Z",
+    ]
 }
 
 final class IOS03SimulatorAcceptanceUITests: XCTestCase {
@@ -2678,6 +2713,24 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         app.buttons["morde.nav.tab.chat"].tap()
         XCTAssertTrue(result.exists,
                       "Navigating through Tasks must leave the current conversation selected.")
+    }
+
+    func testPublishedTaskResultCanBeConfirmedInNativeChat() {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: [
+            "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
+        ], resetExistingAccount: true, useResultConfirmationHTTPFixture: true)
+
+        let confirm = app.buttons["morde.chat.task-result.confirm.q0000202"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 15),
+                      "A published final result should offer an explicit receipt confirmation.")
+        confirm.tap()
+
+        let confirmed = app.descendants(matching: .any)["morde.chat.task-result.confirmed.q0000202"]
+        XCTAssertTrue(confirmed.waitForExistence(timeout: 10),
+                      "The native chat should reflect the confirmed receipt after the server accepts it.")
+        XCTAssertEqual(externalWaitFixtureServer?.recordedResultConfirmationRequests(), 1,
+                       "The confirmation action should send exactly one request to the local Portal fixture.")
     }
 
     func testMordeChatShowsExternalWaitOutcomeInChinese() {
@@ -7051,11 +7104,12 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
                                  loginName: String = "morde-design-test",
                                  resetExistingAccount: Bool = false,
                                  useExternalWaitHTTPFixture: Bool = false,
+                                 useResultConfirmationHTTPFixture: Bool = false,
                                  localFixturePort: Int = 49713) {
         let localOrigin: String
-        if useExternalWaitHTTPFixture {
+        if useExternalWaitHTTPFixture || useResultConfirmationHTTPFixture {
             do {
-                let fixture = try IOS03ExternalWaitPortalFixture()
+                let fixture = try IOS03ExternalWaitPortalFixture(resultConfirmationFixture: useResultConfirmationHTTPFixture)
                 externalWaitFixtureServer = fixture
                 localOrigin = fixture.origin
             } catch {

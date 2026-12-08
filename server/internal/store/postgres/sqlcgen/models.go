@@ -741,6 +741,7 @@ type EventTrigger struct {
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 	WebhookProtocol      string             `json:"webhook_protocol"`
+	AuthorizationTokenID string             `json:"authorization_token_id"`
 }
 
 type EventTriggerDeliveryIdentity struct {
@@ -774,6 +775,7 @@ type EventTriggerDeliveryOutbox struct {
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 	WebhookProtocol   string             `json:"webhook_protocol"`
+	ResultMessageID   pgtype.Text        `json:"result_message_id"`
 }
 
 type EventTriggerDeliveryQuotaGuard struct {
@@ -2572,6 +2574,23 @@ type TaskAgentToolCallUsageWorkItem struct {
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
 
+type TaskAgentToolResourceClaim struct {
+	TaskID          string             `json:"task_id"`
+	OwnerID         string             `json:"owner_id"`
+	OperationKey    string             `json:"operation_key"`
+	RequestDigest   []byte             `json:"request_digest"`
+	TaskRevision    int64              `json:"task_revision"`
+	AgentSessionID  string             `json:"agent_session_id"`
+	AgentInstanceID string             `json:"agent_instance_id"`
+	AgentGeneration int64              `json:"agent_generation"`
+	LeaseVersion    int64              `json:"lease_version"`
+	State           string             `json:"state"`
+	Claims          []byte             `json:"claims"`
+	WaitOrder       int64              `json:"wait_order"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type TaskAgentToolSupersession struct {
 	TaskID       string             `json:"task_id"`
 	OwnerID      string             `json:"owner_id"`
@@ -3733,6 +3752,28 @@ type TaskStopRequest struct {
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 	CompletedAt    pgtype.Timestamptz `json:"completed_at"`
+}
+
+type TaskSubmissionSource struct {
+	OwnerID              string             `json:"owner_id"`
+	SourceKind           string             `json:"source_kind"`
+	SourceID             string             `json:"source_id"`
+	SourceReceiptID      string             `json:"source_receipt_id"`
+	SourceRevision       int64              `json:"source_revision"`
+	SecretVersion        int64              `json:"secret_version"`
+	WebhookProtocol      string             `json:"webhook_protocol"`
+	EventType            string             `json:"event_type"`
+	PayloadSha256        []byte             `json:"payload_sha256"`
+	RequestSha256        []byte             `json:"request_sha256"`
+	PermissionSha256     []byte             `json:"permission_sha256"`
+	TargetConversationID string             `json:"target_conversation_id"`
+	TargetHostID         string             `json:"target_host_id"`
+	TargetModelID        string             `json:"target_model_id"`
+	AllowedTools         []string           `json:"allowed_tools"`
+	ResourceIds          []string           `json:"resource_ids"`
+	TaskID               string             `json:"task_id"`
+	MessageID            string             `json:"message_id"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 }
 
 type TaskTerminalDeliveryOutbox struct {

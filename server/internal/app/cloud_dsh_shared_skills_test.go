@@ -58,7 +58,7 @@ func TestCloudDSHReadsOnlyCurrentProjectSharedFixedSkillGrant(t *testing.T) {
 	}
 	service.store = shareStore
 
-	expires := now.Add(time.Hour)
+	expires := time.Now().UTC().Add(time.Hour)
 	current := fixture.store.details.Task
 	current.OwnerID, current.InitiatorID, current.ProjectID, current.ConversationID = ownerID, memberID, "j1234567", "c1234567"
 	current.HostID, current.WorkspaceID, current.ApplicationID, current.ExecutionLocation = "", "", "", "server"

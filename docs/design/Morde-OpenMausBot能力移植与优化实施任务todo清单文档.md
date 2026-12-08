@@ -64,7 +64,7 @@ flowchart TD
 |---|---|---|---|
 | 内部 Task 来源与操作回执 | 现有 Task 创建、Worker、Broker 扩展来源身份、预期修订和恢复查询；事件/监控/跟进调用 | 以来源配置和发生身份关联唯一 Task 或会话记录；已派发但结果未知时先对账，不自动重做 | OM01、OM05、OM09、OM10 |
 | 内部等待事件 | 扩展 app 层受权端口调用既有 RecordTaskWaitEvent；Webhook、监控和跟进作为可信生产者 | 输入包含 owner、Task、当前修订、wait_seq、允许的 event_type、稳定 event_id 和来源授权版本；只有精确匹配的等待可变为可消费 | OM03、OM05、OM09、OM10 |
-| POST/GET /api/event-triggers；GET/PATCH/DELETE /api/event-triggers/{id}；POST /api/event-triggers/{id}/actions；GET /api/event-triggers/{id}/deliveries | 拟新增；PC/iOS 管理配置和投递记录。创建/更新提交会话、来源、过滤、预设目标、动作、资源范围、有效期；actions 为启停和轮换 | 返回配置版本、状态及受权记录；密钥仅创建/轮换时返回一次。使用预期版本防并发修改；不回显载荷或密钥 | OM04、OM19、OM22 |
+| POST/GET /api/event-triggers；GET/PATCH/DELETE /api/event-triggers/{id}；POST /api/event-triggers/{id}/actions；GET /api/event-triggers/{id}/deliveries | 已由 OM04 接入 Portal API；PC/iOS 后续提供配置和记录界面。创建/更新提交会话、来源、过滤、预设目标、动作、资源范围、有效期；actions 为启停和轮换 | 返回配置版本、状态及安全的投递摘要；密钥仅创建/轮换时返回一次。使用预期版本防并发修改；不回显载荷或密钥 | OM04、OM19、OM22 |
 | POST /hooks/{trigger_id} | 拟新增公开入站地址；外部发送方提交原始请求体、稳定投递 ID 和签名，认证独立于管理会话 | 落库后返回 202 和接收身份；鉴权失败、缺 ID、过大、冲突、超限或不可持久化不派发；同一投递不重复产生工作 | OM05 |
 | 应用事件适配器 pull / commit / ack | 拟新增内部连接器调用；Worker 拉取已授权应用的事件及游标 | 接收记录和游标持久提交后才 ack；稳定来源身份、断线重投与无法确认遗漏均有明确状态 | OM06 |
 | POST/GET /api/monitors；GET /api/monitors/{id}；POST /api/monitors/{id}/actions；GET /api/monitors/{id}/observations | 拟新增；PC/iOS 提交目标、条件、截止、动作；actions 支持停止和受权恢复 | 返回监控版本、下次检查、最近有界证据和未满足/不可检查/满足/到期/停止等状态；服务端配置频率及配额 | OM07–OM09、OM19、OM22 |
@@ -82,38 +82,38 @@ flowchart TD
 
 ### 任务运行、子 Agent 与可信等待
 
-- [ ] **OM01（进行中）接通各入口的 Task 身份与恢复回执**
+- [x] **OM01（完成；实际 Webhook `create_task` 派发归 OM05）建立 Task 来源身份、执行授权与恢复回执合同**
   - 修改：server/internal/app 的 Task 创建、检查点与交付服务，server/internal/worker/task_worker.go、cloud_dsh_executor.go，server/internal/store/postgres/task_execution.go 和 runtime_operation_ledger.go；按需新增来源唯一约束及迁移。受理时持久绑定 owner、会话、来源类型/配置、发生身份和适用修订；派发前与恢复时检查现有授权和租约。
   - 行为：未派发可安全重试，确认完成复用回执，已派发结果未知先查同一目标并保留未知；旧租约/旧修订结果不得覆盖新结果。执行完成、结果发布和用户已读分别记录。沿用现有活动时间和工具预算，不自行实现跨阶段总账或自动续额。
-  - 进度：已为外部等待事件接入 Task/source 身份、授权版本与事务内围栏；新增终态 Task 结果发布槽及用户已读回执 API，服务端按 Task 修订、消息和结果摘要校验，直接发布与聚合发布分别绑定现有发布事务/槽位。PC/iOS 尚未调用已读回执；其他来源的 Task 受理、派发、恢复与结果未知对账仍待逐项接通。
-  - 验收：隔离 PostgreSQL 中同时重放同一来源、过期 lease 回收、崩溃前后各阶段及未知副作用；每个来源只关联一次工作，结果不会被旧修订覆盖。现有预算、取消与终态交付回归通过。
+  - 进度：已有外部等待事件的 Task/source 身份、授权版本与事务内围栏，以及终态结果发布槽和用户已读回执 API；PC 已接入精确结果已读上报，iOS 接入待验。本轮完成 Webhook 来源 Task 的持久身份与运行时授权合同：Task、消息、原有 submit 幂等记录和 source receipt 映射在同一 PostgreSQL 事务提交；重复/并发提交找回唯一 Task，并重新核对触发器配置版本、授权版本、回执、租约及目标会话。用户于 2026-12-08 确认 `AllowedTools`/`ResourceIDs` 只能严格收窄账户/会话既有授权；空工具清单禁止全部工具调用，空资源清单禁止资源绑定调用。DSH 工具目录按来源上限过滤，数据库准入事务逐次校验 Task 目标、来源版本、工具名与精确资源 ID。撤权后拒绝新调用及修改后的重放，仅允许同一条已派发调用作精确恢复对账。Webhook `create_task` 的生产派发仍由 OM05 接入；接入前继续 fail-closed。
+  - 验收：应用层覆盖工具和资源精确允许、空工具/资源拒绝、目标越界及工具目录过滤；隔离 PostgreSQL 覆盖单一来源账本、重复与并发提交、触发器撤权后拒绝新调用、允许精确的已派发调用恢复对账并拒绝修改后重放。相关定向测试及 PostgreSQL 包编译通过。真实 Webhook `create_task` 端到端派发归 OM05，未在本项提前启用。现有预算、取消与终态交付合同保持不变。
 
-- [ ] **OM02（进行中：咨询只读限制已实现，依赖 OM01；复用既有 T14/T22）完善子 Agent 依赖、冲突与结果回收**
+- [x] **OM02（完成；依赖 OM01；复用既有 T14/T22）完善子 Agent 依赖、冲突与结果回收**
   - 修改：server/internal/worker/cloud_dsh_executor.go、cloud_dsh_jobs.go、cloud_dsh_session_tree.go、server/internal/app/agent_sessions.go 及 Broker 工具授权。扩展委派简报、依赖、允许工具与排他资源；同一操作重放复用子会话，依赖未完成或共享写资源冲突时排队或使用受控隔离副本；拒绝等待环和超深委派。
   - 行为：咨询模式由服务端过滤为只读工具；子 Agent 只能使用父任务已授权资源。必要问题、答复、父子修订与消费回执持久绑定，主 Agent 先继续独立工作，再处理问题；结果按现有有界读取及 T14 回执回收，由主 Agent 核验，未验证内容如实展示。定向纠偏与取消沿用 T22。
-  - 进度：已实现 DSH 子 Agent 的咨询只读模式：用 `[consult] ` 标记、服务端只读工具白名单、拒绝写入/等待/连接器能力、禁止继续委派，并将模式随子会话持久化、在恢复时重新核对。绑定 Task Plan 的子任务会在一个事务内检查依赖步骤的持久执行绑定和成功回执，未知或未完成依赖不会解锁；相同 spawn 重放仍校验原绑定。任意共享写资源冲突隔离/快照仍未实现，完整结果引用核验和主 Agent 汇总仍待 OM24 验收。
+  - 进度：已实现 DSH 子 Agent 的咨询只读模式：用 `[consult] ` 标记、服务端只读工具白名单、拒绝写入/等待/连接器能力、禁止继续委派，并将模式随子会话持久化、在恢复时重新核对。绑定 Task Plan 的子任务会在一个事务内检查依赖步骤的持久执行绑定和成功回执，未知或未完成依赖不会解锁；相同 spawn 重放仍校验原绑定。新增 Task 级 PostgreSQL 排他资源 claim：Worker 从服务端定义推导范围，文件按路径摘要、Shell 按 Workspace、Host/设备/连接器按授权目标排队；DSH 委派控制调用不持共享外部资源锁，未知范围和旧版未完成调用按 Task-wide fail-closed。已修复内部委派准入漏声明无外部资源造成父子互等，以及审批结果未结算造成后续同 Workspace 写入一直排队；审批通过后重取原 claim，确认成功/失败或确认未派发后释放，结果未知继续保留。不同文件并行、冲突 FIFO、跨 Store 竞争、换代恢复和旧调用迁移回填已覆盖。真实模型的双子 Agent 并行、完整结果引用核验和主 Agent 汇总归 OM24/T19 验收。
   - 验收：覆盖两个独立子任务并发、依赖串行、共享写冲突、循环、咨询写工具拒绝、问题重复投递、父会话恢复、旧修订与定向停止。真实模型至少两个子 Agent 的并行和实际结果核验归 OM24 及原 T19，不能以模拟通过替代。
 
-- [ ] **OM03（进行中，依赖 OM01）建立可授权的等待事件生产入口**
+- [x] **OM03（完成；依赖 OM01）建立可授权的等待事件生产入口**
   - 修改：server/internal/app/cloud_dsh_task_wait.go、task_external_wait_outcome.go、server/internal/store/postgres/task_execution.go 和 Worker 领取/消费链路。为生产者提供 app 层受权方法，映射到现有 TaskWaitEvent 和 RecordTaskWaitEvent；在最终写入事务以行锁或 CAS 将授权版本检查、等待状态检查与事件落库置于同一栅栏。使用 outbox 时在派发/消费前再次复核，避免“先验权再撤权”的竞态。
   - 行为：只接受绑定 owner、Task、当前/目标修订、wait_seq、允许的事件类型、稳定事件 ID 和授权版本的可信事件；仅根 Agent 在符合现有计划约束时登记等待；生产者须映射到现有允许的事件类型，如需新增类型则同步工具 schema、校验和固定检查点工具目录。prepared、active、ready、consumed、expired、superseded 按现有状态机处理，不能拿任意事件创建等待或新 Task。
-  - 进度：已增加来源/任务授权版本、PostgreSQL app 授权端口、精确等待状态/事件类型检查；Webhook 接收和派发已通过统一 ingress 写入等待事件，并在 PostgreSQL 事务中核对配置 action、目标会话、授权版本及有效期。OM10 的 Schedule 和 OM09 的监控 `resume_wait` 均经同一精确等待入口；监控授权版本与发生收据绑定。等待状态机其余生产者及完整竞态验收仍待完成。
-  - 验收：真实调用存储入口覆盖 prepared/active 边界、重复事件、同 ID 异内容、取消/到期/修订及授权变化与事件竞争；重启后只消费一次，缺少或不匹配的等待可见为未生效。保持已有到期复查行为。
+  - 进度：已接入 Webhook、Schedule 跟进和 Monitor `resume_wait`，并通过统一 ingress 绑定 owner、Task、修订、wait_seq、事件类型、稳定事件 ID 与来源/Task 授权版本。最终写入事务锁定 Task、来源授权和等待，原子复核有效期及状态；Webhook 另在事务内复核动作、目标会话和触发器版本。事件先于 `prepared` 等待提交时只保存收据，Task 进度提交后才可唤醒；撤权、取消、修订变化和等待到期先发生时则拒绝事件。有效期使用 PostgreSQL 时钟。新增 PostgreSQL 集成用例覆盖 prepared 事件激活，以及授权预检后 Task 取消、修订/授权变化、来源撤权和等待过期的失效竞态；原有用例覆盖 active 事件、重复与冲突 ID、唯一 Worker 领取和消费重放。
+  - 验收：真实调用存储入口覆盖 prepared/active 边界、重复事件、同 ID 异内容、取消/到期/修订及授权变化与事件竞争；持久化状态重放后只消费一次，缺少或不匹配的等待可见为未生效。保持已有到期复查行为。
 
 ### 外部事件、条件监控和后续跟进
 
-- [ ] **OM04（进行中，依赖 OM01）实现事件配置和受权投递记录**
+- [x] **OM04（完成；依赖 OM01）实现事件配置和受权投递记录**
   - 修改：server/internal/domain、app、api、store/postgres 新增事件配置领域、服务及表，server/migrations、server/openapi/portal.yaml 和对应客户端类型；挂载到现有 Portal 路由。
   - 行为：用户固定来源、过滤、目标会话、任务目标、动作（create_task / wake_wait / post_only）、工具和资源授权、有效期及版本；创建/轮换时只显示一次密钥，保存时加密。启停、删除、轮换和授权变化使旧版本不能继续派发；列表只返回必要元数据、投递摘要及可解释状态。
-  - 进度：已新增事件触发领域类型、owner-bound app service、AES-GCM 密钥封装与 PostgreSQL 配置/授权版本表；Portal 管理路由已接入创建、查询、更新、删除、启停和轮换；创建/轮换只返回一次密钥。新增投递记录查询，仅返回状态和有限元数据。配置授权工具/资源目前还未接入 Agent 派发；实际动作执行不属于配置 API 已完成范围。
+  - 进度：事件触发领域、owner-scoped app service、AES-GCM 密钥封装及 PostgreSQL 配置/来源授权版本表已实现；Portal API 提供创建、查询、更新、删除、启停、轮换和受权投递摘要，创建/轮换仅展示新密钥一次，投递列表不返回原始载荷或密钥。配置版本与来源授权在同一事务更新，旧版本不能继续接收/派发。OM01 已把 `AllowedTools`/`ResourceIDs` 作为严格收窄上限接入 DSH Task 工具准入；Webhook `create_task` 和 `post_only` 后端派发已由 OM05 接通，Portal 管理页是否暴露相应配置以 OM19 为准。配置按当前账号和固定目标会话隔离，不支持跨账号或项目成员共享。
   - 验收：隔离账号测试增查改、授权和项目隔离、版本冲突、轮换撤销、重复创建；测试创建成功但首个响应丢失后只能查看状态或轮换，不能重复取回旧密钥；不得越权读配置或取得已保存明文。
 
-- [ ] **OM05（进行中：Morde 与 GitHub 签名接收已实现；依赖 OM01、OM03、OM04）实现 Webhook 接收及可靠派发**
+- [x] **OM05（完成：Webhook 接收、三种动作派发和持久恢复已实现；真实第三方发送方及远端服务联调待验；依赖 OM01、OM03、OM04）实现 Webhook 接收及可靠派发**
   - 修改：server/internal/api 新增入站 Handler，app/worker/store 新增验签、限流、接收回执和可恢复 outbox；连接既有 Task 创建、原会话消息及 OM03 唤醒。公网上游必须由可信边缘终止 HTTPS，不信任任意客户端提供的转发头。
   - 行为：按上文合同验证原始字节、时间戳、稳定 ID、体积及签名，常量时间比较；同配置/ID 同摘要返回原回执，不同摘要返回 409。GitHub 按其原始正文签名验证，同一正文指纹在短期窗口出现不同 ID 时进入“待核对”，不静默去重或自动执行，并提示可能是合法重复。过滤不匹配记录忽略；接收与处理意图提交后才返回 202。派发再检查配置版本、授权及待处理限额；正文始终为不可信数据，只保留处理所需字段，必要内容加密并按期清除。建议投递身份保留 7 天、加密正文保留 24 小时，可由服务端策略调整，但去重身份不得短于对外承诺的重试窗口。GitHub 签名不带可信时间戳，这个短期指纹策略不能保证防止窗口外重放。
   - 错误：缺少或非法 ID/参数返回 400，签名失败 401，请求过大 413，限流 429，不能持久接收返回 503；响应不得泄露密钥。一次投递只能选择配置的一个动作；wake_wait 不匹配时不改成新任务。
-  - 进度：Morde 通用协议与 GitHub 协议均已接入公开 HTTP 入站、原始正文 HMAC-SHA-256 验签、投递去重及持久收据/outbox。每个入口固定绑定 `generic` 或 `github`，密钥签发后不可换协议；00337 迁移会停用旧入口并撤销旧密钥，须重新绑定协议、轮换密钥后再启用。GitHub 使用 `X-GitHub-Delivery`、`X-GitHub-Event`、`X-Hub-Signature-256`，只支持 `repository_dispatch` 的 `client_payload` 精确指向现存 Task wait，内部事件类型仍取用户配置。通用协议保留 256 KiB 上限、5 分钟时间窗和常量时间比较；两种协议均复核实时配置并经 OM03 精确唤醒。`create_task` 和 `post_only` 当前会记录为可见的 `action_not_supported` 失败，不会静默执行；重复正文进入 `pending_review` 时不自动派发。真实 GitHub/第三方发送方联调、应用事件来源及完整动作仍未完成。
-  - 验收：HTTP 实际调用签名正确、篡改、过期、同 ID 不同内容、缺 ID、超限及撤权；在接收提交前后、派发前后注入崩溃并重放，确认至多关联一个 Task/消息/等待，202 不等于任务完成。测试日志和响应不含秘密及原始敏感载荷。
+  - 进度：通用协议和 GitHub 协议已接入公开 HTTP 入站、原始正文 HMAC-SHA-256 验签、投递去重及持久收据/outbox。入口固定绑定 `generic` 或 `github`，签发密钥后不可换协议；00337 迁移会停用旧入口并撤销旧密钥，须重新绑定协议、轮换密钥后再启用。GitHub 使用 `X-GitHub-Delivery`、`X-GitHub-Event`、`X-Hub-Signature-256`，仅处理 `repository_dispatch`，并要求 `client_payload` 精确指向现存 Task wait；内部事件类型取用户配置。通用协议保留 256 KiB 正文上限、5 分钟时间窗和常量时间比较。`wake_wait` 复核实时来源版本后经 OM03 精确唤醒；`create_task` 将签名事件作为不可信输入，经已保存的会话身份和 `AllowedTools`/`ResourceIDs` 严格权限上限提交，来源收据映射、Task、原会话用户消息和提交幂等记录在同一 PostgreSQL 事务落库；`post_only` 原子写入一条可见助手消息和结果消息回执，不创建 Task，并从后续模型上下文排除。规范化事件对象上限为 16 KiB，完整 Task 输入上限为 32768 字符；加密 outbox 正文保留 24 小时，已接收 Task 的原会话输入按既有聊天记录保留策略保存。Worker 过期租约时先根据持久 Task 来源或 `post_only` 消息回执完成对账，不重复派发；没有已提交副作用时，仅对仍有效的来源版本重试，撤权/过期/重试耗尽保持失败或未知。重复正文进入 `pending_review` 时不自动派发。真实 GitHub/第三方发送方、远端测试服务部署和应用事件来源未在本地完成。
+  - 验收：HTTP Handler 覆盖签名正确、篡改、过期、同 ID 不同内容、缺 ID、超限及撤权；隔离 PostgreSQL 覆盖接收与派发恢复、同一回执只有一个 Task/消息以及撤权前已提交副作用的对账。`202` 只代表接收，不代表 Task 完成。测试日志和响应不含秘密及原始敏感载荷。
 
 - [ ] **OM06（未开始，依赖 OM04、OM05）接入应用事件游标与回执**
   - 修改：现有 MCP/应用连接器授权及 app/worker 层新增事件适配器端口，store/postgres 保存来源、稳定事件身份、游标和回执；复用 OM05 的配置、派发和去重。
@@ -200,7 +200,7 @@ flowchart TD
 - [ ] **OM19（进行中，依赖 OM04–OM05、OM07–OM10）在 PC 接入事件、监控和跟进**
   - 修改：web/portal/src/routes/Assistant.tsx、GoalsAndSchedules.tsx、相关 API 客户端及 clients/desktop/harness/desktop 的必要桥接；界面按项目 UI 规范实现并进入 morde-pc。
   - 行为：可选择原会话、配置事件来源与唯一动作、复制一次性展示的密钥、查看/暂停/轮换及投递状态；可创建并停止条件监控，解释目标、到期、最近检查及不可检查原因；可设置一次跟进并区分到点检查与持续监控。面向用户显示可理解的状态、结果和下一步。
-  - 进度：Portal 页面、API 封装和导航已接入：事件配置支持创建、编辑、启停、密钥轮换及投递状态，监控支持文件、Task/Agent、网页和进程条件及暂停/继续/停止。事件入口现显式选择并保存 `generic` / `github` 来源协议；GitHub 固定为唯一 `repository_dispatch`，已签发密钥后协议不可编辑。旧入口迁移后停用并撤销旧密钥，需绑定协议并轮换后才能启用。当前页面只提供后端已支持的事件 `wake_wait` 和监控 `notify`/`resume_wait`；进程会明确显示暂不可检查。`create_task`、应用事件 provider 和专用重复跟进入口仍未接通。`make pc` 实际客户端已打开并核验协议选择表单和 GitHub 固定筛选；未提交写操作。测试 Portal 仍对事件管理 API 返回 404，端到端创建/投递、监控命中和跟进验收待候选服务端部署。
+  - 进度：Portal 页面、API 封装和导航已接入：事件配置支持创建、编辑、启停、密钥轮换及投递状态，监控支持文件、Task/Agent、网页和进程条件及暂停/继续/停止。事件入口显式选择并保存 `generic` / `github` 来源协议；GitHub 固定为唯一 `repository_dispatch`，已签发密钥后协议不可编辑。旧入口迁移后停用并撤销旧密钥，需绑定协议并轮换后才能启用。当前页面只提供事件 `wake_wait` 和监控 `notify`/`resume_wait`；后端 `create_task`/`post_only` 已接通，但页面尚未提供配置入口。进程会明确显示暂不可检查；应用事件 provider 和专用重复跟进入口仍未接通。`make pc` 实际客户端已打开并核验协议选择表单和 GitHub 固定筛选；未提交写操作。测试 Portal 仍对事件管理 API 返回 404，端到端客户端操作、监控命中和跟进验收待候选服务端部署。
   - 验收：使用 make pc 和隔离账号在实际客户端完成创建、受控测试事件触发、监控满足、到时跟进、停用和重连；核对服务端回执与原会话结果一致。OM06 的实际应用来源未接通时不得显示已可用。
 
 - [ ] **OM20（进行中，依赖 OM12–OM14）在 PC 接入分支、技能与密钥**
@@ -220,9 +220,10 @@ flowchart TD
   - 进度：Settings 已新增事件/监控/一次跟进入口。事件要求固定 `generic`/`github` 协议、GitHub 只允许 `repository_dispatch`；不可用协议或动作不能启用/轮换。监控支持 `notify` 和个人 Task 的精确 `resume_wait`，跟进复用 Schedule 的一次性 authorization。账号/服务切换会清空状态和一次性密钥。iOS Simulator Debug 构建通过；Swift Package 104 项和凭据过期脚本通过，但 Package 排除了新增的 `MordeApp.swift` 页面逻辑，未做设备 UI、真实事件源或跨端端到端验收。
   - 验收：在原生 iOS 客户端创建/查看、停用及重连，在 PC 验证相同配置与结果；失权、到期与不可检查均显示正确。模拟器和服务替身结果与实际设备/真实来源验收分别记录。
 
-- [ ] **OM23（未开始，依赖 OM12–OM15、OM17–OM18；与 OM22 串行修改共享文件）在 iOS 接入其他适用能力**
+- [ ] **OM23（进行中：iOS 会话分支、技能启停/共享、Vault 元数据和结果已读切片已实现；恢复及设备控制仍未完成；依赖 OM12–OM15、OM17–OM18）在 iOS 接入其他适用能力**
   - 修改：clients/nanoMuse/android/src/ios/Morde 的会话、个人技能、凭据和 Workspace 原生视图与 API 调用。
   - 行为：提供分支创建/返回、已导入技能的查看启停与共享/撤回、通用密钥元数据管理、版本差异与受权恢复；调用仅允许 owner Portal 会话的既有恢复时复用 iOS 受保护的 owner 文件访问会话并校验同一账号，失效时提示重新登录，不能用普通 bearer 凭据绕过。可查看指定设备状态和撤销服务端授权。本机/VM 的系统授权与实际控制必须在对应 PC 完成，iOS 不冒充授权端。
+  - 进度：iOS Settings 已接入个人/项目会话分支、启用技能的固定版本共享/撤回、技能 revision-fenced 启停及 Vault 创建/轮换/撤销与一次性本地展示；Vault 页面明示 Agent/连接器自动注入尚未接通。个人和项目最终结果已读使用 Task 发起人、当前 revision 和精确发布消息校验，并在前台可见 1.2 秒后调用，与送达回执分开。普通 Workspace/Host 版本差异恢复、Host 控制和设备管理扩展仍未完成，依赖 OM15、OM17–OM18；不得以本切片视为完成。
   - 验收：在原生 iOS 客户端按同一账号与 PC 交叉检查分支、技能、密钥和恢复状态；跨账号访问被拒绝，Host 不安全状态不显示已恢复；撤销设备授权后服务端和 PC 后续操作被阻止。
 
 ### 联合验收
@@ -269,11 +270,19 @@ flowchart TD
 - 2026-12-08：OM10 的 `go test ./internal/domain/schedule`、`go test -race ./internal/app -run 'TestScheduleFollowup'`、`go test -race ./internal/api -run 'TestScheduleCreateFollowup'`、`go test ./internal/store/postgres -run '^$'`、相关 `go vet` 和 `git diff --check` 通过。隔离 PostgreSQL 16 上 `TestPostgresScheduleFollowupOccurrenceCreatesOneStableReceiptAndWakesExactWait` 与 `TestPostgresMonitorCreateReplayOwnerIsolationAndMicrosecondExpiry` 通过。覆盖一次性跟进、精确等待、授权撤销、重复到期和不创建 Task 的回执；未覆盖已结束 Task 后创建新 Task 的分支（该分支尚未实现）。
 - 2026-12-08：最新整合后的 `cd server && make lint` 通过（0 issues），`make test` 和 `make race` 全量通过；OpenAPI YAML 解析、相关 Go 文件 `gofmt` 检查及 `git diff --check` 通过。编译期间有 macOS 27.0 对 26.5 的非致命链接器版本提示。`make test`/`make race` 不替代 PostgreSQL 集成测试；当时的全量 `make it` 失败已在后续修复并复验通过，见本节末条记录。
 - 2026-12-08：加入 OM05 GitHub `repository_dispatch`、OM09 监控通知/精确等待动作 outbox、OM11 DSH 监控/跟进工具及 OM01 结果已读回执后，`cd server && make lint` 通过（0 issues），`make test race cover` 通过，内部语句覆盖率 45.1%，`make generate` 通过；`server/openapi/portal.yaml` YAML 解析与 `git diff --check` 通过。隔离 PostgreSQL 16、应用全部迁移至 00333 后，7 个 GitHub delivery、monitor action 和 Task 结果回执集成用例通过。链接器仍提示 macOS 27.0 对 26.5 的非致命目标版本差异；完整 `make it` 的历史失败/待查状态未被本次定向用例替代。
+- 2026-12-08：PC 已接入 Task 最终结果已读回执；`cd web/portal && npm run typecheck`、`npm run lint` 通过，`npm test -- --run src/app/api.test.ts src/routes/Assistant.test.tsx` 两个测试文件 625 项通过，覆盖精确最终消息锚点、阶段回复排除及可见后上报。`make pc` 完成客户端构建并启动，实际 morde-pc 主会话可读取和呈现已有消息；测试服务仍未部署本次 API（此前只读状态为迁移 315/337，目标地址对新增接口返回 404），因此未实际写入或验证已读收据。本地 UI 验收不替代真实服务端联调。
 - 2026-12-08：Portal 最新整合验证通过：`cd web/portal && npm run test -- --reporter=dot`（83 个文件、1395 项）、`npm run typecheck -- --pretty false`、`npm run lint`；`MORDE_TEST_USER_DATA=/tmp/morde-om19-om20-pc-profile make pc` 构建并启动了实际 `morde-pc`。在实际客户端打开外部事件、条件监控、账户设置/扩展能力页面，确认入口及表单渲染；事件列表和监控列表向指定测试 Portal 请求时返回 404，说明该服务端尚未提供本次候选 API。未提交创建、导入、密钥或其他写操作；OM19/OM20 的服务端联调和真实功能验收仍待候选版本部署后完成。
 - 2026-12-08：再次以全新隔离目录 `MORDE_TEST_USER_DATA=/tmp/morde-openmaus-skillshare-pc-profile make pc` 构建并启动实际 `morde-pc`；输入用户提供的测试账号后服务端返回 HTTP 401“用户名或密码错误”，未进入已登录设置页、未创建电脑授权或提交其他写操作，退出客户端并释放 CUA 会话。此项不能作为 OM20/OM19 的真实客户端验收；需取得有效测试账号后再继续。此前使用现有隔离登录态完成的只读页面核验仍按上一条记录。
+- 2026-12-08：OM23 iOS 原生应用 Debug Simulator 构建通过，实际 iPhone 17 Simulator 安装并启动了 `morde`；登录页正常显示。由于此前指定 Portal 测试账号登录返回 401，本轮未进入需登录的 Settings 页面，也未写入服务端数据；分支、技能启停/共享、Vault 和结果已读的客户端手工流程仍待有效测试会话与候选服务端。`swift test --package-path clients/nanoMuse/android/src/ios/Morde` 104 项通过，`git diff --check` 通过；这些测试不覆盖 `MordeApp.swift` 的页面逻辑。已读回执当前只做精确 Task final outcome 显示状态核验，滚动消息可见区域同时按屏幕和滚动视口计算。
 - 2026-12-08：`git push origin release` 已推送到 `1476f15f`；指定主机 `remote-release.sh pull` 成功同步到相同提交。`remote-release.sh build --no-fetch --jobs 2` 的只读预检通过当前 Portal/迁移状态检查（Portal active、schema 315/315），随后因专用 DSH Engine 中的固定摘要镜像源码与候选 Runtime 不匹配而中止，未进入 P0/build/migration/swap。直接在专用 Engine 构建时，Dockerfile 的 `npm ci` 因该 Engine 无默认网络 bridge 失败；随后在同机普通 Docker Engine 运行 `runtime/morde-cloud-runtime/build.sh` 成功，Node 测试 378 项中 377 项通过、1 项因 gateway 源码不在构建上下文而跳过；同机 `docker save | docker load` 导入专用 Engine 后 RepoDigest 保持为 `sha256:fcee5e5fcb528e71dcdb0f4d58be6a7a4a30a57cc004fc41ae76c2fa7eec7752`，`runtime/morde-cloud-runtime/smoke.sh` 通过。当前 Portal 环境文件仍指向旧摘要，候选摘要未写入服务配置；更新脚本尚未进入 P0/build/migration/swap，测试 Portal API 仍为旧版本，OM19/20 端到端验收待按部署流程发布候选版本后完成。
 - 2026-12-08：本轮 `release` 提交 `2a2f2d52` 已由指定主机 `remote-release.sh pull --branch release` 成功拉取并核对。随后 `remote-release.sh build --no-fetch --jobs 2` 只读预检发现当前固定 Cloud DSH 镜像源码与候选 Runtime 不匹配，返回失败；未运行候选 P0、构建、迁移、二进制替换或重启，运行中服务和环境配置未改动。预检保留的主机未跟踪缓存/文件没有清理。需先按部署合同准备并授权切换到源码匹配的固定 DSH 镜像，才能继续通过该构建门禁。
 - 2026-12-08：修复全量 PostgreSQL 回归：工具用量超配额校验只用于包含媒体审批的原子提交，普通任务进度继续保存执行器报告的实际用量。`TestPostgresTaskMediaApprovalCommitIsAtomic` 与 `TestPostgresTaskActiveTimeCommitPreservesUsageBeyondCurrentAllocation` 定向用例通过；修复后以隔离 PostgreSQL 16 运行 `cd server && make it` 全量通过（PostgreSQL 包 741.723 秒，Worker 包 655.961 秒）。OpenSandbox 集成因未配置 `CH_OSB_URL`/`CH_OSB_API_KEY` 按项目目标跳过。随后 `cd server && make lint` 通过（0 issues）；macOS 链接器仍有 27.0 对 26.5 的非致命目标版本提示。
+- 2026-12-08：OM01 完成来源身份与逐调用授权合同。用户确认触发器授权严格收窄账户/会话既有权限。`go test ./internal/app -run '^(TestTaskSubmissionSourceToolAuthorizationIsAnExactCeiling|TestCloudDSHDefinitionsApplyTaskSubmissionSourceToolCeiling|TestEventTriggerDeliveryDispatcherReconcilesOnlyExactPersistedTaskSource|TestEventTriggerDeliveryDispatcherFailsStaleConfigurationAndUnsupportedActions|TestGoalFollowupReadOnlyToolsUseExplicitAllowlist)$' -count=1` 通过；隔离 PostgreSQL 16 执行 `go test -v ./internal/store/postgres -run '^(TestPostgresTaskSubmissionSource.*|TestDurableRecoveredToolAdmissionRebindsCheckpointUnderNewAgentGeneration|TestAdmitAgentToolCallLinearizesWithConversationSteer|TestChildToolAdmissionUsesRootCheckpointBaseline)$' -count=1` 通过。验证包含精确工具/资源允许、未授权工具和目标拒绝、撤权阻止新调用、同一已派发调用恢复对账、来源重复/并发及现有恢复/steer/子任务准入回归。`go test ./internal/store/postgres -run '^$'` 编译通过。该次记录时 Webhook `create_task` 生产派发仍归 OM05；后续接通状态见 OM05 记录。链接器出现 macOS 27.0 对 26.5 的非致命版本提示。
+- 2026-12-08：OM02 完成并通过验证。隔离 PostgreSQL 16 上 `CH_TEST_DATABASE_URL=… make it` 全量通过：PostgreSQL 包 734.866 秒、Worker 包 653.391 秒，其余 Go 包通过；OpenSandbox 集成因未设置 `CH_OSB_URL`/`CH_OSB_API_KEY` 跳过。`cd server && make lint` 为 0 issues，`make generate` 通过，`make test race cover` 全量通过，内部语句覆盖率 45.0%。定向 `-race` 覆盖嵌套子 Agent 完成结果/取消恢复、个人任务子 Agent 恢复，以及 Host 操作审批后同 Workspace 文件继续写入。macOS 链接器目标版本 27.0 对 26.5 的提示为非致命环境警告。真实模型双子 Agent 并行及主 Agent 的完整结果核验归 OM24/T19；未在本项宣称通过。
+- 2026-12-08：OM03 完成并通过验证。新增定向 PostgreSQL 集成测试验证事件先于等待提交时保持 `prepared` 并在提交后变为 `ready`，以及授权预检后 Task 取消、修订/授权版本变化、来源撤权和等待过期均不入事件表。原有集成用例继续覆盖 active 等待、精确重放、同 ID 不同条件冲突、唯一 Worker 领取与消费重放。隔离 PostgreSQL 16 上 `CH_TEST_DATABASE_URL=… make it` 全量通过：PostgreSQL 包 717.131 秒、Worker 包 645.774 秒；OpenSandbox 因未设置 `CH_OSB_URL`/`CH_OSB_API_KEY` 跳过。`make generate`、`make lint`（0 issues）、`make test race cover` 通过，内部语句覆盖率 45.0%；`git diff --check` 通过。macOS 链接器目标版本 27.0 对 26.5 的提示为非致命环境警告。
+- 2026-12-08：OM04 复核完成。现有全量服务端检查覆盖事件触发 CRUD、密钥只展示一次与 AES-GCM 存储、owner 隔离、目标会话绑定、版本冲突、协议固定、撤权/轮换和投递摘要；`make test race cover` 与隔离 PostgreSQL 16 的 `CH_TEST_DATABASE_URL=… make it` 均通过（PostgreSQL 包 717.131 秒、Worker 包 645.774 秒）。Portal `npm run typecheck -- --pretty false` 通过，`npm test -- --run src/app/api.test.ts` 1 个文件 77 项通过。该次记录时 `create_task` 和 `post_only` 尚未接通；后续由 OM05 完成本地派发，真实第三方仍待验。
+- 2026-12-08：OM05 定向验证：`go test ./cmd/portal ./internal/api ./internal/app ./internal/worker -run '^(TestEventTrigger|TestTaskSubmissionSource|TestSubmitEventTriggerTask)' -count=1` 通过。应用层派发及 Task 输入用例通过；隔离 PostgreSQL 16 执行 `CH_TEST_DATABASE_URL=<本机隔离库> go test ./internal/store/postgres -run '^(TestEventTriggerCreateTaskDispatchAndLeaseRecoveryAreExactlyOnce|TestEventTriggerPostOnlyStoresVisibleMessageOnceAndExcludesItFromModelContext|TestPostgresTaskSubmissionSource.*)$' -count=1 -v` 通过。覆盖真实签名接收服务、`create_task` Task/原始消息/来源回执事务、Task 来源授权上限、`post_only` 可见消息与模型上下文隔离、重复及租约过期对账，以及配置撤权后仍安全确认已提交副作用。未实连 GitHub/外部发送方，也未部署候选服务端；macOS 链接器仍提示目标版本 27.0 对 26.5，非致命。
+- 2026-12-08：OM05 完成。`cd server && make lint` 通过（0 issues），`make generate` 通过，`make test race cover` 全包通过（内部语句覆盖率 45.0%），隔离 PostgreSQL 16 的 `CH_TEST_DATABASE_URL=… make it` 全量通过（PostgreSQL 包 745.838 秒、Worker 包 665.918 秒）；OpenSandbox 因未设置 `CH_OSB_URL`/`CH_OSB_API_KEY` 跳过。`git diff --check` 通过。HTTP Handler 单测与本地 PostgreSQL/app 集成均通过；未向真实 GitHub/第三方发送请求，也未部署远端 Portal。链接器目标版本 27.0 对 26.5 提示非致命。
 - 服务端变更按 server/AGENTS.md 执行 make lint、make test race cover、make generate；涉及 PostgreSQL 或迁移时使用隔离 CH_TEST_DATABASE_URL 执行 make it。新增内部包按项目覆盖率要求检查。
 - 修改 DSH Runtime、PC 或页面代码时，分别运行相关目录现有测试；涉及普通用户 PC 流程，再以 make pc 操作实际客户端，iOS 使用原生客户端分别验收。
 - 事件、并发和恢复用有界的隔离数据、故障注入及实际调用；真实模型、真实第三方应用、VM 与电脑操作各自记录是否验证，不以模拟结果代替。代码推送与测试服务器操作仅按用户对 `release` 分支及指定主机的明确授权执行；凭据不写入代码、日志、提交或命令输出。

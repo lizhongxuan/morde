@@ -17,7 +17,7 @@ import (
 )
 
 const eventTriggerColumns = `id,owner_id,name,target_conversation_id,webhook_protocol,event_types,action,action_event_type,
-instruction,allowed_tools,resource_ids,enabled,revision,secret_version,(secret_cipher IS NOT NULL),
+instruction,allowed_tools,resource_ids,authorization_token_id,enabled,revision,secret_version,(secret_cipher IS NOT NULL),
 expires_at,deleted_at,created_at,updated_at`
 
 type eventTriggerScanner interface {
@@ -39,7 +39,7 @@ func scanEventTriggerRow(row eventTriggerScanner, withSecret bool) (app.EventTri
 	var record app.EventTriggerRecord
 	args := []any{
 		&id, &config.OwnerID, &config.Name, &config.TargetConversationID, &protocol, &config.EventTypes, &action,
-		&config.ActionEventType, &config.Instruction, &config.AllowedTools, &config.ResourceIDs, &config.Enabled,
+		&config.ActionEventType, &config.Instruction, &config.AllowedTools, &config.ResourceIDs, &config.AuthorizationTokenID, &config.Enabled,
 		&config.Revision, &config.SecretVersion, &config.HasSecret, &expiresAt, &deletedAt, &config.CreatedAt, &config.UpdatedAt,
 	}
 	if withSecret {
@@ -70,20 +70,21 @@ func scanEventTriggerRow(row eventTriggerScanner, withSecret bool) (app.EventTri
 func (s *Store) CreateEventTrigger(ctx context.Context, value app.EventTriggerRecord) (app.EventTriggerRecord, bool, error) {
 	config, err := value.Config.Normalize()
 	if err != nil || !domain.ValidOperationID(value.IdempotencyKey) || len(value.SecretCipher) < 60 || len(value.SecretCipher) > 4124 ||
-		!config.Protocol.Valid() || config.Revision != 1 || config.SecretVersion != 1 || !config.HasSecret || config.Enabled || config.DeletedAt != nil {
+		!config.Protocol.Valid() || !domain.ValidTokenID(config.AuthorizationTokenID) ||
+		config.Revision != 1 || config.SecretVersion != 1 || !config.HasSecret || config.Enabled || config.DeletedAt != nil {
 		return app.EventTriggerRecord{}, false, domain.InvalidArgument("event_trigger", "event trigger fields are invalid")
 	}
 	var created app.EventTriggerRecord
 	inserted := false
 	err = s.WithTx(ctx, func(tx pgx.Tx) error {
 		query := `INSERT INTO event_triggers (id,owner_id,idempotency_key,name,target_conversation_id,webhook_protocol,event_types,
- action,action_event_type,instruction,allowed_tools,resource_ids,revision,secret_cipher,secret_version,expires_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,$13,1,$14)
+ action,action_event_type,instruction,allowed_tools,resource_ids,authorization_token_id,revision,secret_cipher,secret_version,expires_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,1,$14,1,$15)
 ON CONFLICT (owner_id,idempotency_key) DO NOTHING RETURNING ` + eventTriggerColumns
 		record, scanErr := scanEventTrigger(tx.QueryRow(ctx, query,
 			config.ID, config.OwnerID, value.IdempotencyKey, config.Name, config.TargetConversationID, config.Protocol, config.EventTypes,
 			config.Action, config.ActionEventType, config.Instruction, config.AllowedTools, config.ResourceIDs,
-			value.SecretCipher, config.ExpiresAt,
+			config.AuthorizationTokenID, value.SecretCipher, config.ExpiresAt,
 		))
 		if errors.Is(scanErr, pgx.ErrNoRows) {
 			existing, lookupErr := scanEventTrigger(tx.QueryRow(ctx, `SELECT `+eventTriggerColumns+` FROM event_triggers
@@ -168,7 +169,7 @@ WHERE id=$1 AND enabled=true AND deleted_at IS NULL AND secret_cipher IS NOT NUL
 func (s *Store) UpdateEventTrigger(ctx context.Context, ownerID string, value eventtrigger.Trigger, expectedRevision int64) (eventtrigger.Trigger, error) {
 	config, err := value.Normalize()
 	if err != nil || !domain.ValidUserID(ownerID) || config.OwnerID != ownerID || expectedRevision < 1 ||
-		config.Revision != expectedRevision+1 || expectedRevision == math.MaxInt64 {
+		!domain.ValidTokenID(config.AuthorizationTokenID) || config.Revision != expectedRevision+1 || expectedRevision == math.MaxInt64 {
 		return eventtrigger.Trigger{}, domain.InvalidArgument("event_trigger", "event trigger update fields are invalid")
 	}
 	var updated eventtrigger.Trigger
@@ -189,10 +190,11 @@ func (s *Store) UpdateEventTrigger(ctx context.Context, ownerID string, value ev
 			return domain.InvalidArgument("event_trigger", "event trigger update cannot change activation or secret")
 		}
 		row, err := scanEventTrigger(tx.QueryRow(ctx, `UPDATE event_triggers SET name=$4,target_conversation_id=$5,webhook_protocol=$6,event_types=$7,
- action=$8,action_event_type=$9,instruction=$10,allowed_tools=$11,resource_ids=$12,expires_at=$13,
- revision=$14,updated_at=clock_timestamp() WHERE owner_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING `+eventTriggerColumns,
+ action=$8,action_event_type=$9,instruction=$10,allowed_tools=$11,resource_ids=$12,authorization_token_id=$13,expires_at=$14,
+ revision=$15,updated_at=clock_timestamp() WHERE owner_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING `+eventTriggerColumns,
 			ownerID, config.ID, expectedRevision, config.Name, config.TargetConversationID, config.Protocol, config.EventTypes, config.Action,
-			config.ActionEventType, config.Instruction, config.AllowedTools, config.ResourceIDs, config.ExpiresAt, config.Revision))
+			config.ActionEventType, config.Instruction, config.AllowedTools, config.ResourceIDs, config.AuthorizationTokenID,
+			config.ExpiresAt, config.Revision))
 		if err != nil {
 			return classifyEventTriggerUpdateError(ctx, tx, ownerID, string(config.ID), err)
 		}
@@ -206,8 +208,9 @@ func (s *Store) UpdateEventTrigger(ctx context.Context, ownerID string, value ev
 	return updated, err
 }
 
-func (s *Store) SetEventTriggerEnabled(ctx context.Context, ownerID, id string, enabled bool, expectedRevision int64) (eventtrigger.Trigger, error) {
-	if !domain.ValidUserID(ownerID) || !eventtrigger.ValidID(id) || expectedRevision < 1 || expectedRevision == math.MaxInt64 {
+func (s *Store) SetEventTriggerEnabled(ctx context.Context, ownerID, id string, enabled bool, expectedRevision int64, authorizationTokenID string) (eventtrigger.Trigger, error) {
+	if !domain.ValidUserID(ownerID) || !eventtrigger.ValidID(id) || expectedRevision < 1 || expectedRevision == math.MaxInt64 ||
+		!domain.ValidTokenID(authorizationTokenID) {
 		return eventtrigger.Trigger{}, domain.InvalidArgument("event_trigger", "event trigger revision is invalid")
 	}
 	var updated eventtrigger.Trigger
@@ -222,9 +225,9 @@ func (s *Store) SetEventTriggerEnabled(ctx context.Context, ownerID, id string, 
 		if enabled && (!locked.Config.Protocol.Valid() || !locked.Config.HasSecret || locked.Config.ExpiresAt != nil && !locked.Config.ExpiresAt.After(time.Now())) {
 			return domain.NewError(domain.CodeInvalidState, "event trigger has no usable secret or has expired")
 		}
-		row, err := scanEventTrigger(tx.QueryRow(ctx, `UPDATE event_triggers SET enabled=$4,revision=revision+1,updated_at=clock_timestamp()
+		row, err := scanEventTrigger(tx.QueryRow(ctx, `UPDATE event_triggers SET enabled=$4,authorization_token_id=$5,revision=revision+1,updated_at=clock_timestamp()
 WHERE owner_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING `+eventTriggerColumns,
-			ownerID, id, expectedRevision, enabled))
+			ownerID, id, expectedRevision, enabled, authorizationTokenID))
 		if err != nil {
 			return classifyEventTriggerUpdateError(ctx, tx, ownerID, id, err)
 		}
@@ -238,9 +241,9 @@ WHERE owner_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING `+e
 	return updated, err
 }
 
-func (s *Store) RotateEventTriggerSecret(ctx context.Context, ownerID, id string, expectedRevision int64, ciphertext []byte, secretVersion int64) (eventtrigger.Trigger, error) {
+func (s *Store) RotateEventTriggerSecret(ctx context.Context, ownerID, id string, expectedRevision int64, ciphertext []byte, secretVersion int64, authorizationTokenID string) (eventtrigger.Trigger, error) {
 	if !domain.ValidUserID(ownerID) || !eventtrigger.ValidID(id) || expectedRevision < 1 || expectedRevision == math.MaxInt64 ||
-		secretVersion < 1 || len(ciphertext) < 60 || len(ciphertext) > 4124 {
+		secretVersion < 1 || len(ciphertext) < 60 || len(ciphertext) > 4124 || !domain.ValidTokenID(authorizationTokenID) {
 		return eventtrigger.Trigger{}, domain.InvalidArgument("event_trigger", "event trigger secret rotation is invalid")
 	}
 	var updated eventtrigger.Trigger
@@ -252,10 +255,10 @@ func (s *Store) RotateEventTriggerSecret(ctx context.Context, ownerID, id string
 		if locked.Config.Revision != expectedRevision || locked.Config.SecretVersion+1 != secretVersion || !locked.Config.Protocol.Valid() {
 			return domain.NewError(domain.CodeConflict, "event trigger changed during secret rotation")
 		}
-		row, err := scanEventTrigger(tx.QueryRow(ctx, `UPDATE event_triggers SET secret_cipher=$4,secret_version=$5,
+		row, err := scanEventTrigger(tx.QueryRow(ctx, `UPDATE event_triggers SET secret_cipher=$4,secret_version=$5,authorization_token_id=$6,
  enabled=enabled AND (expires_at IS NULL OR expires_at>clock_timestamp()),revision=revision+1,updated_at=clock_timestamp()
 WHERE owner_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING `+eventTriggerColumns,
-			ownerID, id, expectedRevision, ciphertext, secretVersion))
+			ownerID, id, expectedRevision, ciphertext, secretVersion, authorizationTokenID))
 		if err != nil {
 			return classifyEventTriggerUpdateError(ctx, tx, ownerID, id, err)
 		}

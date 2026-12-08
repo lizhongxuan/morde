@@ -76,6 +76,9 @@ type ModelToolCall struct {
 	CallID    string
 	Name      string
 	Arguments string
+	// ResourceClaims are derived by the server from the authorized tool
+	// definition and validated arguments; they are never model input.
+	ResourceClaims *[]AgentToolResourceClaim `json:"-"`
 	// CurrentTaskTurnMessageID is attached by the Task ModelGateway and consumed by the tool broker.
 	CurrentTaskTurnMessageID string `json:"-"`
 	// TaskFence is attached at broker dispatch; its checkpoint head may advance past the model request.

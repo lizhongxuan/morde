@@ -29,8 +29,8 @@ type EventTriggerStore interface {
 	GetEventTrigger(context.Context, string, string) (EventTriggerRecord, error)
 	GetEventTriggerForVerification(context.Context, string) (EventTriggerRecord, error)
 	UpdateEventTrigger(context.Context, string, eventtrigger.Trigger, int64) (eventtrigger.Trigger, error)
-	SetEventTriggerEnabled(context.Context, string, string, bool, int64) (eventtrigger.Trigger, error)
-	RotateEventTriggerSecret(context.Context, string, string, int64, []byte, int64) (eventtrigger.Trigger, error)
+	SetEventTriggerEnabled(context.Context, string, string, bool, int64, string) (eventtrigger.Trigger, error)
+	RotateEventTriggerSecret(context.Context, string, string, int64, []byte, int64, string) (eventtrigger.Trigger, error)
 	DeleteEventTrigger(context.Context, string, string, int64) error
 	AuthorizeEventTriggerWait(context.Context, TaskWaitEventIngressRequest) (int64, error)
 }
@@ -155,7 +155,8 @@ func (s *EventTriggerService) Create(ctx context.Context, principal identity.Pri
 		Protocol:   command.Protocol,
 		EventTypes: command.EventTypes, Action: command.Action, ActionEventType: command.ActionEventType,
 		Instruction: command.Instruction, AllowedTools: command.AllowedTools, ResourceIDs: command.ResourceIDs,
-		Revision: 1, SecretVersion: 1, HasSecret: true, ExpiresAt: command.ExpiresAt,
+		AuthorizationTokenID: principal.TokenID,
+		Revision:             1, SecretVersion: 1, HasSecret: true, ExpiresAt: command.ExpiresAt,
 	}).Normalize()
 	if err != nil {
 		return CreateEventTriggerResult{}, domain.InvalidArgument("event_trigger", "event trigger configuration is invalid")
@@ -207,6 +208,7 @@ func (s *EventTriggerService) Update(ctx context.Context, principal identity.Pri
 	config.Protocol = command.Protocol
 	config.EventTypes, config.Action, config.ActionEventType = command.EventTypes, command.Action, command.ActionEventType
 	config.Instruction, config.AllowedTools, config.ResourceIDs = command.Instruction, command.AllowedTools, command.ResourceIDs
+	config.AuthorizationTokenID = principal.TokenID
 	config.ExpiresAt = command.ExpiresAt
 	config.Revision++
 	config, err = config.Normalize()
@@ -243,7 +245,7 @@ func (s *EventTriggerService) SetEnabled(ctx context.Context, principal identity
 	if enabled && (!current.Config.Protocol.Valid() || !current.Config.HasSecret || current.Config.ExpiresAt != nil && !current.Config.ExpiresAt.After(s.now())) {
 		return EventTriggerView{}, domain.NewError(domain.CodeInvalidState, "event trigger has no usable secret or has expired")
 	}
-	updated, err := s.store.SetEventTriggerEnabled(ctx, principal.UserID, id, enabled, command.ExpectedRevision)
+	updated, err := s.store.SetEventTriggerEnabled(ctx, principal.UserID, id, enabled, command.ExpectedRevision, principal.TokenID)
 	if err != nil {
 		return EventTriggerView{}, err
 	}
@@ -283,7 +285,7 @@ func (s *EventTriggerService) RotateSecret(ctx context.Context, principal identi
 	if err != nil {
 		return CreateEventTriggerResult{}, fmt.Errorf("encrypt event trigger secret: %w", err)
 	}
-	updated, err := s.store.RotateEventTriggerSecret(ctx, principal.UserID, id, command.ExpectedRevision, ciphertext, secretVersion)
+	updated, err := s.store.RotateEventTriggerSecret(ctx, principal.UserID, id, command.ExpectedRevision, ciphertext, secretVersion, principal.TokenID)
 	if err != nil {
 		return CreateEventTriggerResult{}, err
 	}
@@ -353,7 +355,7 @@ func (s *EventTriggerService) AuthorizeTaskWaitEvent(ctx context.Context, reques
 }
 
 func validateEventTriggerPrincipal(principal identity.Principal) error {
-	if principal.Kind != identity.KindSession || !domain.ValidUserID(principal.UserID) ||
+	if principal.Kind != identity.KindSession || !domain.ValidUserID(principal.UserID) || !domain.ValidTokenID(principal.TokenID) ||
 		(principal.Role != identity.RoleUser && !principal.Role.IsAdmin()) || principal.HostScope != "" ||
 		principal.ReplicaWorkspaceID != "" || len(principal.HostIDs) != 0 || len(principal.WorkspaceIDs) != 0 || len(principal.Scopes) != 0 {
 		return domain.NewError(domain.CodeForbidden, "portal session required")

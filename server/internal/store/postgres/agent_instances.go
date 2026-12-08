@@ -28,11 +28,11 @@ import (
 )
 
 type agentTaskLock struct {
-	HostID, InstanceID, SessionID, EngineVersion, ProfileVersion string
-	InitiatorID, ProjectID, ConversationID                       string
-	Generation                                                   int64
-	CheckpointThrough                                            int64
-	CheckpointDigest                                             []byte
+	HostID, ModelID, WorkspaceID, InstanceID, SessionID, EngineVersion, ProfileVersion string
+	InitiatorID, ProjectID, ConversationID                                             string
+	Generation                                                                         int64
+	CheckpointThrough                                                                  int64
+	CheckpointDigest                                                                   []byte
 }
 
 type agentInstanceRow struct {
@@ -1107,12 +1107,14 @@ func lockAuthorizedAgentTask(ctx context.Context, tx pgx.Tx, fence app.AgentInst
 	var current agentTaskLock
 	var authKind, tokenID, installationID string
 	var authScopes []string
-	err = tx.QueryRow(ctx, `SELECT initiator_id,COALESCE(project_id,''),conversation_id,COALESCE(host_id,''),agent_instance_id,agent_generation,agent_session_id,agent_engine_version,
+	err = tx.QueryRow(ctx, `SELECT initiator_id,COALESCE(project_id,''),conversation_id,COALESCE(host_id,''),COALESCE(model_id,''),COALESCE(workspace_id,''),
+agent_instance_id,agent_generation,agent_session_id,agent_engine_version,
 agent_profile_version,checkpoint_through_seq,checkpoint_digest,auth_kind,auth_token_id,auth_scopes,COALESCE(auth_client_installation_id,'') FROM tasks
 WHERE id=$1 AND owner_id=$2 AND status='running' AND execution_location='server' AND execution_epoch=$3
  AND lease_owner=$4 AND lease_version=$5 AND lease_expires_at>clock_timestamp()
  AND auth_version=$6 AND (auth_kind='schedule_task' OR auth_expires_at>clock_timestamp()) FOR UPDATE`, fence.TaskID, fence.OwnerID, gate.epoch,
-		fence.LeaseOwner, fence.LeaseVersion, fence.AuthorizationVersion).Scan(&current.InitiatorID, &current.ProjectID, &current.ConversationID, &current.HostID, &current.InstanceID, &current.Generation,
+		fence.LeaseOwner, fence.LeaseVersion, fence.AuthorizationVersion).Scan(&current.InitiatorID, &current.ProjectID, &current.ConversationID,
+		&current.HostID, &current.ModelID, &current.WorkspaceID, &current.InstanceID, &current.Generation,
 		&current.SessionID, &current.EngineVersion, &current.ProfileVersion, &current.CheckpointThrough, &current.CheckpointDigest,
 		&authKind, &tokenID, &authScopes, &installationID)
 	if errors.Is(err, pgx.ErrNoRows) {

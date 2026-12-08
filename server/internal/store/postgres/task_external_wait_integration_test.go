@@ -24,6 +24,27 @@ type taskExternalWaitFixture struct {
 	requirement string
 }
 
+type taskWaitEventGateAuthorizer struct {
+	delegate   app.TaskWaitEventIngressAuthorizer
+	authorized chan struct{}
+	proceed    chan struct{}
+	once       sync.Once
+}
+
+func (authorizer *taskWaitEventGateAuthorizer) AuthorizeTaskWaitEvent(ctx context.Context, request app.TaskWaitEventIngressRequest) (int64, error) {
+	version, err := authorizer.delegate.AuthorizeTaskWaitEvent(ctx, request)
+	if err != nil {
+		return 0, err
+	}
+	close(authorizer.authorized)
+	<-authorizer.proceed
+	return version, nil
+}
+
+func (authorizer *taskWaitEventGateAuthorizer) release() {
+	authorizer.once.Do(func() { close(authorizer.proceed) })
+}
+
 func newTaskExternalWaitFixture(t *testing.T) taskExternalWaitFixture {
 	t.Helper()
 	f := createS03RunningAgentTaskForRequest(t, newRouteActionsTestFixture(t), "task-wait-request", false,
@@ -465,6 +486,145 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='consumed'`, wai
 	wrongCheckpoint.CheckpointDigest[0] ^= 0xff
 	if _, _, err := f.store.ConsumeTaskWait(f.ctx, wrongCheckpoint); domain.CodeOf(err) != domain.CodeConflict {
 		t.Fatalf("wait consumed with a changed checkpoint fence: %v", err)
+	}
+}
+
+func TestPostgresTaskWaitEventReceivedWhilePreparedBecomesReadyOnCommit(t *testing.T) {
+	f := newTaskExternalWaitFixture(t)
+	wait, err := f.store.RegisterTaskWait(f.ctx, f.registration(t, mustID(t, domain.NewOperationID), time.Now().Add(time.Hour)))
+	if err != nil || wait.State != task.WaitStatePrepared {
+		t.Fatalf("register prepared wait: wait=%+v err=%v", wait, err)
+	}
+	const sourceID = "app_test_source"
+	if _, err := f.store.pool.Exec(f.ctx, `INSERT INTO task_wait_event_sources
+(owner_id,source_kind,source_id,authorization_version,enabled) VALUES ($1,'app',$2,1,true)`, wait.OwnerID, sourceID); err != nil {
+		t.Fatalf("authorize app wait source: %v", err)
+	}
+	ingress, err := app.NewTaskWaitEventIngress(f.store, f.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := app.TaskWaitEventIngressRequest{
+		TaskID: wait.TaskID, OwnerID: wait.OwnerID, TaskRevision: wait.TaskRevision, WaitSequence: wait.WaitSequence,
+		EventID: mustID(t, domain.NewOperationID), EventType: "workspace_changed",
+		SourceKind: task.TaskWaitEventSourceApp, SourceID: sourceID, SourceAuthorizationVersion: 1,
+	}
+	accepted, err := ingress.Record(f.ctx, request)
+	if err != nil || !accepted {
+		t.Fatalf("record event for prepared wait: accepted=%t err=%v", accepted, err)
+	}
+	prepared, _, found, err := f.store.GetTaskWaitByCall(f.ctx, wait.TaskID, wait.OwnerID, wait.TaskRevision, wait.CallID)
+	if err != nil || !found || prepared.State != task.WaitStatePrepared {
+		t.Fatalf("event changed uncommitted wait state: wait=%+v found=%t err=%v", prepared, found, err)
+	}
+	commitTaskExternalWait(t, f, wait)
+	activated, observed, found, err := f.store.GetTaskWaitByCall(f.ctx, wait.TaskID, wait.OwnerID, wait.TaskRevision, wait.CallID)
+	if err != nil || !found || activated.State != task.WaitStateReady || len(observed) != 1 || observed[0] != request.EventType {
+		t.Fatalf("committed prepared wait did not activate with its event: wait=%+v observed=%v found=%t err=%v", activated, observed, found, err)
+	}
+	accepted, err = ingress.Record(f.ctx, request)
+	if err != nil || !accepted {
+		t.Fatalf("replay prepared wait event: accepted=%t err=%v", accepted, err)
+	}
+	var eventCount int
+	if err := f.store.pool.QueryRow(f.ctx, `SELECT count(*) FROM task_external_wait_events WHERE task_id=$1 AND event_id=$2`,
+		wait.TaskID, request.EventID).Scan(&eventCount); err != nil || eventCount != 1 {
+		t.Fatalf("prepared wait event rows = %d, err=%v", eventCount, err)
+	}
+}
+
+func TestPostgresTaskWaitEventIngressRechecksFencesAfterAuthorization(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*testing.T, taskExternalWaitFixture, task.TaskWait)
+	}{
+		{name: "task_cancelled", mutate: func(t *testing.T, f taskExternalWaitFixture, wait task.TaskWait) {
+			if _, err := f.store.pool.Exec(f.ctx, `UPDATE tasks SET status='cancelled',waiting_reason='',lease_owner='',
+lease_expires_at=NULL,finished_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1`, wait.TaskID); err != nil {
+				t.Fatalf("cancel Task after pre-authorization: %v", err)
+			}
+		}},
+		{name: "task_revision_changed", mutate: func(t *testing.T, f taskExternalWaitFixture, wait task.TaskWait) {
+			if _, err := f.store.pool.Exec(f.ctx, `UPDATE tasks SET desired_revision=desired_revision+1 WHERE id=$1`, wait.TaskID); err != nil {
+				t.Fatalf("change Task revision after pre-authorization: %v", err)
+			}
+		}},
+		{name: "task_authorization_changed", mutate: func(t *testing.T, f taskExternalWaitFixture, wait task.TaskWait) {
+			if _, err := f.store.pool.Exec(f.ctx, `UPDATE tasks SET auth_version=auth_version+1 WHERE id=$1`, wait.TaskID); err != nil {
+				t.Fatalf("change Task authorization after pre-authorization: %v", err)
+			}
+		}},
+		{name: "source_authorization_revoked", mutate: func(t *testing.T, f taskExternalWaitFixture, wait task.TaskWait) {
+			if _, err := f.store.pool.Exec(f.ctx, `UPDATE task_wait_event_sources SET authorization_version=authorization_version+1,enabled=false
+WHERE owner_id=$1 AND source_kind='app' AND source_id='om03_test_source'`, wait.OwnerID); err != nil {
+				t.Fatalf("revoke source after pre-authorization: %v", err)
+			}
+		}},
+		{name: "wait_expired", mutate: func(t *testing.T, f taskExternalWaitFixture, wait task.TaskWait) {
+			if _, err := f.store.pool.Exec(f.ctx, `UPDATE task_external_waits SET created_at=clock_timestamp()-interval '2 minutes',
+expires_at=clock_timestamp()-interval '1 second',updated_at=clock_timestamp()
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, wait.TaskID, wait.TaskRevision, wait.WaitSequence); err != nil {
+				t.Fatalf("expire wait after pre-authorization: %v", err)
+			}
+		}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := newTaskExternalWaitFixture(t)
+			wait, err := f.store.RegisterTaskWait(f.ctx, f.registration(t, mustID(t, domain.NewOperationID), time.Now().Add(time.Hour)))
+			if err != nil {
+				t.Fatalf("register wait: %v", err)
+			}
+			commitTaskExternalWait(t, f, wait)
+			const sourceID = "om03_test_source"
+			if _, err := f.store.pool.Exec(f.ctx, `INSERT INTO task_wait_event_sources
+(owner_id,source_kind,source_id,authorization_version,enabled) VALUES ($1,'app',$2,1,true)`, wait.OwnerID, sourceID); err != nil {
+				t.Fatalf("authorize app wait source: %v", err)
+			}
+			request := app.TaskWaitEventIngressRequest{
+				TaskID: wait.TaskID, OwnerID: wait.OwnerID, TaskRevision: wait.TaskRevision, WaitSequence: wait.WaitSequence,
+				EventID: mustID(t, domain.NewOperationID), EventType: "workspace_changed",
+				SourceKind: task.TaskWaitEventSourceApp, SourceID: sourceID, SourceAuthorizationVersion: 1,
+			}
+			authorizer := &taskWaitEventGateAuthorizer{
+				delegate: f.store, authorized: make(chan struct{}), proceed: make(chan struct{}),
+			}
+			defer authorizer.release()
+			ingress, err := app.NewTaskWaitEventIngress(authorizer, f.store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				accepted bool
+				err      error
+			}
+			resultCh := make(chan result, 1)
+			go func() {
+				accepted, err := ingress.Record(f.ctx, request)
+				resultCh <- result{accepted: accepted, err: err}
+			}()
+			select {
+			case <-authorizer.authorized:
+			case <-time.After(5 * time.Second):
+				t.Fatal("event authorization did not reach the pre-write barrier")
+			}
+			test.mutate(t, f, wait)
+			authorizer.release()
+			select {
+			case got := <-resultCh:
+				if got.err != nil || got.accepted {
+					t.Fatalf("event crossed a stale authorization or wait fence: accepted=%t err=%v", got.accepted, got.err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("event ingress did not finish after releasing the pre-write barrier")
+			}
+			var eventCount int
+			if err := f.store.pool.QueryRow(f.ctx, `SELECT count(*) FROM task_external_wait_events WHERE task_id=$1 AND event_id=$2`,
+				wait.TaskID, request.EventID).Scan(&eventCount); err != nil || eventCount != 0 {
+				t.Fatalf("stale wait event rows = %d, err=%v", eventCount, err)
+			}
+		})
 	}
 }
 

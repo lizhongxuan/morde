@@ -77,6 +77,10 @@ type Trigger struct {
 	Instruction          string
 	AllowedTools         []string
 	ResourceIDs          []string
+	// AuthorizationTokenID is the owner session credential that last authorized
+	// this trigger. It is persisted for background Task creation and is never
+	// returned by the management API.
+	AuthorizationTokenID string `json:"-"`
 	Enabled              bool
 	Revision             int64
 	SecretVersion        int64
@@ -93,7 +97,8 @@ func (value Trigger) Normalize() (Trigger, error) {
 	deleted := value.DeletedAt != nil
 	protocolValid := value.Protocol.Valid() || value.Protocol == EventTriggerProtocolUnconfigured &&
 		!value.Enabled && !value.HasSecret && value.SecretVersion == 0
-	if !ValidID(string(value.ID)) || !domain.ValidUserID(value.OwnerID) || len(value.Name) == 0 || len(value.Name) > 80 ||
+	if !ValidID(string(value.ID)) || !domain.ValidUserID(value.OwnerID) ||
+		(value.AuthorizationTokenID != "" && !domain.ValidTokenID(value.AuthorizationTokenID)) || len(value.Name) == 0 || len(value.Name) > 80 ||
 		strings.IndexFunc(value.Name, unicode.IsControl) >= 0 || !domain.ValidConversationID(value.TargetConversationID) || value.Revision < 1 ||
 		!protocolValid ||
 		(deleted && (value.Enabled || value.SecretVersion != 0 || value.HasSecret)) ||

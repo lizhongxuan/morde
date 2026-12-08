@@ -1,13 +1,16 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/conversation"
 	"morde/server/internal/domain/eventtrigger"
 	"morde/server/internal/domain/task"
 )
@@ -232,6 +235,48 @@ func TestEventTriggerDeliveryDispatcherMakesStaleWaitVisible(t *testing.T) {
 	}
 }
 
+func TestEventTriggerDeliveryDispatcherReconcilesOnlyExactPersistedTaskSource(t *testing.T) {
+	payload := []byte(`{"event_type":"build.completed","build_id":"build-19"}`)
+	record := dispatchableEventTriggerDelivery(payload)
+	triggerReader := &deliveryDispatchTriggerReaderStub{record: dispatchTriggerRecord()}
+	sourceReader := &deliveryDispatchTaskSourceReaderStub{
+		deliveryDispatchTriggerReaderStub: triggerReader,
+		found:                             true,
+		source: TaskSubmissionSource{
+			OwnerID: record.Delivery.OwnerID, Kind: EventTriggerTaskSubmissionSource,
+			SourceID: string(record.Delivery.TriggerID), ReceiptID: record.Delivery.ReceiptID,
+			SourceRevision: record.Delivery.TriggerRevision, SecretVersion: record.Delivery.SecretVersion,
+			Protocol: record.Delivery.Protocol, EventType: record.Delivery.EventType,
+			PayloadSHA256:        append([]byte(nil), record.Delivery.PayloadSHA256...),
+			TargetConversationID: "c1234567", TargetModelID: "model-test",
+		},
+		submission: TaskSubmissionResult{
+			Task:    task.Task{ID: "q1234567", OwnerID: record.Delivery.OwnerID, ConversationID: "c1234567", ModelID: "model-test"},
+			Message: conversation.Message{ID: "m1234567", OwnerID: record.Delivery.OwnerID, ConversationID: "c1234567", TaskID: "q1234567"},
+		},
+	}
+	dispatcher := newTestEventTriggerDeliveryDispatcher(t, sourceReader, &deliveryDispatchAuthorizerStub{}, &deliveryDispatchWaitStoreStub{})
+	if err := dispatcher.Dispatch(context.Background(), record, payload); err != nil {
+		t.Fatal(err)
+	}
+	if sourceReader.ownerID != record.Delivery.OwnerID || sourceReader.sourceID != string(record.Delivery.TriggerID) ||
+		sourceReader.receiptID != record.Delivery.ReceiptID || triggerReader.triggerID != "" {
+		t.Fatalf("source reconciliation identity=%q/%q/%q; current-trigger read=%q", sourceReader.ownerID,
+			sourceReader.sourceID, sourceReader.receiptID, triggerReader.triggerID)
+	}
+
+	sourceReader.source.PayloadSHA256 = []byte("wrong")
+	if err := dispatcher.Dispatch(context.Background(), record, payload); dispatchErrorCode(err) != "source_identity_conflict" {
+		t.Fatalf("mismatched persisted source error = %v, code %q", err, dispatchErrorCode(err))
+	}
+
+	sourceReader.found = false
+	triggerReader.record.Config.Action = eventtrigger.ActionCreateTask
+	if err := dispatcher.Dispatch(context.Background(), record, payload); dispatchErrorCode(err) != "action_not_supported" {
+		t.Fatalf("create_task without source record error = %v, code %q", err, dispatchErrorCode(err))
+	}
+}
+
 func TestEventTriggerDeliveryDispatcherRejectsPayloadHashAndDuplicateJSON(t *testing.T) {
 	validPayload := []byte(`{"event_type":"build.completed","task_id":"q1234567","task_revision":4,"wait_sequence":2}`)
 	triggers := &deliveryDispatchTriggerReaderStub{record: dispatchTriggerRecord()}
@@ -245,6 +290,71 @@ func TestEventTriggerDeliveryDispatcherRejectsPayloadHashAndDuplicateJSON(t *tes
 	}
 	if _, err := parseEventTriggerWaitTarget([]byte(`{"event_type":"build.completed","task_id":"q1234567","task_revision":4,"wait_sequence":0}`)); err == nil {
 		t.Fatal("zero wait sequence was accepted")
+	}
+}
+
+func TestEventTriggerDeliveryDispatcherSubmitsCreateTaskWithStableReceipt(t *testing.T) {
+	payload := []byte(`{"event_type":"build.completed","summary":"deploy finished"}`)
+	trigger := dispatchTriggerRecord()
+	trigger.Config.Action = eventtrigger.ActionCreateTask
+	triggers := &deliveryDispatchTriggerReaderStub{record: trigger}
+	dispatcher := newTestEventTriggerDeliveryDispatcher(t, triggers, &deliveryDispatchAuthorizerStub{}, &deliveryDispatchWaitStoreStub{})
+	submitter := &deliveryDispatchTaskSubmitterStub{}
+	if err := dispatcher.SetTaskSubmitter(submitter); err != nil {
+		t.Fatal(err)
+	}
+	record := dispatchableEventTriggerDelivery(payload)
+	if err := dispatcher.Dispatch(context.Background(), record, payload); err != nil {
+		t.Fatal(err)
+	}
+	if submitter.calls != 1 || submitter.trigger.ID != record.Delivery.TriggerID || submitter.delivery.ReceiptID != record.Delivery.ReceiptID ||
+		!bytes.Equal(submitter.payload, payload) {
+		t.Fatalf("Task submitter call = %#v", submitter)
+	}
+}
+
+func TestEventTriggerDeliveryDispatcherTreatsUnsupportedTaskRuntimeAsPermanent(t *testing.T) {
+	payload := []byte(`{"event_type":"build.completed","summary":"deploy finished"}`)
+	trigger := dispatchTriggerRecord()
+	trigger.Config.Action = eventtrigger.ActionCreateTask
+	triggers := &deliveryDispatchTriggerReaderStub{record: trigger}
+	dispatcher := newTestEventTriggerDeliveryDispatcher(t, triggers, &deliveryDispatchAuthorizerStub{}, &deliveryDispatchWaitStoreStub{})
+	if err := dispatcher.SetTaskSubmitter(&deliveryDispatchTaskSubmitterStub{
+		err: domain.NewError(domain.CodeUnsupported, "task runtime is unavailable"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.Dispatch(context.Background(), dispatchableEventTriggerDelivery(payload), payload); dispatchErrorCode(err) != "action_not_supported" {
+		t.Fatalf("unsupported Task runtime error = %v, code %q", err, dispatchErrorCode(err))
+	}
+}
+
+func TestEventTriggerDeliveryDispatcherPostsOnlyOnceWithoutTask(t *testing.T) {
+	payload := []byte(`{"event_type":"build.completed","summary":"deploy finished"}`)
+	trigger := dispatchTriggerRecord()
+	trigger.Config.Action = eventtrigger.ActionPostOnly
+	triggers := &deliveryDispatchTriggerReaderStub{record: trigger}
+	dispatcher := newTestEventTriggerDeliveryDispatcher(t, triggers, &deliveryDispatchAuthorizerStub{}, &deliveryDispatchWaitStoreStub{})
+	writer := &deliveryDispatchPostOnlyWriterStub{}
+	if err := dispatcher.SetPostOnlyWriter(writer); err != nil {
+		t.Fatal(err)
+	}
+	record := dispatchableEventTriggerDelivery(payload)
+	if err := dispatcher.Dispatch(context.Background(), record, payload); err != nil {
+		t.Fatal(err)
+	}
+	if writer.calls != 1 || !strings.Contains(writer.content, "仅记录，不启动任务") || !strings.Contains(writer.content, "deploy finished") ||
+		!strings.Contains(writer.content, "untrusted_event_payload") || writer.delivery.ReceiptID != record.Delivery.ReceiptID {
+		t.Fatalf("post_only writer call = %#v", writer)
+	}
+	replay := record
+	replay.ResultMessageID = "m1234567"
+	triggers.triggerID = ""
+	if err := dispatcher.Dispatch(context.Background(), replay, []byte("payload is not needed for receipt reconciliation")); err != nil {
+		t.Fatalf("post_only replay error = %v", err)
+	}
+	if writer.calls != 1 || triggers.triggerID != "" {
+		t.Fatalf("post_only replay repeated a side effect or reloaded trigger: calls=%d trigger=%q", writer.calls, triggers.triggerID)
 	}
 }
 
@@ -298,6 +408,51 @@ type deliveryDispatchTriggerReaderStub struct {
 	ownerID   string
 	triggerID string
 	err       error
+}
+
+type deliveryDispatchTaskSubmitterStub struct {
+	calls    int
+	trigger  eventtrigger.Trigger
+	delivery eventtrigger.Delivery
+	payload  []byte
+	err      error
+}
+
+func (stub *deliveryDispatchTaskSubmitterStub) SubmitEventTriggerTask(_ context.Context, trigger eventtrigger.Trigger,
+	delivery eventtrigger.Delivery, payload []byte) (TaskSubmissionResult, error) {
+	stub.calls++
+	stub.trigger, stub.delivery, stub.payload = trigger, delivery, append([]byte(nil), payload...)
+	return TaskSubmissionResult{}, stub.err
+}
+
+type deliveryDispatchPostOnlyWriterStub struct {
+	calls    int
+	delivery eventtrigger.Delivery
+	content  string
+}
+
+func (stub *deliveryDispatchPostOnlyWriterStub) PostOnly(_ context.Context, _ eventtrigger.Trigger,
+	delivery eventtrigger.Delivery, content string) error {
+	stub.calls++
+	stub.delivery, stub.content = delivery, content
+	return nil
+}
+
+type deliveryDispatchTaskSourceReaderStub struct {
+	*deliveryDispatchTriggerReaderStub
+	source     TaskSubmissionSource
+	submission TaskSubmissionResult
+	found      bool
+	sourceID   string
+	receiptID  string
+}
+
+func (stub *deliveryDispatchTaskSourceReaderStub) GetTaskSubmissionSource(_ context.Context, ownerID, sourceID, receiptID string) (
+	TaskSubmissionSource, TaskSubmissionResult, bool, error) {
+	stub.ownerID = ownerID
+	stub.sourceID = sourceID
+	stub.receiptID = receiptID
+	return stub.source, stub.submission, stub.found, nil
 }
 
 func (stub *deliveryDispatchTriggerReaderStub) GetEventTrigger(_ context.Context, ownerID, triggerID string) (EventTriggerRecord, error) {

@@ -98,7 +98,9 @@ func TestNestedCancellationFencesAdmissionAndFinalDispatch(t *testing.T) {
 	}
 	workerFence := s03ChildToolFence(fixture, worker, 0)
 	callID := app.AgentSessionToolCallID(fixture.task.ID, worker.SessionID, "prepared_read")
-	call := app.ModelToolCall{CallID: callID, Name: "workspace_read", Arguments: `{"path":"report.md"}`, TaskFence: &workerFence}
+	readClaims := []app.AgentToolResourceClaim{}
+	call := app.ModelToolCall{CallID: callID, Name: "workspace_read", Arguments: `{"path":"report.md"}`,
+		ResourceClaims: &readClaims, TaskFence: &workerFence}
 	admitted, err := fixture.route.store.AdmitAgentToolCall(ctx, call, false)
 	if err != nil || admitted.Status != app.AgentToolCallAdmitted {
 		t.Fatalf("admit tool before cancellation: admission=%+v err=%v", admitted, err)
@@ -146,8 +148,9 @@ func TestNestedCancellationFencesAdmissionAndFinalDispatch(t *testing.T) {
 		t.Fatalf("cancelled delegated call recovered with different arguments: %v", err)
 	}
 	siblingFence := s03ChildToolFence(fixture, sibling, 0)
+	siblingReadClaims := []app.AgentToolResourceClaim{}
 	siblingCall := app.ModelToolCall{CallID: app.AgentSessionToolCallID(fixture.task.ID, sibling.SessionID, "independent_read"),
-		Name: "workspace_read", Arguments: `{"path":"other.md"}`, TaskFence: &siblingFence}
+		Name: "workspace_read", Arguments: `{"path":"other.md"}`, ResourceClaims: &siblingReadClaims, TaskFence: &siblingFence}
 	if admission, err := fixture.route.store.AdmitAgentToolCall(ctx, siblingCall, false); err != nil || admission.Status != app.AgentToolCallAdmitted {
 		t.Fatalf("sibling was affected by cancellation: admission=%+v err=%v", admission, err)
 	}
@@ -194,7 +197,9 @@ func TestNestedCancellationRacesFinalDispatch(t *testing.T) {
 		worker := create(coordinator.SessionID, fmt.Sprintf("race_worker_%d", index), false)
 		workerFence := s03ChildToolFence(fixture, worker, 0)
 		callID := app.AgentSessionToolCallID(fixture.task.ID, worker.SessionID, fmt.Sprintf("race_call_%d", index))
-		call := app.ModelToolCall{CallID: callID, Name: "workspace_read", Arguments: `{"path":"report.md"}`, TaskFence: &workerFence}
+		readClaims := []app.AgentToolResourceClaim{}
+		call := app.ModelToolCall{CallID: callID, Name: "workspace_read", Arguments: `{"path":"report.md"}`,
+			ResourceClaims: &readClaims, TaskFence: &workerFence}
 		if admission, err := fixture.route.store.AdmitAgentToolCall(ctx, call, false); err != nil || admission.Status != app.AgentToolCallAdmitted {
 			t.Fatalf("admit race operation: admission=%+v err=%v", admission, err)
 		}

@@ -156,6 +156,9 @@ type AgentToolCallAdmissionStatus string
 const (
 	AgentToolCallAdmitted   AgentToolCallAdmissionStatus = "admitted"
 	AgentToolCallSuperseded AgentToolCallAdmissionStatus = "superseded"
+	// AgentToolCallQueued means the durable operation is waiting for an
+	// overlapping write claim; the caller may retry admission with the same ID.
+	AgentToolCallQueued AgentToolCallAdmissionStatus = "queued"
 	// AgentToolCallBaselineUnverifiable is terminal for a legacy child Agent
 	// whose root checkpoint baseline predates durable fence evidence. The caller
 	// must settle that child as failed instead of restarting it against an
@@ -280,6 +283,15 @@ func (b *CloudDSHToolBroker) AdmitToolCall(ctx context.Context, claimed task.Tas
 	if b == nil || b.admissionStore == nil {
 		return AgentToolCallAdmission{}, domain.NewError(domain.CodeInvalidState, "task tool-call admission storage is unavailable")
 	}
+	if call.ResourceClaims == nil || *call.ResourceClaims == nil {
+		claims := []AgentToolResourceClaim{{Kind: "task", ResourceID: claimed.ID}}
+		call.ResourceClaims = &claims
+	}
+	claims, err := CanonicalAgentToolResourceClaims(claimed.ID, *call.ResourceClaims)
+	if err != nil {
+		return AgentToolCallAdmission{}, err
+	}
+	call.ResourceClaims = &claims
 	return b.admissionStore.AdmitAgentToolCall(ctx, call, recovering)
 }
 
@@ -735,10 +747,42 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		}
 		seen[definition.Name] = struct{}{}
 	}
-	if goalFollowupReadOnly {
+	if !goalFollowupReadOnly {
+		definitions = append(definitions, CloudDSHAskUserToolDefinition())
+	}
+	definitions, err = b.applyTaskSubmissionSourceToolCeiling(ctx, claimed, definitions)
+	if err != nil {
+		return nil, err
+	}
+	return definitions, nil
+}
+
+func (b *CloudDSHToolBroker) applyTaskSubmissionSourceToolCeiling(ctx context.Context, claimed task.Task,
+	definitions []AgentToolDefinition) ([]AgentToolDefinition, error) {
+	if b == nil || b.store == nil {
+		return nil, domain.NewError(domain.CodeInvalidState, "Task source authorization storage is unavailable")
+	}
+	reader, ok := b.store.(TaskSubmissionSourceTaskReader)
+	if !ok {
 		return definitions, nil
 	}
-	return append(definitions, CloudDSHAskUserToolDefinition()), nil
+	source, found, err := reader.GetTaskSubmissionSourceByTask(ctx, claimed.OwnerID, claimed.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return definitions, nil
+	}
+	if err := source.ValidateStored(claimed); err != nil {
+		return nil, domain.NewError(domain.CodeInvalidState, "Task source authorization record is invalid")
+	}
+	filtered := make([]AgentToolDefinition, 0, len(definitions))
+	for _, definition := range definitions {
+		if source.AllowsToolDefinition(claimed, definition.Name) {
+			filtered = append(filtered, definition)
+		}
+	}
+	return filtered, nil
 }
 
 // harnessBindingResolver is the optional store capability S01 added: the

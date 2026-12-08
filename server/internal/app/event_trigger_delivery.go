@@ -47,8 +47,23 @@ func (policy EventTriggerDeliveryPolicy) Validate() error {
 }
 
 type EventTriggerDeliveryRecord struct {
-	Delivery      eventtrigger.Delivery
-	PayloadCipher []byte
+	Delivery        eventtrigger.Delivery
+	PayloadCipher   []byte
+	ResultMessageID string
+}
+
+type EventTriggerPostOnlyParams struct {
+	Trigger  eventtrigger.Trigger
+	Delivery eventtrigger.Delivery
+	Content  string
+}
+
+type EventTriggerPostOnlyStore interface {
+	CommitEventTriggerPostOnly(context.Context, EventTriggerPostOnlyParams) (string, error)
+}
+
+type EventTriggerDeliveryPostOnlyWriter interface {
+	PostOnly(context.Context, eventtrigger.Trigger, eventtrigger.Delivery, string) error
 }
 
 // EventTriggerDeliveryView is the owner-visible delivery receipt. It excludes
@@ -117,6 +132,23 @@ type EventTriggerDeliveryService struct {
 	sealer *Sealer
 	policy EventTriggerDeliveryPolicy
 	now    func() time.Time
+}
+
+func (s *EventTriggerDeliveryService) PostOnly(ctx context.Context, trigger eventtrigger.Trigger,
+	delivery eventtrigger.Delivery, content string) error {
+	if s == nil || s.store == nil {
+		return domain.NewError(domain.CodeUnsupported, "event trigger post_only is unavailable")
+	}
+	store, ok := s.store.(EventTriggerPostOnlyStore)
+	if !ok {
+		return domain.NewError(domain.CodeUnsupported, "event trigger post_only storage is unavailable")
+	}
+	if _, err := store.CommitEventTriggerPostOnly(ctx, EventTriggerPostOnlyParams{
+		Trigger: trigger, Delivery: delivery, Content: content,
+	}); err != nil {
+		return err
+	}
+	return nil
 }
 
 func NewEventTriggerDeliveryService(store EventTriggerDeliveryStore, sealer *Sealer, policy EventTriggerDeliveryPolicy) (*EventTriggerDeliveryService, error) {

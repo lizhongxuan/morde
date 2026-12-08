@@ -753,6 +753,12 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("initialize event trigger delivery dispatcher: %w", err)
 	}
+	if err := eventTriggerDeliveryDispatcher.SetTaskSubmitter(tasks); err != nil {
+		return fmt.Errorf("configure event trigger Task submission: %w", err)
+	}
+	if err := eventTriggerDeliveryDispatcher.SetPostOnlyWriter(eventTriggerDeliveries); err != nil {
+		return fmt.Errorf("configure event trigger post_only delivery: %w", err)
+	}
 	conversations, err := app.NewConversationService(store, credentials)
 	if err != nil {
 		return fmt.Errorf("initialize conversation service: %w", err)

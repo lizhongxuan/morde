@@ -61,6 +61,7 @@ type SubmitTaskCommand struct {
 	BatchItems         []BatchItemInput
 	MCPConnectorIDs    []string
 	IdempotencyKey     string
+	eventTriggerSource *TaskSubmissionSource
 }
 
 type BatchItemInput struct {
@@ -414,7 +415,7 @@ func (s *TaskService) Submit(ctx context.Context, principal identity.Principal, 
 	if err != nil {
 		return TaskSubmissionResult{}, fmt.Errorf("encode initial task event: %w", err)
 	}
-	result, err := s.store.SubmitTask(ctx, TaskSubmission{
+	submission := TaskSubmission{
 		Conversation: newConversation,
 		Task: task.Task{
 			ID: taskID, OwnerID: principal.UserID, InitiatorID: principal.UserID, ConversationID: conversationID,
@@ -438,7 +439,25 @@ func (s *TaskService) Submit(ctx context.Context, principal identity.Principal, 
 			OwnerID: principal.UserID, Operation: "task.submit", Key: command.IdempotencyKey,
 			RequestHash: requestHash, ResourceID: taskID, RelatedID: messageID,
 		},
-	})
+	}
+	if command.eventTriggerSource != nil {
+		source := *command.eventTriggerSource
+		source.TargetConversationID, source.TargetHostID, source.TargetModelID = conversationID, command.HostID, command.ModelID
+		source.PermissionSHA256, err = taskSubmissionSourcePermissionSHA256(source)
+		if err != nil {
+			return TaskSubmissionResult{}, err
+		}
+		source.RequestSHA256, err = source.CanonicalRequestSHA256(submission)
+		if err != nil {
+			return TaskSubmissionResult{}, err
+		}
+		submission.Source = &source
+		submission.Idempotency = IdempotencyRecord{
+			OwnerID: source.OwnerID, Operation: "task.submit", Key: source.IdempotencyKey(),
+			RequestHash: append([]byte(nil), source.RequestSHA256...), ResourceID: taskID, RelatedID: messageID,
+		}
+	}
+	result, err := s.store.SubmitTask(ctx, submission)
 	if err != nil {
 		return TaskSubmissionResult{}, err
 	}

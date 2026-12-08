@@ -195,11 +195,14 @@ func (worker *EventTriggerDeliveryWorker) processClaim(ctx context.Context, clai
 	if err != nil {
 		worker.logger.Warn("webhook delivery payload could not be opened", zap.String("job", "event_trigger_delivery"),
 			zap.String("receipt_id", claim.Delivery.ReceiptID), zap.String("error_type", fmt.Sprintf("%T", err)))
-		return worker.completeWithContext(ctx, claim, eventtrigger.DeliveryFailed, "payload_unavailable", nil)
+		return worker.dispatchPayload(ctx, claim, nil)
 	}
 	defer clear(payload)
+	return worker.dispatchPayload(ctx, claim, payload)
+}
 
-	err = worker.dispatcher.Dispatch(ctx, claim, payload)
+func (worker *EventTriggerDeliveryWorker) dispatchPayload(ctx context.Context, claim app.EventTriggerDeliveryRecord, payload []byte) error {
+	err := worker.dispatcher.Dispatch(ctx, claim, payload)
 	if err == nil {
 		return worker.completeWithContext(ctx, claim, eventtrigger.DeliveryDispatched, "", nil)
 	}

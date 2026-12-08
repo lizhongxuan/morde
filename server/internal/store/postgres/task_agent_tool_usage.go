@@ -358,8 +358,14 @@ func transitionTaskAgentToolCallUsage(ctx context.Context, tx pgx.Tx, taskID, ow
 	if !allowed {
 		return false, domain.NewError(domain.CodeConflict, "tool-call usage state transition is invalid")
 	}
+	releaseResourceClaim := next == app.AgentToolCallUsageSettled || next == app.AgentToolCallUsageNotDispatched
 	if currentState == next || currentState == app.AgentToolCallUsageUnknown && next == app.AgentToolCallUsageDispatched ||
 		currentState == app.AgentToolCallUsageSettled && next == app.AgentToolCallUsageDispatched {
+		if releaseResourceClaim {
+			if err := releaseTaskAgentToolResourceClaim(ctx, tx, taskID, ownerID, operationKey); err != nil {
+				return false, err
+			}
+		}
 		return false, nil
 	}
 	if next == app.AgentToolCallUsageNotDispatched &&
@@ -376,7 +382,20 @@ WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3`, taskID, ownerID, operati
 	if err != nil {
 		return false, fmt.Errorf("update Task tool-call usage state: %w", err)
 	}
+	if releaseResourceClaim {
+		if err := releaseTaskAgentToolResourceClaim(ctx, tx, taskID, ownerID, operationKey); err != nil {
+			return false, err
+		}
+	}
 	return true, nil
+}
+
+func releaseTaskAgentToolResourceClaim(ctx context.Context, tx pgx.Tx, taskID, ownerID, operationKey string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM task_agent_tool_resource_claims
+WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3`, taskID, ownerID, operationKey); err != nil {
+		return fmt.Errorf("release Task tool resource claim: %w", err)
+	}
+	return nil
 }
 
 func validTaskToolUsageState(value app.AgentToolCallUsageState) bool {

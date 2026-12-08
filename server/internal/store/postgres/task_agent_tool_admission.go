@@ -53,6 +53,33 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 		if err := lockActiveAgentLease(ctx, tx, fence); err != nil {
 			return err
 		}
+		if err := discardStaleTaskAgentToolResourceWaiters(ctx, tx, value); err != nil {
+			return err
+		}
+		sourceRecord, hasTaskSource, err := loadTaskSubmissionSourceByTask(ctx, tx, value.OwnerID, value.TaskID)
+		if err != nil {
+			return err
+		}
+		if hasTaskSource {
+			sourceTask := task.Task{ID: value.TaskID, OwnerID: value.OwnerID, InitiatorID: current.InitiatorID,
+				ProjectID: current.ProjectID, ConversationID: current.ConversationID, HostID: current.HostID,
+				ModelID: current.ModelID, WorkspaceID: current.WorkspaceID}
+			if err := sourceRecord.Source.AuthorizeToolCall(sourceTask, call); err != nil {
+				return err
+			}
+			if err := lockActiveTaskSubmissionSourceForToolCall(ctx, tx, sourceRecord.Source); err != nil {
+				if !recovering {
+					return err
+				}
+				reconcilesExistingCall, checkErr := taskSubmissionSourceCallWasDispatched(ctx, tx, call, operationKey)
+				if checkErr != nil {
+					return checkErr
+				}
+				if !reconcilesExistingCall {
+					return err
+				}
+			}
+		}
 		if value.AgentSessionID != rootSessionID {
 			if err := lockAgentChildSessionActor(ctx, tx, fence, value.AgentSessionID); err != nil {
 				return err
@@ -124,7 +151,11 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 			if err := reserveTaskAgentToolCallUsage(ctx, tx, call, operationKey); err != nil {
 				return err
 			}
-			admission = app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}
+			admitted, err := acquireTaskAgentToolResourceClaims(ctx, tx, call, operationKey)
+			if err != nil {
+				return err
+			}
+			admission = agentToolResourceClaimAdmission(admitted)
 			return nil
 		}
 
@@ -140,7 +171,11 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 			if err := reserveTaskAgentToolCallUsage(ctx, tx, call, operationKey); err != nil {
 				return err
 			}
-			admission = app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}
+			admitted, err := acquireTaskAgentToolResourceClaims(ctx, tx, call, operationKey)
+			if err != nil {
+				return err
+			}
+			admission = agentToolResourceClaimAdmission(admitted)
 			return nil
 		}
 		if value.AgentSessionID != rootSessionID && !rootBaselineKnown && len(applied) != 0 {
@@ -175,6 +210,276 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 		return nil
 	})
 	return admission, err
+}
+
+type taskAgentToolResourceClaimRow struct {
+	OperationKey  string
+	RequestDigest []byte
+	TaskRevision  int64
+	SessionID     string
+	InstanceID    string
+	Generation    int64
+	LeaseVersion  int64
+	State         string
+	UsageState    string
+	Claims        []app.AgentToolResourceClaim
+	WaitOrder     int64
+}
+
+func agentToolResourceClaimAdmission(admitted bool) app.AgentToolCallAdmission {
+	if admitted {
+		return app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}
+	}
+	return app.AgentToolCallAdmission{Status: app.AgentToolCallQueued,
+		Reason: "This tool call is queued behind an operation using the same resource."}
+}
+
+// discardStaleTaskAgentToolResourceWaiters removes only queued calls that are
+// still provably reserved and belong to an obsolete Worker fence. A waiter has
+// never been dispatched; active claims remain until receipt-based reconciliation.
+func discardStaleTaskAgentToolResourceWaiters(ctx context.Context, tx pgx.Tx, value app.ModelTaskFence) error {
+	rows, err := tx.Query(ctx, `SELECT c.operation_key FROM task_agent_tool_resource_claims c
+JOIN task_agent_tool_call_usage u ON u.task_id=c.task_id AND u.owner_id=c.owner_id AND u.operation_key=c.operation_key
+WHERE c.task_id=$1 AND c.owner_id=$2 AND c.state='waiting' AND u.state='reserved'
+  AND (c.agent_instance_id<>$3 OR c.agent_generation<>$4 OR c.lease_version<>$5)
+ORDER BY c.wait_order FOR UPDATE OF c,u`, value.TaskID, value.OwnerID, value.AgentInstanceID,
+		value.AgentGeneration, value.LeaseVersion)
+	if err != nil {
+		return fmt.Errorf("find stale Task tool resource waiters: %w", err)
+	}
+	operationKeys := make([]string, 0)
+	for rows.Next() {
+		var operationKey string
+		if err := rows.Scan(&operationKey); err != nil {
+			rows.Close()
+			return fmt.Errorf("read stale Task tool resource waiter: %w", err)
+		}
+		operationKeys = append(operationKeys, operationKey)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate stale Task tool resource waiters: %w", err)
+	}
+	rows.Close()
+	for _, operationKey := range operationKeys {
+		if _, err := transitionTaskAgentToolCallUsage(ctx, tx, value.TaskID, value.OwnerID, operationKey,
+			string(app.AgentToolCallUsageReserved), app.AgentToolCallUsageNotDispatched,
+			app.AgentToolUsageEvidenceAdmissionRejected); err != nil {
+			return fmt.Errorf("release stale queued Task tool usage: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM task_agent_tool_call_admissions
+WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3`, value.TaskID, value.OwnerID, operationKey); err != nil {
+			return fmt.Errorf("clear stale queued Task tool admission: %w", err)
+		}
+	}
+	return nil
+}
+
+// acquireTaskAgentToolResourceClaims runs after the Task row and usage row are
+// locked. The row lock serializes decisions across Portal instances; the claim
+// remains durable until a known operation outcome releases it.
+func acquireTaskAgentToolResourceClaims(ctx context.Context, tx pgx.Tx, call app.ModelToolCall, operationKey string) (bool, error) {
+	if call.TaskFence == nil {
+		return false, domain.InvalidArgument("resource_claims", "tool-call resource claim fence is missing")
+	}
+	value := *call.TaskFence
+	var requested []app.AgentToolResourceClaim
+	if call.ResourceClaims == nil || *call.ResourceClaims == nil {
+		// A missing server-derived scope is an unknown write target. Fail closed
+		// by serializing it against every operation in this Task.
+		requested = []app.AgentToolResourceClaim{{Kind: "task", ResourceID: value.TaskID}}
+	} else {
+		requested = *call.ResourceClaims
+	}
+	canonical, err := app.CanonicalAgentToolResourceClaims(value.TaskID, requested)
+	if err != nil {
+		return false, err
+	}
+	digest, err := app.AgentToolCallRequestDigest(call)
+	if err != nil {
+		return false, domain.InvalidArgument("resource_claims", "tool-call resource claim request is invalid")
+	}
+	claimsJSON, err := json.Marshal(canonical)
+	if err != nil {
+		return false, fmt.Errorf("encode Task tool resource claims: %w", err)
+	}
+	var usageState string
+	if err := tx.QueryRow(ctx, `SELECT state FROM task_agent_tool_call_usage
+WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3 FOR UPDATE`, value.TaskID, value.OwnerID, operationKey).Scan(&usageState); err != nil {
+		return false, fmt.Errorf("read Task tool usage before resource claim: %w", err)
+	}
+	if usageState == string(app.AgentToolCallUsageSettled) {
+		// A terminal receipt is reconciliation only; do not reacquire a resource
+		// while the Broker returns the already persisted result.
+		if _, err := tx.Exec(ctx, `DELETE FROM task_agent_tool_resource_claims
+WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3`, value.TaskID, value.OwnerID, operationKey); err != nil {
+			return false, fmt.Errorf("release terminal Task tool resource claim: %w", err)
+		}
+		return true, nil
+	}
+
+	rows, err := tx.Query(ctx, `SELECT c.operation_key,c.request_digest,c.task_revision,c.agent_session_id,
+c.agent_instance_id,c.agent_generation,c.lease_version,c.state,c.claims,c.wait_order,u.state
+FROM task_agent_tool_resource_claims c
+JOIN task_agent_tool_call_usage u ON u.task_id=c.task_id AND u.owner_id=c.owner_id AND u.operation_key=c.operation_key
+WHERE c.task_id=$1 AND c.owner_id=$2
+ORDER BY c.wait_order,c.operation_key FOR UPDATE OF c,u`, value.TaskID, value.OwnerID)
+	if err != nil {
+		return false, fmt.Errorf("lock Task tool resource claims: %w", err)
+	}
+	claimsRows := make([]taskAgentToolResourceClaimRow, 0)
+	for rows.Next() {
+		var row taskAgentToolResourceClaimRow
+		var storedClaims []byte
+		if err := rows.Scan(&row.OperationKey, &row.RequestDigest, &row.TaskRevision, &row.SessionID,
+			&row.InstanceID, &row.Generation, &row.LeaseVersion, &row.State, &storedClaims, &row.WaitOrder, &row.UsageState); err != nil {
+			rows.Close()
+			return false, fmt.Errorf("read Task tool resource claim: %w", err)
+		}
+		if (row.State != "active" && row.State != "waiting") || json.Unmarshal(storedClaims, &row.Claims) != nil {
+			rows.Close()
+			return false, errors.New("stored Task tool resource claim is invalid")
+		}
+		row.Claims, err = app.CanonicalAgentToolResourceClaims(value.TaskID, row.Claims)
+		if err != nil {
+			rows.Close()
+			return false, fmt.Errorf("validate stored Task tool resource claim: %w", err)
+		}
+		claimsRows = append(claimsRows, row)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, fmt.Errorf("iterate Task tool resource claims: %w", err)
+	}
+	rows.Close()
+
+	var own *taskAgentToolResourceClaimRow
+	for index := range claimsRows {
+		if claimsRows[index].OperationKey == operationKey {
+			own = &claimsRows[index]
+			break
+		}
+	}
+	if own != nil {
+		if !bytesEqualToolUsageDigest(own.RequestDigest, digest[:]) || own.TaskRevision != value.TaskRevision ||
+			own.SessionID != value.AgentSessionID || !taskAgentResourceClaimReplayMatches(own.Claims, canonical, value.TaskID) {
+			return false, domain.NewError(domain.CodeIdempotencyConflict, "tool-call resource claim was replayed with different identity or scope")
+		}
+		if own.State == "active" {
+			return true, nil
+		}
+		if usageState != string(app.AgentToolCallUsageReserved) || own.InstanceID != value.AgentInstanceID ||
+			own.Generation != value.AgentGeneration || own.LeaseVersion != value.LeaseVersion {
+			return false, domain.NewError(domain.CodeConflict, "queued tool-call resource claim belongs to a stale Worker fence")
+		}
+		// Preserve a migrated Task-wide claim when the current trusted definition
+		// derives a narrower scope. Never rewrite persisted scope during replay.
+		if taskAgentLegacyTaskWideClaim(own.Claims, value.TaskID) {
+			canonical = own.Claims
+			claimsJSON, err = json.Marshal(canonical)
+			if err != nil {
+				return false, fmt.Errorf("encode legacy Task tool resource claim: %w", err)
+			}
+		}
+	}
+	if len(canonical) == 0 && own == nil {
+		// An explicitly empty claim list is a server-verified read-only call.
+		return true, nil
+	}
+
+	blocked := false
+	for _, row := range claimsRows {
+		if row.OperationKey == operationKey || !agentToolResourceClaimSetsConflict(canonical, row.Claims) {
+			continue
+		}
+		if row.State == "active" && row.UsageState == string(app.AgentToolCallUsageUnknown) {
+			return false, domain.NewError(domain.CodeConflict,
+				"a conflicting operation has an unknown outcome and must be reconciled before this resource can be used")
+		}
+		if row.State == "active" || own == nil || row.WaitOrder < own.WaitOrder {
+			blocked = true
+		}
+	}
+	if blocked {
+		if own == nil {
+			_, err := tx.Exec(ctx, `INSERT INTO task_agent_tool_resource_claims
+(task_id,owner_id,operation_key,request_digest,task_revision,agent_session_id,agent_instance_id,agent_generation,lease_version,state,claims)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'waiting',$10)`, value.TaskID, value.OwnerID, operationKey, digest[:], value.TaskRevision,
+				value.AgentSessionID, value.AgentInstanceID, value.AgentGeneration, value.LeaseVersion, claimsJSON)
+			if err != nil {
+				return false, fmt.Errorf("queue Task tool resource claim: %w", err)
+			}
+		}
+		return false, nil
+	}
+	if own == nil {
+		_, err := tx.Exec(ctx, `INSERT INTO task_agent_tool_resource_claims
+(task_id,owner_id,operation_key,request_digest,task_revision,agent_session_id,agent_instance_id,agent_generation,lease_version,state,claims)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10)`, value.TaskID, value.OwnerID, operationKey, digest[:], value.TaskRevision,
+			value.AgentSessionID, value.AgentInstanceID, value.AgentGeneration, value.LeaseVersion, claimsJSON)
+		if err != nil {
+			return false, fmt.Errorf("acquire Task tool resource claim: %w", err)
+		}
+		return true, nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE task_agent_tool_resource_claims
+SET state='active',updated_at=clock_timestamp(),agent_instance_id=$4,agent_generation=$5,lease_version=$6
+WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3 AND state='waiting'`,
+		value.TaskID, value.OwnerID, operationKey, value.AgentInstanceID, value.AgentGeneration, value.LeaseVersion); err != nil {
+		return false, fmt.Errorf("acquire queued Task tool resource claim: %w", err)
+	}
+	return true, nil
+}
+
+func taskAgentResourceClaimReplayMatches(stored, requested []app.AgentToolResourceClaim, taskID string) bool {
+	if sameTaskAgentToolResourceClaims(stored, requested) {
+		return true
+	}
+	return taskAgentLegacyTaskWideClaim(stored, taskID) && agentToolResourceClaimSetIsCoveredBy(stored, requested)
+}
+
+func taskAgentLegacyTaskWideClaim(claims []app.AgentToolResourceClaim, taskID string) bool {
+	return len(claims) == 1 && claims[0] == (app.AgentToolResourceClaim{Kind: "task", ResourceID: taskID})
+}
+
+func agentToolResourceClaimSetIsCoveredBy(broad, narrow []app.AgentToolResourceClaim) bool {
+	for _, claim := range narrow {
+		covered := false
+		for _, candidate := range broad {
+			if candidate.Kind == "task" || candidate == claim || candidate.Kind == "workspace" &&
+				claim.Kind == "workspace_path" && candidate.ResourceID == claim.ResourceID {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
+func sameTaskAgentToolResourceClaims(left, right []app.AgentToolResourceClaim) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func agentToolResourceClaimSetsConflict(left, right []app.AgentToolResourceClaim) bool {
+	for _, leftClaim := range left {
+		for _, rightClaim := range right {
+			if app.AgentToolResourceClaimsConflict(leftClaim, rightClaim) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func taskGateResolutionMatchesCall(ctx context.Context, tx pgx.Tx, value app.ModelTaskFence, call app.ModelToolCall, operationKey string) (bool, error) {
@@ -693,6 +998,26 @@ EXISTS(SELECT 1 FROM task_workspace_publish_receipts WHERE task_id=$1 AND owner_
 		return false, false, fmt.Errorf("read durable tool-call ledger state: %w", err)
 	}
 	return prepared, dispatchedOrTerminal, nil
+}
+
+func taskSubmissionSourceCallWasDispatched(ctx context.Context, tx pgx.Tx, call app.ModelToolCall, operationKey string) (bool, error) {
+	if call.TaskFence == nil {
+		return false, domain.InvalidArgument("tool_call_admission", "Task source recovery fence is missing")
+	}
+	digest, err := app.AgentToolCallRequestDigest(call)
+	if err != nil {
+		return false, domain.InvalidArgument("tool_call_admission", "Task source recovery request is invalid")
+	}
+	value := call.TaskFence
+	var dispatched bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+  SELECT 1 FROM task_agent_tool_call_usage
+  WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3 AND request_digest=$4
+    AND task_revision=$5 AND agent_session_id=$6 AND state IN ('dispatched','settled','unknown')
+)`, value.TaskID, value.OwnerID, operationKey, digest[:], value.TaskRevision, value.AgentSessionID).Scan(&dispatched); err != nil {
+		return false, fmt.Errorf("verify dispatched Task source tool call: %w", err)
+	}
+	return dispatched, nil
 }
 
 func failPreparedAgentToolOperations(ctx context.Context, tx pgx.Tx, taskID, ownerID, operationKey string) error {

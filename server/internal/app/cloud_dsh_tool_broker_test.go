@@ -31,6 +31,7 @@ import (
 
 type cloudDSHBrokerTaskStore struct {
 	*runtimeToolTaskStore
+	taskSubmissionSource    *TaskSubmissionSource
 	events                  []task.Event
 	toolCalls               []TaskToolCallProgress
 	commitTaskProgressError error
@@ -41,6 +42,17 @@ type cloudDSHBrokerTaskStore struct {
 	planReadAdmissionError  error
 	planReadSettlementError error
 	planReadSettledDigests  map[string][]byte
+}
+
+func (s *cloudDSHBrokerTaskStore) GetTaskSubmissionSourceByTask(ctx context.Context, ownerID, taskID string) (TaskSubmissionSource, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return TaskSubmissionSource{}, false, err
+	}
+	if s == nil || s.taskSubmissionSource == nil || ownerID != s.taskSubmissionSource.OwnerID ||
+		s.runtimeToolTaskStore == nil || taskID != s.details.Task.ID {
+		return TaskSubmissionSource{}, false, nil
+	}
+	return *s.taskSubmissionSource, true, nil
 }
 
 func TestCloudDSHToolBrokerRequiresAdmissionStore(t *testing.T) {

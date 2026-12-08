@@ -2053,7 +2053,20 @@ func (e *CloudDSHExecutor) admitToolCall(ctx context.Context, value task.Task, c
 	if e.options.Tools == nil {
 		return app.AgentToolCallAdmission{}, errors.New("dsh tool call admission is unavailable")
 	}
-	return e.options.Tools.AdmitToolCall(ctx, value, call, recovering)
+	for {
+		admission, err := e.options.Tools.AdmitToolCall(ctx, value, call, recovering)
+		if err != nil || admission.Status != app.AgentToolCallQueued {
+			return admission, err
+		}
+		timer := time.NewTimer(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return app.AgentToolCallAdmission{}, ctx.Err()
+		case <-timer.C:
+		}
+		recovering = true
+	}
 }
 
 func (e *CloudDSHExecutor) recordToolCallUsage(ctx context.Context, value task.Task, call app.ModelToolCall,
@@ -3169,6 +3182,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			Arguments: string(callSnapshot.Arguments), CurrentTaskTurnMessageID: callSnapshot.CurrentTaskTurnMessageID,
 			TaskFence:      cloudDSHModelFencePointer(fence, rootState.identity.SessionID, rootState.through, resolution.TaskRevision),
 			GateResolution: &callSnapshot.Gate}
+		claims, claimErr := cloudDSHToolResourceClaims(value, rootState.definitions, call.Name, []byte(call.Arguments))
+		if claimErr != nil {
+			return true, errors.New("dsh gate resolution write scope could not be derived")
+		}
+		call.ResourceClaims = &claims
 		admission, err := e.admitToolCall(resolveCtx, value, call, true)
 		if err != nil || admission.Status != app.AgentToolCallAdmitted {
 			return true, errors.New("dsh gate resolution call admission could not be confirmed")
@@ -3180,9 +3198,17 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		result, executeErr := e.options.Tools.Reconcile(toolCtx, value, call, nil)
 		cloudDSHEndSpan(span, string(result.Status), executeErr)
 		if executeErr != nil {
+			if usageErr := e.recordToolCallUsage(resolveCtx, value, call, app.AgentToolCallUsageUnknown,
+				app.AgentToolUsageEvidenceOutcomeUnknown); usageErr != nil {
+				return true, errors.New("dsh gate resolution outcome could not be fenced")
+			}
 			return true, errors.New("dsh gate resolution broker execution failed")
 		}
 		if result.Status == app.AgentToolNeedsUser && result.DeferredGate != nil {
+			if err := e.recordToolCallUsage(resolveCtx, value, call, app.AgentToolCallUsageNotDispatched,
+				app.AgentToolUsageEvidenceBrokerNotDispatched); err != nil {
+				return true, errors.New("renewed dsh gate did not release its resource claim")
+			}
 			renewed := result.DeferredGate
 			if renewed.RequestID == resolution.RequestID || renewed.RequestVersion <= resolution.RequestVersion ||
 				renewed.RequestKind != resolution.Kind || renewed.TaskRevision != resolution.TaskRevision ||
@@ -3203,6 +3229,15 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				return true, err
 			}
 			return true, ErrCloudDSHWaitingForUser
+		}
+		if result.Status == app.AgentToolSucceeded || result.Status == app.AgentToolFailed {
+			if err := e.recordToolCallUsage(resolveCtx, value, call, app.AgentToolCallUsageSettled,
+				app.AgentToolUsageEvidenceWorkerResult); err != nil {
+				return true, errors.New("dsh gate resolution result did not release its resource claim")
+			}
+		} else if err := e.recordToolCallUsage(resolveCtx, value, call, app.AgentToolCallUsageUnknown,
+			app.AgentToolUsageEvidenceOutcomeUnknown); err != nil {
+			return true, errors.New("dsh gate resolution outcome could not be fenced")
 		}
 		frame, err := cloudDSHGateResolutionFrame(rootState.identity, resolution, result)
 		if err != nil {
@@ -4540,6 +4575,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			call := app.ModelToolCall{Name: cloudDSHJobCancelToolName, CallID: cancelCallID, Arguments: string(pending.arguments),
 				TaskModelEvidence: pending.modelEvidence,
 				TaskFence:         cloudDSHModelFencePointer(pending.fence, pending.identity.SessionID, *pending.frame.Through, cloudDSHTaskRevision(value))}
+			call.ResourceClaims = cloudDSHNoExternalResourceClaims()
 			admission, err := e.admitToolCall(ctx, value, call, true)
 			if err != nil {
 				return errors.New("dsh job cancel result admission could not be confirmed")
@@ -4726,6 +4762,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				CurrentTaskTurnMessageID: frame.CurrentTaskTurnMessageID,
 				TaskModelEvidence:        state.takeToolModelEvidence(frame.CallID, cloudDSHTaskRevision(value)),
 				TaskFence:                cloudDSHModelFencePointer(fence, state.identity.SessionID, state.through, cloudDSHTaskRevision(value))}
+			claims, claimErr := cloudDSHToolResourceClaims(value, state.definitions, frame.Name, arguments)
+			call.ResourceClaims = &claims
+			if claimErr != nil {
+				return errors.New("dsh tool write scope could not be derived")
+			}
 			var result app.AgentToolResult
 			recoveredPersonalResult := false
 			if recoveryCall {
@@ -5258,6 +5299,9 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 	call := app.ModelToolCall{Name: cloudDSHDelegateToolName, CallID: callID, Arguments: string(canonical),
 		TaskModelEvidence: parent.takeToolModelEvidence(frame.CallID, cloudDSHTaskRevision(value)),
 		TaskFence:         cloudDSHModelFencePointer(fence, parent.identity.SessionID, parent.through, cloudDSHTaskRevision(value))}
+	// The durable delegate call waits for the child result. It must not hold a
+	// shared external-resource claim while that child performs its own work.
+	call.ResourceClaims = cloudDSHNoExternalResourceClaims()
 	admission, err := e.admitToolCall(ctx, value, call, recoveryCall)
 	if err != nil {
 		return false, errors.New("dsh child Agent call admission could not be confirmed")

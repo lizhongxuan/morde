@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"morde/server/internal/domain/conversation"
+	"morde/server/internal/domain/eventtrigger"
 	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/schedule"
 	"morde/server/internal/domain/task"
@@ -536,6 +537,45 @@ type IdempotencyRecord struct {
 	RelatedID   string
 }
 
+// TaskSubmissionSource binds an internally authorized Task submission to a
+// durable source occurrence. It records the source policy and request
+// fingerprints for idempotency and reconciliation; it does not grant execution
+// authority by itself.
+type TaskSubmissionSource struct {
+	OwnerID              string
+	Kind                 string
+	SourceID             string
+	ReceiptID            string
+	SourceRevision       int64
+	SecretVersion        int64
+	Protocol             eventtrigger.WebhookProtocol
+	EventType            string
+	PayloadSHA256        []byte
+	RequestSHA256        []byte
+	TargetConversationID string
+	TargetHostID         string
+	TargetModelID        string
+	AllowedTools         []string
+	ResourceIDs          []string
+	PermissionSHA256     []byte
+	WorkerID             string
+	LeaseVersion         int64
+}
+
+// TaskSubmissionSourceReader resolves only a durable source identity and its
+// Task result. Callers must still verify that the result matches the receipt
+// they are reconciling.
+type TaskSubmissionSourceReader interface {
+	GetTaskSubmissionSource(context.Context, string, string, string) (TaskSubmissionSource, TaskSubmissionResult, bool, error)
+}
+
+// TaskSubmissionSourceTaskReader exposes the immutable tool/resource ceiling
+// for one source-created Task. Runtime admission separately rechecks that the
+// source trigger is still active.
+type TaskSubmissionSourceTaskReader interface {
+	GetTaskSubmissionSourceByTask(context.Context, string, string) (TaskSubmissionSource, bool, error)
+}
+
 type TaskSubmission struct {
 	Conversation                *conversation.Conversation
 	Task                        task.Task
@@ -546,6 +586,7 @@ type TaskSubmission struct {
 	BatchItems                  []task.BatchItem
 	MCPConnectorIDs             []string
 	Idempotency                 IdempotencyRecord
+	Source                      *TaskSubmissionSource
 }
 
 type TaskSubmissionResult struct {

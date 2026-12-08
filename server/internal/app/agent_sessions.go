@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -54,6 +55,186 @@ type AgentChildSession struct {
 	AllowedTools                  []string
 	Background                    bool
 	CancelRequested               bool
+}
+
+// AgentToolResourceClaim is a server-derived exclusive-write scope held from
+// tool admission until its durable outcome is known. File paths are represented
+// by a hash so claim records never persist user-supplied paths or file content.
+type AgentToolResourceClaim struct {
+	Kind              string
+	ResourceID        string
+	SubresourceSHA256 string
+}
+
+const AgentToolResourceClaimMaxPerCall = 64
+
+// CanonicalAgentToolResourceClaims validates, sorts, and de-duplicates claims
+// before persistence. A nil slice has a distinct meaning to callers: unknown
+// tools must be treated as Task-wide writers by the Store.
+func CanonicalAgentToolResourceClaims(taskID string, claims []AgentToolResourceClaim) ([]AgentToolResourceClaim, error) {
+	if !domain.ValidTaskID(taskID) || len(claims) > AgentToolResourceClaimMaxPerCall {
+		return nil, domain.InvalidArgument("resource_claims", "tool resource claims are invalid")
+	}
+	if claims == nil {
+		return nil, nil
+	}
+	values := make([]AgentToolResourceClaim, len(claims))
+	copy(values, claims)
+	for _, claim := range values {
+		valid := false
+		switch claim.Kind {
+		case "task":
+			valid = claim.ResourceID == taskID && claim.SubresourceSHA256 == ""
+		case "workspace":
+			valid = domain.ValidWorkspaceID(claim.ResourceID) && claim.SubresourceSHA256 == ""
+		case "workspace_path":
+			valid = domain.ValidWorkspaceID(claim.ResourceID) && validResourceClaimDigest(claim.SubresourceSHA256)
+		case "host":
+			valid = domain.ValidHostID(claim.ResourceID) && claim.SubresourceSHA256 == ""
+		case "device":
+			valid = domain.ValidClientInstallationID(claim.ResourceID) && claim.SubresourceSHA256 == ""
+		case "connector":
+			valid = domain.ValidMCPConnectorID(claim.ResourceID) && claim.SubresourceSHA256 == ""
+		}
+		if !valid {
+			return nil, domain.InvalidArgument("resource_claims", "tool resource claim is invalid")
+		}
+	}
+	sort.Slice(values, func(i, j int) bool {
+		if values[i].Kind != values[j].Kind {
+			return values[i].Kind < values[j].Kind
+		}
+		if values[i].ResourceID != values[j].ResourceID {
+			return values[i].ResourceID < values[j].ResourceID
+		}
+		return values[i].SubresourceSHA256 < values[j].SubresourceSHA256
+	})
+	result := values[:0]
+	for _, value := range values {
+		if len(result) == 0 || result[len(result)-1] != value {
+			result = append(result, value)
+		}
+	}
+	return result, nil
+}
+
+func validResourceClaimDigest(value string) bool {
+	if len(value) != sha256.Size*2 {
+		return false
+	}
+	decoded, err := hex.DecodeString(value)
+	return err == nil && hex.EncodeToString(decoded) == value
+}
+
+// AgentToolResourceClaimsConflict reports whether two exclusive scopes refer
+// to the same writable resource. Task-wide and Workspace-wide claims overlap
+// all narrower scopes in their respective boundary.
+func AgentToolResourceClaimsConflict(left, right AgentToolResourceClaim) bool {
+	if left.Kind == "task" || right.Kind == "task" {
+		return left.Kind == "task" && right.Kind == "task" && left.ResourceID == right.ResourceID ||
+			left.Kind == "task" || right.Kind == "task"
+	}
+	if left.Kind == "workspace" && (right.Kind == "workspace" || right.Kind == "workspace_path") {
+		return left.ResourceID == right.ResourceID
+	}
+	if right.Kind == "workspace" && left.Kind == "workspace_path" {
+		return left.ResourceID == right.ResourceID
+	}
+	return left.Kind == right.Kind && left.ResourceID == right.ResourceID &&
+		(left.SubresourceSHA256 == "" || right.SubresourceSHA256 == "" || left.SubresourceSHA256 == right.SubresourceSHA256)
+}
+
+// AgentToolDefinitionResourceClaims derives write scopes only from a server
+// owned tool definition and its validated arguments. Unknown definitions fail
+// closed to a Task-wide claim. It never trusts a child Agent's claimed scope.
+func AgentToolDefinitionResourceClaims(value task.Task, definition AgentToolDefinition, rawArguments []byte) ([]AgentToolResourceClaim, error) {
+	taskClaim := func() []AgentToolResourceClaim {
+		return []AgentToolResourceClaim{{Kind: "task", ResourceID: value.ID}}
+	}
+	if !domain.ValidTaskID(value.ID) {
+		return nil, domain.InvalidArgument("resource_claims", "Task identity is invalid")
+	}
+	if definition.MCPConnectorID != "" && definition.WriteScope != AgentToolWriteScopeReadOnly {
+		if domain.ValidMCPConnectorID(definition.MCPConnectorID) {
+			return []AgentToolResourceClaim{{Kind: "connector", ResourceID: definition.MCPConnectorID}}, nil
+		}
+		return taskClaim(), nil
+	}
+	switch definition.WriteScope {
+	case AgentToolWriteScopeReadOnly, AgentToolWriteScopeControl:
+		return []AgentToolResourceClaim{}, nil
+	case AgentToolWriteScopeWorkspace, AgentToolWriteScopeWorkspaceFile:
+		workspaceID := value.WorkspaceID
+		if !domain.ValidWorkspaceID(workspaceID) {
+			return taskClaim(), nil
+		}
+		var workspaceArgument struct {
+			WorkspaceID string `json:"workspace_id"`
+		}
+		if json.Unmarshal(rawArguments, &workspaceArgument) != nil ||
+			workspaceArgument.WorkspaceID != "" && workspaceArgument.WorkspaceID != workspaceID {
+			return taskClaim(), nil
+		}
+		if definition.WriteScope == AgentToolWriteScopeWorkspace {
+			return []AgentToolResourceClaim{{Kind: "workspace", ResourceID: workspaceID}}, nil
+		}
+		var arguments struct {
+			Path       string `json:"path"`
+			Workspace  string `json:"workspace_id"`
+			Operations []struct {
+				Path string `json:"path"`
+			} `json:"operations"`
+		}
+		if json.Unmarshal(rawArguments, &arguments) != nil || arguments.Workspace != "" && arguments.Workspace != workspaceID {
+			return taskClaim(), nil
+		}
+		paths := make([]string, 0, len(arguments.Operations)+1)
+		if arguments.Path != "" {
+			paths = append(paths, arguments.Path)
+		}
+		for _, operation := range arguments.Operations {
+			paths = append(paths, operation.Path)
+		}
+		if len(paths) == 0 || len(paths) > AgentToolResourceClaimMaxPerCall {
+			return taskClaim(), nil
+		}
+		claims := make([]AgentToolResourceClaim, 0, len(paths))
+		for _, rawPath := range paths {
+			if !utf8.ValidString(rawPath) || rawPath == "" || strings.ContainsRune(rawPath, '\x00') ||
+				strings.Contains(rawPath, "\\") || path.IsAbs(rawPath) {
+				return taskClaim(), nil
+			}
+			cleanPath := path.Clean(rawPath)
+			if cleanPath == "." || cleanPath == ".." || strings.HasPrefix(cleanPath, "../") {
+				return taskClaim(), nil
+			}
+			digest := sha256.Sum256([]byte(cleanPath))
+			claims = append(claims, AgentToolResourceClaim{Kind: "workspace_path", ResourceID: workspaceID,
+				SubresourceSHA256: hex.EncodeToString(digest[:])})
+		}
+		canonical, err := CanonicalAgentToolResourceClaims(value.ID, claims)
+		if err != nil {
+			return taskClaim(), nil
+		}
+		return canonical, nil
+	case AgentToolWriteScopeHost:
+		if domain.ValidHostID(value.HostID) {
+			return []AgentToolResourceClaim{{Kind: "host", ResourceID: value.HostID}}, nil
+		}
+		return taskClaim(), nil
+	case AgentToolWriteScopeDevice:
+		if domain.ValidClientInstallationID(definition.ResourceID) {
+			return []AgentToolResourceClaim{{Kind: "device", ResourceID: definition.ResourceID}}, nil
+		}
+		return taskClaim(), nil
+	case AgentToolWriteScopeConnector:
+		if domain.ValidMCPConnectorID(definition.ResourceID) {
+			return []AgentToolResourceClaim{{Kind: "connector", ResourceID: definition.ResourceID}}, nil
+		}
+		return taskClaim(), nil
+	default:
+		return taskClaim(), nil
+	}
 }
 
 type AgentChildSessionCreate struct {

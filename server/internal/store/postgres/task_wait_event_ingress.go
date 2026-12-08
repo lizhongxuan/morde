@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
@@ -52,13 +51,13 @@ WHERE t.id=$1 AND t.owner_id=$2 AND t.current_revision=$3 AND t.desired_revision
 	}
 	var state task.WaitState
 	var allowedEventTypes []string
-	var expiresAt time.Time
+	var notExpired bool
 	var leaseOwner string
 	var leaseVersion, waitAuthorizationVersion int64
-	err = s.pool.QueryRow(ctx, `SELECT state,wake_event_types,expires_at,lease_owner,lease_version,authorization_version
+	err = s.pool.QueryRow(ctx, `SELECT state,wake_event_types,expires_at>clock_timestamp(),lease_owner,lease_version,authorization_version
 FROM task_external_waits WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND wait_seq=$4`,
 		request.TaskID, request.OwnerID, request.TaskRevision, request.WaitSequence).Scan(&state,
-		&allowedEventTypes, &expiresAt, &leaseOwner, &leaseVersion, &waitAuthorizationVersion)
+		&allowedEventTypes, &notExpired, &leaseOwner, &leaseVersion, &waitAuthorizationVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, domain.NewError(domain.CodeConflict, "task wait is no longer active")
 	}
@@ -67,7 +66,7 @@ FROM task_external_waits WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 A
 	}
 	if waitAuthorizationVersion != taskAuthorizationVersion ||
 		(state != task.WaitStatePrepared && state != task.WaitStateActive && state != task.WaitStateReady) ||
-		!expiresAt.After(time.Now()) || !containsString(allowedEventTypes, request.EventType) {
+		!notExpired || !containsString(allowedEventTypes, request.EventType) {
 		return 0, domain.NewError(domain.CodeConflict, "task wait is no longer eligible for this event")
 	}
 	if state == task.WaitStatePrepared {

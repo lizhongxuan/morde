@@ -135,7 +135,9 @@ func createS03RunningAgentTaskForRequestWithAgentIdentity(t *testing.T, fixture 
 }
 
 func (f s03AgentTaskFixture) call(callID, name, arguments string) app.ModelToolCall {
-	return app.ModelToolCall{CallID: callID, Name: name, Arguments: arguments, TaskFence: &f.modelFence}
+	claims := []app.AgentToolResourceClaim{}
+	return app.ModelToolCall{CallID: callID, Name: name, Arguments: arguments, ResourceClaims: &claims,
+		TaskFence: &f.modelFence}
 }
 
 func s03RevisionPointer(value int64) *int64 { return &value }
@@ -317,8 +319,8 @@ func TestChildToolAdmissionUsesRootCheckpointBaseline(t *testing.T) {
 		saveS03RootCheckpoint(t, fixture, 0, 2, nil)
 		rootCall := fixture.modelFence
 		rootCall.ThroughSequence = 2
-		spawn := app.ModelToolCall{CallID: "call_s03_child_old_spawn", Name: "dsh_delegate",
-			Arguments: `{"objective":"inspect safely"}`, TaskFence: &rootCall}
+		spawn := fixture.call("call_s03_child_old_spawn", "dsh_delegate", `{"objective":"inspect safely"}`)
+		spawn.TaskFence = &rootCall
 		admission, err := fixture.route.store.AdmitAgentToolCall(context.Background(), spawn, false)
 		if err != nil || admission.Status != app.AgentToolCallAdmitted {
 			t.Fatalf("child spawn admission at root through=2: %+v err=%v", admission, err)
@@ -328,8 +330,8 @@ func TestChildToolAdmissionUsesRootCheckpointBaseline(t *testing.T) {
 			fixture.task.ID, "s03-child-root-baseline-old-message", "Change the child work.")
 		saveS03RootCheckpoint(t, fixture, 3, 4, &message)
 		childFence := s03ChildToolFence(fixture, child, 6)
-		childCall := app.ModelToolCall{CallID: "call_s03_child_local_six_old_root_two", Name: "workspace_read",
-			Arguments: `{"path":"report.md"}`, TaskFence: &childFence}
+		childCall := fixture.call("call_s03_child_local_six_old_root_two", "workspace_read", `{"path":"report.md"}`)
+		childCall.TaskFence = &childFence
 		admission, err = fixture.route.store.AdmitAgentToolCall(context.Background(), childCall, false)
 		if err != nil || admission.Status != app.AgentToolCallSuperseded || len(admission.PendingMessages) != 1 ||
 			admission.PendingMessages[0].ID != message.ID {
@@ -346,16 +348,16 @@ func TestChildToolAdmissionUsesRootCheckpointBaseline(t *testing.T) {
 		saveS03RootCheckpoint(t, fixture, 3, 4, &message)
 		rootCall := fixture.modelFence
 		rootCall.ThroughSequence = 4
-		spawn := app.ModelToolCall{CallID: "call_s03_child_new_spawn", Name: "dsh_delegate",
-			Arguments: `{"objective":"inspect safely"}`, TaskFence: &rootCall}
+		spawn := fixture.call("call_s03_child_new_spawn", "dsh_delegate", `{"objective":"inspect safely"}`)
+		spawn.TaskFence = &rootCall
 		admission, err := fixture.route.store.AdmitAgentToolCall(context.Background(), spawn, false)
 		if err != nil || admission.Status != app.AgentToolCallAdmitted {
 			t.Fatalf("child spawn admission at root through=4: %+v err=%v", admission, err)
 		}
 		_, child, _ := newChild(t, fixture, spawn.CallID, 4)
 		childFence := s03ChildToolFence(fixture, child, 6)
-		childCall := app.ModelToolCall{CallID: "call_s03_child_local_six_root_four", Name: "workspace_read",
-			Arguments: `{"path":"report.md"}`, TaskFence: &childFence}
+		childCall := fixture.call("call_s03_child_local_six_root_four", "workspace_read", `{"path":"report.md"}`)
+		childCall.TaskFence = &childFence
 		admission, err = fixture.route.store.AdmitAgentToolCall(context.Background(), childCall, false)
 		if err != nil || admission.Status != app.AgentToolCallAdmitted || len(admission.PendingMessages) != 0 {
 			t.Fatalf("child call through=6/root baseline=4 = %+v err=%v; want admitted", admission, err)
@@ -378,7 +380,8 @@ WHERE task_id=$1 AND owner_id=$2 AND session_id=$3`, fixture.task.ID, fixture.ta
 
 		callID := "call_s03_legacy_child_read"
 		childFence := s03ChildToolFence(fixture, child, 6)
-		childCall := app.ModelToolCall{CallID: callID, Name: "workspace_read", Arguments: `{"path":"report.md"}`, TaskFence: &childFence}
+		childCall := fixture.call(callID, "workspace_read", `{"path":"report.md"}`)
+		childCall.TaskFence = &childFence
 		operation := task.Operation{ID: mustID(t, domain.NewOperationID), TaskID: fixture.task.ID,
 			Key: app.AgentOperationKey(callID), RequestHash: hashBytes("legacy child read:" + callID), HostID: fixture.host.ID,
 			RuntimeGeneration: fixture.host.RuntimeGeneration, RuntimeInstanceID: fixture.host.RuntimeInstanceID,

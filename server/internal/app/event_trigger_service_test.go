@@ -372,22 +372,24 @@ func (s *fakeEventTriggerStore) UpdateEventTrigger(_ context.Context, ownerID st
 	return cloneEventTriggerConfig(config), nil
 }
 
-func (s *fakeEventTriggerStore) SetEventTriggerEnabled(_ context.Context, ownerID, id string, enabled bool, expected int64) (eventtrigger.Trigger, error) {
+func (s *fakeEventTriggerStore) SetEventTriggerEnabled(_ context.Context, ownerID, id string, enabled bool, expected int64, authorizationTokenID string) (eventtrigger.Trigger, error) {
 	record, ok := s.records[id]
 	if !ok || record.Config.OwnerID != ownerID || record.Config.Revision != expected || record.Config.DeletedAt != nil {
 		return eventtrigger.Trigger{}, domain.NewError(domain.CodeConflict, "event trigger changed")
 	}
 	record.Config.Enabled, record.Config.Revision = enabled, expected+1
+	record.Config.AuthorizationTokenID = authorizationTokenID
 	s.records[id] = record
 	return cloneEventTriggerConfig(record.Config), nil
 }
 
-func (s *fakeEventTriggerStore) RotateEventTriggerSecret(_ context.Context, ownerID, id string, expected int64, cipher []byte, secretVersion int64) (eventtrigger.Trigger, error) {
+func (s *fakeEventTriggerStore) RotateEventTriggerSecret(_ context.Context, ownerID, id string, expected int64, cipher []byte, secretVersion int64, authorizationTokenID string) (eventtrigger.Trigger, error) {
 	record, ok := s.records[id]
 	if !ok || record.Config.OwnerID != ownerID || record.Config.Revision != expected || record.Config.DeletedAt != nil {
 		return eventtrigger.Trigger{}, domain.NewError(domain.CodeConflict, "event trigger changed")
 	}
 	record.Config.SecretVersion, record.Config.Revision, record.Config.HasSecret = secretVersion, expected+1, true
+	record.Config.AuthorizationTokenID = authorizationTokenID
 	record.SecretCipher = append([]byte(nil), cipher...)
 	s.records[id] = record
 	return cloneEventTriggerConfig(record.Config), nil

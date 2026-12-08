@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/conversation"
 	"morde/server/internal/domain/eventtrigger"
 
 	"github.com/jackc/pgx/v5"
@@ -17,7 +20,7 @@ import (
 
 const eventTriggerDeliveryColumns = `i.receipt_id,i.owner_id,i.trigger_id,d.webhook_protocol,i.external_delivery_id,i.payload_sha256,
 d.trigger_revision,d.secret_version,d.event_type,d.status,d.attempts,d.lease_owner,d.lease_version,d.lease_until,
-d.available_at,d.payload_expires_at,d.error_code,i.received_at,d.created_at,d.updated_at,d.dispatched_at`
+d.available_at,d.payload_expires_at,d.error_code,i.received_at,d.created_at,d.updated_at,d.dispatched_at,d.result_message_id`
 
 type eventTriggerDeliveryScanner interface {
 	Scan(...any) error
@@ -31,12 +34,13 @@ func scanEventTriggerDeliveryWithPayload(row eventTriggerDeliveryScanner, withPa
 	var value eventtrigger.Delivery
 	var triggerID, protocol, status string
 	var leaseUntil, payloadExpiresAt, dispatchedAt pgtype.Timestamptz
+	var resultMessageID pgtype.Text
 	var record app.EventTriggerDeliveryRecord
 	args := []any{
 		&value.ReceiptID, &value.OwnerID, &triggerID, &protocol, &value.ExternalDeliveryID, &value.PayloadSHA256,
 		&value.TriggerRevision, &value.SecretVersion, &value.EventType, &status, &value.Attempts,
 		&value.LeaseOwner, &value.LeaseVersion, &leaseUntil, &value.AvailableAt, &payloadExpiresAt,
-		&value.ErrorCode, &value.ReceivedAt, &value.CreatedAt, &value.UpdatedAt, &dispatchedAt,
+		&value.ErrorCode, &value.ReceivedAt, &value.CreatedAt, &value.UpdatedAt, &dispatchedAt, &resultMessageID,
 	}
 	if withPayload {
 		args = append(args, &record.PayloadCipher)
@@ -58,6 +62,9 @@ func scanEventTriggerDeliveryWithPayload(row eventTriggerDeliveryScanner, withPa
 	if dispatchedAt.Valid {
 		at := dispatchedAt.Time.UTC()
 		value.DispatchedAt = &at
+	}
+	if resultMessageID.Valid {
+		record.ResultMessageID = resultMessageID.String
 	}
 	value.AvailableAt = value.AvailableAt.UTC()
 	value.ReceivedAt = value.ReceivedAt.UTC()
@@ -261,10 +268,39 @@ func (s *Store) ClaimEventTriggerDeliveries(ctx context.Context, params app.Even
 	}
 	claimed := make([]app.EventTriggerDeliveryRecord, 0, params.Limit)
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE event_trigger_delivery_outbox SET status='unknown',lease_owner='',lease_until=NULL,
+		// A durable Task-source or post_only result proves the side effect was
+		// committed with this receipt. Finalize it even if configuration changed
+		// before the worker could acknowledge the expired lease.
+		if _, err := tx.Exec(ctx, `UPDATE event_trigger_delivery_outbox d SET
+status='dispatched',dispatched_at=COALESCE(d.dispatched_at,clock_timestamp()),lease_owner='',lease_until=NULL,
+error_code='',updated_at=clock_timestamp()
+WHERE d.status='processing' AND d.lease_until<=clock_timestamp()
+  AND (d.result_message_id IS NOT NULL OR EXISTS (
+    SELECT 1 FROM event_trigger_delivery_identities i JOIN task_submission_sources source
+      ON source.owner_id=i.owner_id AND source.source_kind='event_trigger'
+      AND source.source_id=i.trigger_id AND source.source_receipt_id=i.receipt_id
+    WHERE i.receipt_id=d.receipt_id AND i.owner_id=d.owner_id
+  ))`); err != nil {
+			return fmt.Errorf("reconcile completed webhook delivery side effects: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE event_trigger_delivery_outbox d SET
+status=CASE WHEN d.attempts < $1 THEN 'pending' ELSE 'unknown' END,
+lease_owner='',lease_until=NULL,
+error_code=CASE WHEN d.attempts < $1 THEN 'lease_expired_retry' ELSE 'attempts_exhausted' END,
+available_at=clock_timestamp(),updated_at=clock_timestamp()
+WHERE d.status='processing' AND d.lease_until<=clock_timestamp()
+  AND EXISTS (SELECT 1 FROM event_triggers t JOIN task_wait_event_sources source
+    ON source.owner_id=t.owner_id AND source.source_id=t.id AND source.source_kind='webhook'
+    WHERE t.id=d.trigger_id AND t.owner_id=d.owner_id AND t.revision=d.trigger_revision
+      AND t.secret_version=d.secret_version AND t.enabled=true AND t.deleted_at IS NULL
+      AND (t.expires_at IS NULL OR t.expires_at>clock_timestamp()) AND source.enabled=true
+      AND source.authorization_version=t.revision)`, params.Policy.MaxAttempts); err != nil {
+			return fmt.Errorf("recover expired webhook delivery leases: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE event_trigger_delivery_outbox d SET status='unknown',lease_owner='',lease_until=NULL,
 error_code='worker_lease_expired',updated_at=clock_timestamp()
-WHERE status='processing' AND lease_until<=clock_timestamp()`); err != nil {
-			return fmt.Errorf("mark expired webhook delivery leases unknown: %w", err)
+WHERE d.status='processing' AND d.lease_until<=clock_timestamp()`); err != nil {
+			return fmt.Errorf("mark stale webhook delivery leases unknown: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE event_trigger_delivery_outbox d SET status='failed',lease_owner='',lease_until=NULL,
 error_code='trigger_changed',updated_at=clock_timestamp()
@@ -395,6 +431,107 @@ RETURNING `+eventTriggerDeliveryColumns,
 		return nil
 	})
 	return updated.Delivery, err
+}
+
+// CommitEventTriggerPostOnly stores the event as a visible conversation
+// message, without creating a Task. The receipt-to-message link and message
+// share a transaction so a recovered delivery cannot post twice.
+func (s *Store) CommitEventTriggerPostOnly(ctx context.Context, params app.EventTriggerPostOnlyParams) (string, error) {
+	config, err := params.Trigger.Normalize()
+	delivery := params.Delivery
+	if err != nil || config.Action != eventtrigger.ActionPostOnly || delivery.Validate() != nil ||
+		delivery.Status != eventtrigger.DeliveryProcessing || delivery.OwnerID != config.OwnerID || delivery.TriggerID != config.ID ||
+		delivery.TriggerRevision != config.Revision || delivery.SecretVersion != config.SecretVersion ||
+		string(delivery.Protocol) != string(config.Protocol) || !containsDatabaseEventType(config.EventTypes, delivery.EventType) ||
+		!utf8.ValidString(params.Content) || strings.TrimSpace(params.Content) == "" || utf8.RuneCountInString(params.Content) > 32768 {
+		return "", domain.InvalidArgument("event_trigger_post_only", "webhook post_only receipt or message is invalid")
+	}
+	var messageID string
+	err = s.WithTx(ctx, func(tx pgx.Tx) error {
+		locked, err := lockEventTrigger(ctx, tx, config.OwnerID, string(config.ID))
+		if err != nil {
+			return err
+		}
+		current := locked.Config
+		if current.Revision != delivery.TriggerRevision || current.SecretVersion != delivery.SecretVersion ||
+			current.Protocol != config.Protocol || current.Action != eventtrigger.ActionPostOnly || !current.Enabled ||
+			!current.HasSecret || current.DeletedAt != nil ||
+			current.TargetConversationID != config.TargetConversationID || !containsDatabaseEventType(current.EventTypes, delivery.EventType) {
+			return domain.NewError(domain.CodeConflict, "webhook trigger configuration changed before post_only")
+		}
+		var authVersion int64
+		var sourceEnabled bool
+		if err := tx.QueryRow(ctx, `SELECT authorization_version,enabled FROM task_wait_event_sources
+WHERE owner_id=$1 AND source_kind='webhook' AND source_id=$2 FOR SHARE`, delivery.OwnerID, delivery.TriggerID).
+			Scan(&authVersion, &sourceEnabled); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.NewError(domain.CodeForbidden, "webhook source authorization is inactive")
+			}
+			return fmt.Errorf("read webhook post_only source authorization: %w", err)
+		}
+		if !sourceEnabled || authVersion != delivery.TriggerRevision {
+			return domain.NewError(domain.CodeConflict, "webhook source authorization changed before post_only")
+		}
+		currentDelivery, err := scanEventTriggerDelivery(tx.QueryRow(ctx, `SELECT `+eventTriggerDeliveryColumns+`
+FROM event_trigger_delivery_identities i JOIN event_trigger_delivery_outbox d ON d.receipt_id=i.receipt_id
+WHERE i.receipt_id=$1 AND i.trigger_id=$2 AND i.owner_id=$3 FOR UPDATE OF d`,
+			delivery.ReceiptID, delivery.TriggerID, delivery.OwnerID))
+		if err != nil {
+			return storeError("lock webhook post_only receipt", "event trigger delivery", err)
+		}
+		stored := currentDelivery.Delivery
+		var now time.Time
+		if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+			return fmt.Errorf("read database time for webhook post_only lease: %w", err)
+		}
+		if stored.Status != eventtrigger.DeliveryProcessing || stored.LeaseOwner != delivery.LeaseOwner ||
+			stored.LeaseVersion != delivery.LeaseVersion || stored.LeaseUntil == nil || !stored.LeaseUntil.After(now) ||
+			current.ExpiresAt != nil && !current.ExpiresAt.After(now) ||
+			stored.TriggerRevision != delivery.TriggerRevision || stored.SecretVersion != delivery.SecretVersion ||
+			stored.Protocol != delivery.Protocol || stored.EventType != delivery.EventType ||
+			!bytesEqualHash(stored.PayloadSHA256, delivery.PayloadSHA256) {
+			return domain.NewError(domain.CodeConflict, "webhook post_only delivery lease or identity changed")
+		}
+		if currentDelivery.ResultMessageID != "" {
+			messageID = currentDelivery.ResultMessageID
+			return nil
+		}
+		var targetModelID string
+		if err := tx.QueryRow(ctx, `SELECT model_id FROM conversations
+WHERE id=$1 AND owner_id=$2 AND project_id IS NULL FOR UPDATE`, current.TargetConversationID, current.OwnerID).
+			Scan(&targetModelID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.NewError(domain.CodeNotFound, "event trigger target conversation not found")
+			}
+			return fmt.Errorf("lock webhook post_only conversation: %w", err)
+		}
+		messageID, err = domain.NewMessageID()
+		if err != nil {
+			return fmt.Errorf("generate webhook post_only message ID: %w", err)
+		}
+		message := conversation.Message{
+			ID: messageID, ConversationID: current.TargetConversationID, OwnerID: current.OwnerID, ActorID: current.OwnerID,
+			Role: conversation.RoleAssistant, Content: params.Content, ModelID: targetModelID,
+			SourceKind: "event_trigger", SourceExchangeID: delivery.ReceiptID, DeliveryStatus: conversation.DeliveryApplied,
+		}
+		if err := validateMessage(message); err != nil {
+			return err
+		}
+		if err := insertMessage(ctx, tx, message); err != nil {
+			return err
+		}
+		result, err := tx.Exec(ctx, `UPDATE event_trigger_delivery_outbox SET result_message_id=$4,updated_at=clock_timestamp()
+WHERE receipt_id=$1 AND status='processing' AND lease_owner=$2 AND lease_version=$3 AND lease_until>clock_timestamp()
+  AND result_message_id IS NULL`, delivery.ReceiptID, delivery.LeaseOwner, delivery.LeaseVersion, messageID)
+		if err != nil {
+			return fmt.Errorf("link webhook post_only message to receipt: %w", err)
+		}
+		if result.RowsAffected() != 1 {
+			return domain.NewError(domain.CodeConflict, "webhook post_only delivery lease changed during commit")
+		}
+		return nil
+	})
+	return messageID, err
 }
 
 func (s *Store) PurgeExpiredEventTriggerDeliveryPayloads(ctx context.Context, limit int) (int64, error) {

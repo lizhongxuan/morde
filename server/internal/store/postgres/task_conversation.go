@@ -1173,6 +1173,15 @@ ORDER BY requested.message_id,link.attachment_id`, instanceID, ownerID, conversa
 }
 
 func (s *Store) SubmitTask(ctx context.Context, submission app.TaskSubmission) (app.TaskSubmissionResult, error) {
+	if submission.Source != nil {
+		source := *submission.Source
+		source.PayloadSHA256 = append([]byte(nil), source.PayloadSHA256...)
+		source.RequestSHA256 = append([]byte(nil), source.RequestSHA256...)
+		source.PermissionSHA256 = append([]byte(nil), source.PermissionSHA256...)
+		source.AllowedTools = append([]string{}, source.AllowedTools...)
+		source.ResourceIDs = append([]string{}, source.ResourceIDs...)
+		submission.Source = &source
+	}
 	if submission.Task.FileDeliveryIntent == "" {
 		submission.Task.FileDeliveryIntent = task.FileDeliveryNone
 	}
@@ -1270,7 +1279,14 @@ func (s *Store) SubmitTask(ctx context.Context, submission app.TaskSubmission) (
 	if submission.Idempotency.OwnerID != submission.Task.InitiatorID {
 		return app.TaskSubmissionResult{}, domain.InvalidArgument("owner_id", "task initiator does not match idempotency owner")
 	}
+	if submission.Source != nil {
+		if err := submission.Source.Validate(submission); err != nil {
+			return app.TaskSubmissionResult{}, err
+		}
+	}
 
+	// Keep the source lease/configuration check, Task graph, idempotency row,
+	// and durable source mapping inside this transaction.
 	var result app.TaskSubmissionResult
 	err = s.WithTx(ctx, func(tx pgx.Tx) error {
 		serviceInstanceID := ""
@@ -1285,11 +1301,52 @@ func (s *Store) SubmitTask(ctx context.Context, submission app.TaskSubmission) (
 				return err
 			}
 		}
+		if submission.Source != nil {
+			_, existingResult, found, err := loadTaskSubmissionSourceResult(ctx, tx, submission.Source.OwnerID,
+				submission.Source.SourceID, submission.Source.ReceiptID, submission.Source)
+			if err != nil {
+				return err
+			}
+			if found {
+				result = existingResult
+				result.Replayed = true
+				return nil
+			}
+			if err := lockEventTriggerTaskSubmissionSource(ctx, tx, *submission.Source, submission.Task); err != nil {
+				// Another submitter may have committed the exact source mapping while
+				// this transaction waited for the delivery lease. Reconcile that
+				// durable result before returning a stale lease/configuration error.
+				_, existingResult, found, sourceErr := loadTaskSubmissionSourceResult(ctx, tx, submission.Source.OwnerID,
+					submission.Source.SourceID, submission.Source.ReceiptID, submission.Source)
+				if sourceErr != nil {
+					return sourceErr
+				}
+				if found {
+					result = existingResult
+					result.Replayed = true
+					return nil
+				}
+				return err
+			}
+		}
 		stored, replay, err := reserveIdempotency(ctx, tx, submission.Idempotency, submission.Task.ID, message.ID)
 		if err != nil {
 			return err
 		}
 		if replay {
+			if submission.Source != nil {
+				_, existingResult, found, err := loadTaskSubmissionSourceResult(ctx, tx, submission.Source.OwnerID,
+					submission.Source.SourceID, submission.Source.ReceiptID, submission.Source)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return domain.NewError(domain.CodeInvalidState, "Task source idempotency record has no source mapping")
+				}
+				result = existingResult
+				result.Replayed = true
+				return nil
+			}
 			result, err = loadSubmissionResult(ctx, tx, submission.Task.OwnerID, stored.ResourceID, stored.RelatedID)
 			if err == nil {
 				result.Replayed = true
@@ -1395,6 +1452,11 @@ func (s *Store) SubmitTask(ctx context.Context, submission app.TaskSubmission) (
 			accountObjectChange{OwnerID: message.OwnerID, ObjectType: "message", ObjectID: message.ID, Operation: "upsert", MutationID: submission.Idempotency.Key},
 		); err != nil {
 			return err
+		}
+		if submission.Source != nil {
+			if err := insertTaskSubmissionSource(ctx, tx, *submission.Source, submission.Task.ID, message.ID); err != nil {
+				return err
+			}
 		}
 		result, err = loadSubmissionResult(ctx, tx, submission.Task.OwnerID, submission.Task.ID, message.ID)
 		return err

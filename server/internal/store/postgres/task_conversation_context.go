@@ -581,6 +581,7 @@ LEFT JOIN conversation_fork_message_contents fork_output
  ON fork_output.branch_message_id=m.id AND fork_output.branch_owner_id=m.owner_id AND fork_output.branch_conversation_id=m.conversation_id
 WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.sequence <= $3
   AND m.source_kind<>'task_result_review'
+  AND m.source_kind<>'event_trigger'
   AND ($5::text[] IS NULL OR m.id=ANY($5::text[]))
   AND EXISTS (SELECT 1 FROM conversations scoped WHERE scoped.id=m.conversation_id AND scoped.owner_id=m.owner_id
     AND (scoped.project_id IS NOT NULL OR m.actor_id=scoped.owner_id))

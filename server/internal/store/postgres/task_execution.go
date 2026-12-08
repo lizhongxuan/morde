@@ -1825,12 +1825,12 @@ WHERE owner_id=$1 AND source_kind=$2 AND source_id=$3 AND enabled FOR SHARE`,
 		}
 		var state task.WaitState
 		var allowedEventTypes []string
-		var expiresAt time.Time
+		var notExpired bool
 		var leaseOwner string
 		var leaseVersion, waitAuthorizationVersion int64
-		err = tx.QueryRow(ctx, `SELECT state,wake_event_types,expires_at,lease_owner,lease_version,authorization_version
+		err = tx.QueryRow(ctx, `SELECT state,wake_event_types,expires_at>clock_timestamp(),lease_owner,lease_version,authorization_version
 FROM task_external_waits WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 FOR UPDATE`,
-			event.TaskID, event.TaskRevision, event.WaitSequence).Scan(&state, &allowedEventTypes, &expiresAt, &leaseOwner,
+			event.TaskID, event.TaskRevision, event.WaitSequence).Scan(&state, &allowedEventTypes, &notExpired, &leaseOwner,
 			&leaseVersion, &waitAuthorizationVersion)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -1840,7 +1840,7 @@ FROM task_external_waits WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 F
 		}
 		if waitAuthorizationVersion != event.TaskAuthorizationVersion ||
 			(state != task.WaitStatePrepared && state != task.WaitStateActive && state != task.WaitStateReady) ||
-			!expiresAt.After(time.Now()) || !containsString(allowedEventTypes, event.EventType) {
+			!notExpired || !containsString(allowedEventTypes, event.EventType) {
 			return nil
 		}
 		if state == task.WaitStatePrepared {

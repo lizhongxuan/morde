@@ -166,10 +166,26 @@ type AgentToolDefinition struct {
 	RequiredScope     identity.Scope
 	MCPConnectorID    string
 	MCPRemoteToolName string
+	WriteScope        AgentToolWriteScope
+	ResourceID        string
 	// WaitCapable marks tools whose call must be checkpointed before dispatch
 	// because they may durably release the Task lease while waiting.
 	WaitCapable bool
 }
+
+// AgentToolWriteScope is a server-owned concurrency classification. Empty or
+// unknown values are treated as Task-wide writes by the admission Store.
+type AgentToolWriteScope string
+
+const (
+	AgentToolWriteScopeReadOnly      AgentToolWriteScope = "read_only"
+	AgentToolWriteScopeControl       AgentToolWriteScope = "control"
+	AgentToolWriteScopeWorkspace     AgentToolWriteScope = "workspace"
+	AgentToolWriteScopeWorkspaceFile AgentToolWriteScope = "workspace_file"
+	AgentToolWriteScopeHost          AgentToolWriteScope = "host"
+	AgentToolWriteScopeDevice        AgentToolWriteScope = "device"
+	AgentToolWriteScopeConnector     AgentToolWriteScope = "connector"
+)
 
 type AgentToolPreparationStatus string
 
