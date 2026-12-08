@@ -14,16 +14,16 @@
 ## 一、消息可回告，主 Agent 按需建单
 
 
-- [ ] **MA01（进行中：本地验收完成，待远端真实验收）补齐原会话回告与发布去重**
+- [ ] **MA01（进行中：本地验收完成；远端真实验收待有效账号与模型凭据）补齐原会话回告与发布去重**
   - **改动。** 在消息受理、路由异常和 Task 结果发布入口接入同一归属规则，将 Turn 或 Task 当前修订的结案与 outbox 同事务保存。承接、每次等待及最终结果各有稳定事件身份，重连补读。主 Agent 选择回复内容。主 Agent 不可用时，系统按已确认事实回告，仍可恢复时发布阶段状态。存储受理失败直接返回错误。[Task 结果发布](../../server/internal/store/postgres/task_outcome_publication.go) · [投递记录](../../server/internal/store/postgres/task_terminal_delivery_outbox.go)
   - **验收。** 在旧入口复现模型预算预留拒绝、工具无回执和结果未知，记录首次有用反馈与正式交付基线。注入重复投递、发布后断线及 Agent 回复与兜底并发，原会话每个事件只出现一次，最终结论只有一份。先前的等待说明与后来确认的结果均可补读，投递、用户已读和用户确认分别记录。保留可重放基线输入和环境。
   - **验证进度（2026-12-08）。** 已实现 Task 最终结果的显式点击确认，发布、已读、确认分开记录；服务端以发起人、会话、Task 修订和正式结果消息绑定，重复点击幂等。定向 Go/API/PostgreSQL 并发测试、Worker 预算拒绝/缺回执/未知结果回归通过；`make lint`、PC 按钮测试与 `npm run typecheck` 通过。iOS 确认解码用例 1/1 通过；将本次暂存补丁应用到干净源码副本后，Xcode Simulator `build-for-testing` 退出码 0。可回放输入：预算预留拒绝“看看今天有什么新闻。”、缺回执“Find the synthetic research update.”、终态结果未知不重派发。以上用隔离数据库与模拟执行，没有有效的真实“受理→首次有用反馈→正式交付”耗时基线。实际 `make pc` 已启动，但当时服务器未公布新能力，未点击任何真实任务；iOS UI 同样未完成端到端点击验收。
   - **本地 PC 验收（2026-12-09）。** 为让隔离服务与生产一样公布确认能力并注册确认接口，`conversation_browser_acceptance_test.go` 注入 `ConversationResultConfirmationService`。通过 `make pc` 连接 loopback 隔离服务，以合成模型验证直接回复、主 Agent 建立后台 Task、最终结果回到原会话；点击“确认收到结果”后界面显示“已确认收到”，数据库留下唯一确认记录，绑定当前用户、会话、Task 修订及正式结果消息。`TestConversationBrowserAcceptance` 通过（244.999 秒）。这是本地 UI 与合成模型验收，不代表真实模型或远端部署验收。
-  - **本地 iOS UI 验收（2026-12-09）。** 新增 `testPublishedTaskResultCanBeConfirmedInNativeChat`，在 iPhone 17 / iOS 27.2 Simulator 用 loopback HTTP Portal 夹具登录、读取已发布最终结果、点击“确认收到结果”，并检查界面变为“已确认收到”、夹具恰好收到一次确认 POST。`xcodebuild test` 定向运行 1/1 通过（xcresult：`/tmp/morde-ma01-ios-confirmation-20261209.xcresult`）。这是原生 UI 与合成服务验收，不替代远端真实账号及模型验收。
+  - **本地 iOS UI 验收（2026-12-09）。** 新增 `testPublishedTaskResultCanBeConfirmedInNativeChat`，在 iPhone 17 / iOS 27.2 Simulator 用 loopback HTTP Portal 夹具登录、读取已发布最终结果、点击“确认收到结果”，并检查界面变为“已确认收到”、夹具恰好收到一次确认 POST。当前 `release` 候选再次定向运行 `xcodebuild test`，1/1 通过（xcresult：`/tmp/morde-ma01-ios-confirmation-release-20261209.xcresult`）。这是原生 UI 与合成服务验收，不替代远端真实账号及模型验收。
 
   - **远端部署（2026-12-09）。** `release@838a4ebe` 已推送并由现有 `remote-release.sh` 拉取、备份和部署；数据库迁移从 `315` 到 `341`。Portal 重启后 `/healthz` 正常、`/readyz` 返回 200，`/api/capabilities` 公布 `conversation_result_confirmations_v1`。部署前 P0 smoke 为 `5 pass / 0 fail / 5 exception`；T01/T26/T36 因未配置 `CH_TEST_DATABASE_URL` 跳过数据库测试，T10/T43 要求真实 PC/DSH，均不构成通过证据。部署使用已验证完整性的既有备份；远端 DSH 镜像已切换为与本次 Runtime 源码匹配的固定摘要。
   - **真实客户端阻塞（2026-12-09）。** 当前源码版 `morde-pc` 已连接该 Portal；登录请求收到 HTTP 401“用户名或密码错误”。服务端确认 `admin` 账号存在、状态为 approved、角色为 super_admin，但给定凭据未通过验证；未继续重试、未修改账号。本地 PC 与 iOS 合成 UI 验收均已通过，但真实 PC/iOS 结果确认与真实模型交互尚未执行。此前授权的 DeepSeek 凭据探针也返回 HTTP 401，不能作为可用模型凭据。
-  - **发布进度。** MA01 代码及相关 iOS、设计和 TODO 改动已包含在 `release@838a4ebe`，本地 `release` 与 `origin/release` 对齐。远端已部署该提交；工作区其他未提交文件未纳入本次发布。
+  - **发布进度（2026-12-09）。** MA01 服务端与 PC 功能提交 `838a4ebe` 已部署；当前 `release` 与 `origin/release` 对齐于 `dd963052`，iOS UI 用例和本 TODO 的最新验证记录已在该分支。远端只读复核仍显示源码 `release@838a4ebe`、Portal active、health `ok`、readiness `200`；尚未把 `838a4ebe` 之后的 release 内容再次部署到服务器。
   - **下一步。** 需要一个能登录该测试 Portal 的专用测试账号及可用密码；真实模型验收还需测试服务已配置的可用模型，或有效 DeepSeek API 凭据。收到后继续真实 PC 对话、结果确认和 iOS 同账号验收，并记录结果。MA01 完成前不开始 MA02。
 
 - [ ] **MA02（未开始，依赖 MA01）个人及项目消息进入 DSH 主 Agent**
