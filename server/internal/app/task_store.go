@@ -119,6 +119,7 @@ type TaskOutcome struct {
 	TaskRevision int64
 	Kind         TaskOutcomeKind
 	MessageID    string
+	ConfirmedAt  *time.Time
 }
 
 type TaskK2Projection struct {

@@ -561,6 +561,19 @@ WHERE id=$1 AND owner_id=$2 AND conversation_id=$3 AND actor_id=$4 AND role='ass
 			}
 			outcome = &app.TaskOutcome{TaskRevision: *projected[0].CurrentRevision,
 				Kind: app.TaskOutcomeKind(outcomeKind), MessageID: outcomeMessageID}
+			if outcome.Kind == app.TaskOutcomeKindFinal && row.InitiatorID == ownerID {
+				var confirmedAt pgtype.Timestamptz
+				confirmationErr := tx.QueryRow(ctx, `SELECT confirmed_at FROM conversation_result_confirmations
+WHERE actor_id=$1 AND task_id=$2 AND task_revision=$3 AND message_id=$4`, ownerID, row.ID,
+					*projected[0].CurrentRevision, outcomeMessageID).Scan(&confirmedAt)
+				if confirmationErr != nil && !errors.Is(confirmationErr, pgx.ErrNoRows) {
+					return fmt.Errorf("read Task result confirmation: %w", confirmationErr)
+				}
+				if confirmedAt.Valid {
+					confirmed := confirmedAt.Time
+					outcome.ConfirmedAt = &confirmed
+				}
+			}
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("read current Task outcome publication: %w", err)
 		}

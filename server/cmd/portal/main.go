@@ -1054,6 +1054,10 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("initialize conversation result read receipts: %w", err)
 	}
+	conversationResultConfirmations, err := app.NewConversationResultConfirmationService(store)
+	if err != nil {
+		return fmt.Errorf("initialize conversation result confirmations: %w", err)
+	}
 	apiHandler, err := api.New(api.Deps{
 		Hosts: hosts, HostSharing: hostSharing, HostReplicas: hostReplicas, HostUsage: hostUsageService, TLSAuthorizer: hosts, Verifier: credentials, Auth: authAdapter{service: credentials, users: users},
 		WorkspaceOps: workspaces, AgentWorkspaceFiles: agentWorkspaceFiles,
@@ -1094,6 +1098,7 @@ func serve(ctx context.Context, configPath string) error {
 		AdminOperations:              adminOperations,
 		ConversationDeliveryReceipts: store,
 		ResultReadReceipts:           conversationResultReadReceipts,
+		ResultConfirmations:          conversationResultConfirmations,
 		DeliveryReceiptTraceOrigin:   store,
 		Observability: api.AdminObservabilityDeps{Reader: store, LinkWriter: store,
 			Logs: store, LogHealth: portalCorrelatedLogHealth{store: correlatedLogs},

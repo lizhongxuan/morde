@@ -226,11 +226,17 @@ type taskValidationResponse struct {
 }
 
 type taskOutcomeResponse struct {
-	Version      int    `json:"version"`
-	State        string `json:"state"`
-	TaskRevision int64  `json:"task_revision"`
-	Kind         string `json:"kind"`
-	MessageID    string `json:"message_id"`
+	Version      int                              `json:"version"`
+	State        string                           `json:"state"`
+	TaskRevision int64                            `json:"task_revision"`
+	Kind         string                           `json:"kind"`
+	MessageID    string                           `json:"message_id"`
+	Confirmation *taskOutcomeConfirmationResponse `json:"confirmation,omitempty"`
+}
+
+type taskOutcomeConfirmationResponse struct {
+	State       string     `json:"state"`
+	ConfirmedAt *time.Time `json:"confirmed_at"`
 }
 
 type taskConversationTargetResponse struct {
@@ -2100,6 +2106,17 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 		}
 		response.Outcome = &taskOutcomeResponse{Version: 1, State: "published", TaskRevision: outcome.TaskRevision,
 			Kind: string(outcome.Kind), MessageID: outcome.MessageID}
+		if outcome.Kind == app.TaskOutcomeKindFinal {
+			confirmation := &taskOutcomeConfirmationResponse{State: "pending"}
+			if outcome.ConfirmedAt != nil {
+				if outcome.ConfirmedAt.IsZero() {
+					return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
+				}
+				confirmation.State = "confirmed"
+				confirmation.ConfirmedAt = outcome.ConfirmedAt
+			}
+			response.Outcome.Confirmation = confirmation
+		}
 	}
 	if value.RequirementManifestConfirmation != nil {
 		if value.Plan == nil || value.Plan.RequirementManifest == nil || !value.RequirementManifestConfirmation.RequirementsCompleteAttested ||

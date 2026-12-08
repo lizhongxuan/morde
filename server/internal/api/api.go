@@ -114,6 +114,7 @@ type Deps struct {
 	Observability                AdminObservabilityDeps
 	ConversationDeliveryReceipts conversationDeliveryReceiptRecorder
 	ResultReadReceipts           conversationResultReadReceiptService
+	ResultConfirmations          conversationResultConfirmationService
 	DeliveryReceiptTraceOrigin   app.TaskObservabilityContextReader
 	AdminModelBudgetDefaults     AdminModelBudgetDefaultService
 	AdminModelDefaults           AdminModelDefaultService
@@ -232,6 +233,9 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	}
 	if deps.ResultReadReceipts != nil {
 		group.POST("/conversation-result-read-receipts", h.recordConversationResultReadReceipt)
+	}
+	if deps.ResultConfirmations != nil {
+		group.POST("/conversation-result-confirmations", h.confirmConversationResult)
 	}
 	registerCodexRoutes(group, deps.Codex)
 	RegisterProjectRoutes(group, deps.Projects)

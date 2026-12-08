@@ -77,6 +77,9 @@ func (h *api) capabilities(c *gin.Context) {
 	if h.deps.ResultReadReceipts != nil {
 		features = append(features, "conversation_result_read_receipts_v1")
 	}
+	if h.deps.ResultConfirmations != nil {
+		features = append(features, "conversation_result_confirmations_v1")
+	}
 	if conversationAutoRoutingAvailable {
 		features = append(features, "conversation_auto_routing_v1")
 		if h.deps.ConversationChanges != nil {

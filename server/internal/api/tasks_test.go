@@ -735,8 +735,16 @@ func TestTaskResponseIncludesVersionedFormalOutcomeReference(t *testing.T) {
 		t.Fatalf("formal Task outcome response = %#v err=%v", view.Outcome, err)
 	}
 	encoded, err := json.Marshal(view)
-	if err != nil || !strings.Contains(string(encoded), `"outcome":{"version":1,"state":"published","task_revision":3,"kind":"final","message_id":"m1234567"}`) {
+	if err != nil || !strings.Contains(string(encoded), "\"confirmation\":{\"state\":\"pending\",\"confirmed_at\":null}") {
 		t.Fatalf("versioned formal outcome was not encoded: %s err=%v", encoded, err)
+	}
+	confirmedAt := time.Date(2026, 12, 8, 1, 2, 3, 0, time.UTC)
+	value.Outcome.ConfirmedAt = &confirmedAt
+	view, err = toTaskResponse(value)
+	if err != nil || view.Outcome == nil || view.Outcome.Confirmation == nil ||
+		view.Outcome.Confirmation.State != "confirmed" || view.Outcome.Confirmation.ConfirmedAt == nil ||
+		!view.Outcome.Confirmation.ConfirmedAt.Equal(confirmedAt) {
+		t.Fatalf("confirmed formal outcome response = %#v err=%v", view.Outcome, err)
 	}
 
 	value.Outcome.TaskRevision++
