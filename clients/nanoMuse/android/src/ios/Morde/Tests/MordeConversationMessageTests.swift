@@ -61,6 +61,22 @@ final class MordeConversationMessageTests: XCTestCase {
         XCTAssertNotNil(receipt(message, nil), "Older Task responses keep their existing exact-revision fallback")
     }
 
+    func testTaskOutcomeConfirmationDecodesSeparatelyFromDeliveryAndRead() throws {
+        let pendingJSON = #"{"version":1,"state":"published","task_revision":2,"kind":"final","message_id":"m1234567","confirmation":{"state":"pending","confirmed_at":null}}"#
+        let confirmedJSON = #"{"version":1,"state":"published","task_revision":2,"kind":"final","message_id":"m1234567","confirmation":{"state":"confirmed","confirmed_at":"2026-12-08T12:00:00Z"}}"#
+        let legacyJSON = #"{"version":1,"state":"published","task_revision":2,"kind":"final","message_id":"m1234567"}"#
+
+        let pending = try JSONDecoder().decode(MordeTaskOutcomeProjection.self, from: Data(pendingJSON.utf8))
+        let confirmed = try JSONDecoder().decode(MordeTaskOutcomeProjection.self, from: Data(confirmedJSON.utf8))
+        let legacy = try JSONDecoder().decode(MordeTaskOutcomeProjection.self, from: Data(legacyJSON.utf8))
+
+        XCTAssertEqual(pending.confirmation?.state, "pending")
+        XCTAssertNil(pending.confirmation?.confirmed_at)
+        XCTAssertEqual(confirmed.confirmation?.state, "confirmed")
+        XCTAssertEqual(confirmed.confirmation?.confirmed_at, "2026-12-08T12:00:00Z")
+        XCTAssertNil(legacy.confirmation, "Older servers keep their prior outcome contract")
+    }
+
     func testColdReconnectCanReportPersistedFinalWithoutActiveTaskSnapshot() throws {
         let payload = #"{"id":"m1234567","conversation_id":"c1234567","actor_id":"u1234567","sequence":42,"task_id":"q1234567","role":"assistant","content":"Only the dates were compared","delivery_status":"applied","output_status":"completed","output_task_revision":2,"output_result_event_sequence":17}"#
         func decode(_ value: String) throws -> MordeClientMessage {
