@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -27,6 +29,13 @@ COALESCE(host_id,''),COALESCE(host_owner_id,''),COALESCE(host_owner_execution_ep
 COALESCE(host_runtime_generation,0),COALESCE(host_runtime_instance_id,''),COALESCE(host_control_version,0),
 COALESCE(host_member_grant_version::text,''),COALESCE(project_host_resource_version,0),
 expires_at,responded_at,response_ciphertext,response_digest`
+
+const maxPendingConversationTurnGates = 32
+const conversationTurnGateAskUserToolName = "ask_user"
+
+func validTurnGateQuestion(value string) bool {
+	return utf8.ValidString(value) && !strings.ContainsRune(value, '\x00') && strings.TrimSpace(value) != "" && utf8.RuneCountInString(value) <= 4096
+}
 
 func scanConversationTurnGate(row pgx.Row) (app.ConversationTurnGate, error) {
 	var value app.ConversationTurnGate
@@ -65,6 +74,200 @@ func turnGateDigest(value any) ([]byte, error) {
 
 func turnGateTimesEqual(left, right *time.Time) bool {
 	return left == nil && right == nil || left != nil && right != nil && left.Equal(*right)
+}
+
+// ListPendingConversationTurnGates returns bounded, exact-message pending
+// requests after rechecking the current conversation, token and target fence.
+func (s *Store) ListPendingConversationTurnGates(ctx context.Context, principal identity.Principal,
+	conversationID, messageID string) ([]app.ConversationTurnGate, error) {
+	if ctx == nil || !domain.ValidUserID(principal.UserID) || !domain.ValidConversationID(conversationID) ||
+		!domain.ValidMessageID(messageID) || !principal.HasScope(identity.ScopeTaskControl) ||
+		(principal.Kind != identity.KindSession && principal.Kind != identity.KindClient) {
+		return nil, domain.InvalidArgument("turn_gate", "Turn request identity is invalid")
+	}
+	var values []app.ConversationTurnGate
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT `+turnGateColumns+` FROM conversation_turn_gates g
+WHERE g.actor_id=$1 AND g.conversation_id=$2 AND g.message_id=$3 AND g.status='pending'
+ AND EXISTS(SELECT 1 FROM conversation_message_routes r WHERE r.service_instance_id=g.service_instance_id
+   AND r.message_id=g.message_id AND r.owner_id=g.owner_id AND r.actor_id=g.actor_id AND r.conversation_id=g.conversation_id
+   AND r.state='waiting_user' AND r.main_agent_tools_enabled AND r.main_agent_dispatch_closed=false)
+ORDER BY g.version DESC LIMIT $4`, principal.UserID, conversationID, messageID, maxPendingConversationTurnGates+1)
+		if err != nil {
+			return fmt.Errorf("list pending Turn requests: %w", err)
+		}
+		pending := make([]app.ConversationTurnGate, 0, maxPendingConversationTurnGates)
+		for rows.Next() {
+			value, err := scanConversationTurnGate(rows)
+			if err != nil {
+				rows.Close()
+				return fmt.Errorf("read pending Turn request: %w", err)
+			}
+			pending = append(pending, value)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("iterate pending Turn requests: %w", err)
+		}
+		rows.Close()
+		if len(pending) > maxPendingConversationTurnGates {
+			return domain.NewError(domain.CodeResultTooLarge, "too many pending requests are attached to this message")
+		}
+		values = make([]app.ConversationTurnGate, 0, len(pending))
+		for _, peek := range pending {
+			if _, _, err := lockTurnGateEnvironment(ctx, tx, peek.ActorID, peek.ProjectID, peek.Host.ID); err != nil {
+				return err
+			}
+			routeState, err := lockTurnGateReceipt(ctx, tx, peek, principal)
+			if err != nil {
+				return err
+			}
+			if routeState != "waiting_user" {
+				continue
+			}
+			current, err := scanConversationTurnGate(tx.QueryRow(ctx, `SELECT `+turnGateColumns+` FROM conversation_turn_gates
+WHERE id=$1 AND actor_id=$2 AND conversation_id=$3 AND message_id=$4 FOR SHARE`, peek.ID,
+				principal.UserID, conversationID, messageID))
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if current.Status == "pending" {
+				values = append(values, current)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+// PendingConversationTurnGateQuestion is called before a completed main Turn
+// is published. It holds the current route/session/privacy fence and only
+// returns a question backed by the exact checkpoint page that issued it.
+func (s *Store) PendingConversationTurnGateQuestion(ctx context.Context,
+	claim app.ConversationRouteClaim) (string, bool, error) {
+	identity := app.ConversationMainAgentIdentityForClaim(claim)
+	if ctx == nil || app.ValidateConversationMainAgentIdentity(claim, identity) != nil || !claim.MainAgentToolsEnabled {
+		return "", false, domain.InvalidArgument("turn_gate", "Turn request identity is invalid")
+	}
+	var question string
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		if err := lockMainAgentCheckpointClaim(ctx, tx, claim); err != nil {
+			return err
+		}
+		gate, err := scanConversationTurnGate(tx.QueryRow(ctx, `SELECT `+turnGateColumns+` FROM conversation_turn_gates
+WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND message_id=$5
+ AND session_id=$6 AND kind='clarification' AND status='pending' ORDER BY version LIMIT 1 FOR SHARE`,
+			identity.ServiceInstanceID, identity.OwnerID, identity.ActorID, identity.ConversationID, claim.Message.ID, identity.SessionID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if gate.ToolName != conversationTurnGateAskUserToolName || gate.Version < 1 || gate.CheckpointThrough < 0 ||
+			gate.AuthorizationVersion != claim.Authorization.Version || len(gate.RequestDigest) != sha256.Size ||
+			!validTurnGateQuestion(gate.Question) {
+			return domain.NewError(domain.CodeConflict, "Turn clarification identity changed")
+		}
+		inputDigest, inputErr := turnGateDigest(claim.Input)
+		authDigest, authErr := turnGateDigest(claim.Authorization)
+		if inputErr != nil || authErr != nil || !bytes.Equal(inputDigest, gate.RouteInputDigest) || !bytes.Equal(authDigest, gate.AuthorizationDigest) {
+			return domain.NewError(domain.CodeConflict, "Turn clarification authorization changed")
+		}
+		if err := requireConversationTurnGateCheckpointInHistory(ctx, tx, gate); err != nil {
+			return err
+		}
+		question = gate.Question
+		return nil
+	})
+	return question, question != "", err
+}
+
+// ListResolvedConversationTurnGates returns only answered clarification calls
+// owned by the current resumed main-Agent route and durable DSH session.
+func (s *Store) ListResolvedConversationTurnGates(ctx context.Context,
+	claim app.ConversationRouteClaim) ([]app.ConversationTurnGate, error) {
+	identity := app.ConversationMainAgentIdentityForClaim(claim)
+	if ctx == nil || app.ValidateConversationMainAgentIdentity(claim, identity) != nil || !claim.MainAgentToolsEnabled {
+		return nil, domain.InvalidArgument("turn_gate", "Turn resolution identity is invalid")
+	}
+	var values []app.ConversationTurnGate
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		if err := lockMainAgentCheckpointClaim(ctx, tx, claim); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT `+turnGateColumns+` FROM conversation_turn_gates
+WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND message_id=$5
+ AND session_id=$6 AND kind='clarification' AND status='answered' ORDER BY version LIMIT $7`,
+			identity.ServiceInstanceID, identity.OwnerID, identity.ActorID, identity.ConversationID, claim.Message.ID,
+			identity.SessionID, maxPendingConversationTurnGates+1)
+		if err != nil {
+			return fmt.Errorf("list resolved Turn requests: %w", err)
+		}
+		values = make([]app.ConversationTurnGate, 0, maxPendingConversationTurnGates)
+		for rows.Next() {
+			gate, err := scanConversationTurnGate(rows)
+			if err != nil {
+				rows.Close()
+				return fmt.Errorf("read resolved Turn request: %w", err)
+			}
+			values = append(values, gate)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("iterate resolved Turn requests: %w", err)
+		}
+		rows.Close()
+		if len(values) > maxPendingConversationTurnGates {
+			return domain.NewError(domain.CodeResultTooLarge, "too many resolved requests are attached to this message")
+		}
+		for _, gate := range values {
+			if gate.ToolName != conversationTurnGateAskUserToolName || gate.Version < 1 || gate.CheckpointThrough < 0 ||
+				gate.AuthorizationVersion != claim.Authorization.Version || len(gate.RequestDigest) != sha256.Size ||
+				len(gate.ResponseCiphertext) == 0 || len(gate.ResponseDigest) != sha256.Size ||
+				!validTurnGateQuestion(gate.Question) {
+				return domain.NewError(domain.CodeConflict, "Turn clarification identity changed")
+			}
+			inputDigest, inputErr := turnGateDigest(claim.Input)
+			authDigest, authErr := turnGateDigest(claim.Authorization)
+			if inputErr != nil || authErr != nil || !bytes.Equal(inputDigest, gate.RouteInputDigest) ||
+				!bytes.Equal(authDigest, gate.AuthorizationDigest) {
+				return domain.NewError(domain.CodeConflict, "Turn clarification authorization changed")
+			}
+			if _, _, err := lockTurnGateEnvironment(ctx, tx, gate.ActorID, gate.ProjectID, ""); err != nil {
+				return err
+			}
+			if err := requireConversationTurnGateCheckpointInHistory(ctx, tx, gate); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+func requireConversationTurnGateCheckpointInHistory(ctx context.Context, tx pgx.Tx, gate app.ConversationTurnGate) error {
+	var exists bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_main_agent_checkpoint_pages
+WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND session_id=$5
+ AND through_sequence=$6 AND digest=$7)`, gate.ServiceInstanceID, gate.OwnerID, gate.ActorID, gate.ConversationID,
+		gate.SessionID, gate.CheckpointThrough, gate.CheckpointDigest).Scan(&exists)
+	if err != nil {
+		return fmt.Errorf("verify Turn request checkpoint: %w", err)
+	}
+	if !exists {
+		return domain.NewError(domain.CodeConflict, "original Turn checkpoint changed")
+	}
+	return nil
 }
 
 // lockTurnGateEnvironment follows project → execution gates → Host →
@@ -157,10 +360,11 @@ func lockPreparedTurnGateCall(ctx context.Context, tx pgx.Tx, call app.MainConve
 			return err
 		}
 	}
-	var modelID, toolName, state string
+	var modelID, toolName, state, dispatchOwner string
 	var digest []byte
-	var authorizationVersion, through int64
-	err = tx.QueryRow(ctx, `SELECT t.model_call_id,t.tool_name,t.request_digest,t.state,t.authorization_version,t.checkpoint_through_sequence
+	var authorizationVersion, through, dispatchVersion int64
+	err = tx.QueryRow(ctx, `SELECT t.model_call_id,t.tool_name,t.request_digest,t.state,t.authorization_version,t.checkpoint_through_sequence,
+t.dispatch_lease_owner,t.dispatch_lease_version
 FROM conversation_main_agent_tool_calls t
 JOIN conversation_main_agent_issued_tool_calls i ON i.message_id=t.message_id AND i.session_id=t.session_id
  AND i.call_id=t.call_id AND i.actor_id=t.actor_id AND i.model_call_id=t.model_call_id
@@ -168,8 +372,11 @@ JOIN conversation_main_agent_issued_tool_calls i ON i.message_id=t.message_id AN
 JOIN conversation_main_agent_model_calls m ON m.actor_id=i.actor_id AND m.call_id=i.model_call_id AND m.state='settled'
 WHERE t.message_id=$1 AND t.session_id=$2 AND t.call_id=$3 AND t.actor_id=$4 FOR UPDATE OF t`,
 		call.Claim.Message.ID, call.Identity.SessionID, call.Call.CallID, call.Identity.ActorID).
-		Scan(&modelID, &toolName, &digest, &state, &authorizationVersion, &through)
-	if err != nil || state != "prepared" || modelID != call.ModelCallID || toolName != call.Call.Name ||
+		Scan(&modelID, &toolName, &digest, &state, &authorizationVersion, &through, &dispatchOwner, &dispatchVersion)
+	stateMatches := state == "prepared" && dispatchOwner == "" && dispatchVersion == 0 ||
+		(state == "dispatched" || state == "unknown") && dispatchOwner == call.DispatchLeaseOwner &&
+			dispatchVersion == call.DispatchLeaseVersion && call.DispatchLeaseOwner != "" && call.DispatchLeaseVersion > 0
+	if err != nil || !stateMatches || modelID != call.ModelCallID || toolName != call.Call.Name ||
 		!bytes.Equal(digest, call.RequestDigest) || authorizationVersion != call.Claim.Authorization.Version || through != call.ThroughSequence {
 		return domain.NewError(domain.CodeConflict, "Turn tool call is not the exact prepared model request")
 	}
@@ -280,57 +487,60 @@ NULLIF($29,'')::uuid,NULLIF($30,0),$31) RETURNING `+turnGateColumns,
 // lockTurnGateReceipt does not require the original Worker lease: the user
 // may reply after it is released. It still checks both credentials, project
 // membership and the immutable accepted authorization/input snapshots.
-func lockTurnGateReceipt(ctx context.Context, tx pgx.Tx, gate app.ConversationTurnGate, principal identity.Principal) error {
+func lockTurnGateReceipt(ctx context.Context, tx pgx.Tx, gate app.ConversationTurnGate,
+	principal identity.Principal) (string, error) {
 	if principal.UserID != gate.ActorID {
-		return domain.NewError(domain.CodeNotFound, "Turn request not found")
+		return "", domain.NewError(domain.CodeNotFound, "Turn request not found")
 	}
 	receipt := app.ConversationMessageReceipt{ServiceInstanceID: gate.ServiceInstanceID,
 		Message: conversation.Message{OwnerID: gate.OwnerID, ActorID: gate.ActorID, ConversationID: gate.ConversationID},
 		Input:   app.ConversationRoutingInput{ProjectID: gate.ProjectID}}
 	if err := lockConversationReceiptScopeInTx(ctx, tx, receipt); err != nil {
-		return err
+		return "", err
 	}
 	if err := authorizePersonalMutationInTx(ctx, tx, principal); err != nil {
-		return err
+		return "", err
 	}
 	var currentScopes []string
 	if err := tx.QueryRow(ctx, `SELECT scopes FROM tokens WHERE id=$1 AND owner_id=$2 FOR SHARE`,
 		principal.TokenID, principal.UserID).Scan(&currentScopes); err != nil {
-		return domain.NewError(domain.CodeUnauthenticated, "response credential is unavailable")
+		return "", domain.NewError(domain.CodeUnauthenticated, "response credential is unavailable")
 	}
 	current := identity.Principal{Kind: principal.Kind}
 	for _, scope := range currentScopes {
 		current.Scopes = append(current.Scopes, identity.Scope(scope))
 	}
 	if !current.HasScope(identity.ScopeTaskControl) {
-		return domain.NewError(domain.CodeForbidden, "Turn response is not authorized")
+		return "", domain.NewError(domain.CodeForbidden, "Turn response is not authorized")
 	}
+	var routeState string
 	var metadata, authorization []byte
-	err := tx.QueryRow(ctx, `SELECT request_metadata,authorization_snapshot FROM conversation_message_routes
+	err := tx.QueryRow(ctx, `SELECT state,request_metadata,authorization_snapshot FROM conversation_message_routes
 WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND message_id=$5
  AND execution_version=2 AND main_agent_tools_enabled AND NOT main_agent_dispatch_closed
- AND state IN ('pending','processing','waiting_user') AND cancel_requested_at IS NULL FOR UPDATE`,
-		gate.ServiceInstanceID, gate.OwnerID, gate.ActorID, gate.ConversationID, gate.MessageID).Scan(&metadata, &authorization)
+	 AND state IN ('pending','processing','waiting_user','waiting_adjustment','routed','failed')
+ AND cancel_requested_at IS NULL FOR UPDATE`,
+		gate.ServiceInstanceID, gate.OwnerID, gate.ActorID, gate.ConversationID, gate.MessageID).Scan(&routeState, &metadata, &authorization)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return domain.NewError(domain.CodeConflict, "original Turn is no longer available")
+		return "", domain.NewError(domain.CodeConflict, "original Turn is no longer available")
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	var input app.ConversationRoutingInput
 	var original task.Authorization
 	if json.Unmarshal(metadata, &input) != nil || json.Unmarshal(authorization, &original) != nil ||
 		input.ProjectID != gate.ProjectID || original.Version != gate.AuthorizationVersion {
-		return domain.NewError(domain.CodeConflict, "original Turn authorization changed")
+		return "", domain.NewError(domain.CodeConflict, "original Turn authorization changed")
 	}
 	inputDigest, inputErr := turnGateDigest(input)
 	authDigest, authErr := turnGateDigest(original)
 	if inputErr != nil || authErr != nil || !bytes.Equal(inputDigest, gate.RouteInputDigest) ||
 		!bytes.Equal(authDigest, gate.AuthorizationDigest) || (gate.Kind == "approval" && input.HostID != gate.Host.ID) {
-		return domain.NewError(domain.CodeConflict, "original Turn target or authorization changed")
+		return "", domain.NewError(domain.CodeConflict, "original Turn target or authorization changed")
 	}
 	if original.Kind != string(identity.KindSession) && original.Kind != string(identity.KindClient) {
-		return domain.NewError(domain.CodeUnauthenticated, "original Turn credential is unavailable")
+		return "", domain.NewError(domain.CodeUnauthenticated, "original Turn credential is unavailable")
 	}
 	former := identity.Principal{UserID: gate.ActorID, Kind: identity.Kind(original.Kind), TokenID: original.TokenID,
 		ClientInstallationID: original.ClientInstallationID}
@@ -339,36 +549,34 @@ WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversat
 	}
 	if original.ExpiresAt == nil || !original.ExpiresAt.After(time.Now()) || !former.HasScope(identity.ScopeTaskSubmit) ||
 		(gate.Kind == "approval" && !former.HasScope(identity.ScopeComputerOperate)) {
-		return domain.NewError(domain.CodeUnauthenticated, "original Turn credential is unavailable")
+		return "", domain.NewError(domain.CodeUnauthenticated, "original Turn credential is unavailable")
 	}
 	if err := authorizePersonalMutationInTx(ctx, tx, former); err != nil {
-		return err
+		return "", err
 	}
 	if err := tx.QueryRow(ctx, `SELECT scopes FROM tokens WHERE id=$1 AND owner_id=$2 FOR SHARE`,
 		former.TokenID, gate.ActorID).Scan(&currentScopes); err != nil {
-		return domain.NewError(domain.CodeUnauthenticated, "original Turn credential is unavailable")
+		return "", domain.NewError(domain.CodeUnauthenticated, "original Turn credential is unavailable")
 	}
 	current = identity.Principal{Kind: former.Kind}
 	for _, scope := range currentScopes {
 		current.Scopes = append(current.Scopes, identity.Scope(scope))
 	}
 	if !current.HasScope(identity.ScopeTaskSubmit) || (gate.Kind == "approval" && !current.HasScope(identity.ScopeComputerOperate)) {
-		return domain.NewError(domain.CodeForbidden, "original Turn authorization is unavailable")
+		return "", domain.NewError(domain.CodeForbidden, "original Turn authorization is unavailable")
 	}
 	blocked, err := conversationPrivacyContextBlockedInTx(ctx, tx, app.ConversationRouteClaim{
 		ServiceInstanceID: gate.ServiceInstanceID, Message: receipt.Message})
 	if err != nil {
-		return err
+		return "", err
 	}
 	if blocked {
-		return domain.NewError(domain.CodeConflict, "conversation requires a new privacy context")
+		return "", domain.NewError(domain.CodeConflict, "conversation requires a new privacy context")
 	}
-	checkpointDigest, err := currentTurnGateCheckpoint(ctx, tx, gate.ServiceInstanceID, gate.OwnerID, gate.ActorID,
-		gate.ConversationID, gate.SessionID, gate.CheckpointThrough)
-	if err != nil || !bytes.Equal(checkpointDigest, gate.CheckpointDigest) {
-		return domain.NewError(domain.CodeConflict, "original Turn checkpoint changed")
+	if err := requireConversationTurnGateCheckpointInHistory(ctx, tx, gate); err != nil {
+		return "", err
 	}
-	return nil
+	return routeState, nil
 }
 
 func (s *Store) RespondConversationTurnGate(ctx context.Context, response app.StoredConversationTurnGateResponse) (app.ConversationTurnGate, bool, error) {
@@ -397,7 +605,8 @@ WHERE id=$1 AND actor_id=$2 AND conversation_id=$3 AND message_id=$4`, response.
 		if epoch != peek.ActorExecutionEpoch || host != peek.Host {
 			return domain.NewError(domain.CodeConflict, "Turn target or authorization changed")
 		}
-		if err := lockTurnGateReceipt(ctx, tx, peek, response.Principal); err != nil {
+		routeState, err := lockTurnGateReceipt(ctx, tx, peek, response.Principal)
+		if err != nil {
 			return err
 		}
 		result, err = scanConversationTurnGate(tx.QueryRow(ctx, `SELECT `+turnGateColumns+` FROM conversation_turn_gates
@@ -409,11 +618,17 @@ WHERE id=$1 AND actor_id=$2 AND conversation_id=$3 AND message_id=$4 FOR UPDATE`
 		if _, found, err := findIdempotency(ctx, tx, response.Idempotency); err != nil {
 			return err
 		} else if found {
+			if result.Status == "pending" {
+				return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was recorded without resolving the Turn request")
+			}
 			replayed = true
 			return nil
 		}
 		if result.Status != "pending" {
 			return domain.NewError(domain.CodeConflict, "Turn request was already answered")
+		}
+		if routeState != "waiting_user" && result.Kind != "approval" {
+			return domain.NewError(domain.CodeConflict, "original Turn is not waiting for this answer")
 		}
 		if err := tx.QueryRow(ctx, `SELECT expires_at IS NOT NULL AND expires_at<=clock_timestamp()
 FROM conversation_turn_gates WHERE id=$1`, result.ID).Scan(&expired); err != nil {
@@ -452,6 +667,36 @@ VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, response.Idempotency.OwnerID
 		}
 		if tag.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used for another Turn response")
+		}
+		if result.Kind == "clarification" {
+			updated, err := tx.Exec(ctx, `UPDATE conversation_message_routes SET state='pending',route_attempt=route_attempt+1,
+auto_retry_count=0,available_after=clock_timestamp(),failure_reason='',updated_at=clock_timestamp()
+WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND message_id=$5
+ AND state='waiting_user' AND lease_owner='' AND lease_expires_at IS NULL AND main_agent_tools_enabled
+ AND route_attempt<9223372036854775807`, result.ServiceInstanceID, result.OwnerID, result.ActorID, result.ConversationID, result.MessageID)
+			if err != nil {
+				return fmt.Errorf("resume main Agent Turn after clarification: %w", err)
+			}
+			if updated.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeConflict, "original Turn could not be resumed")
+			}
+			messageUpdate, err := tx.Exec(ctx, `UPDATE conversation_messages SET delivery_status='pending'
+WHERE id=$1 AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND role='user' AND task_id IS NULL
+ AND delivery_status IN ('pending','applied')`, result.MessageID, result.OwnerID, result.ActorID, result.ConversationID)
+			if err != nil || messageUpdate.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeConflict, "original Turn message could not be resumed")
+			}
+			if err := syncConversationDuplicateMessages(ctx, tx, result.MessageID); err != nil {
+				return err
+			}
+			var mutationID string
+			if err := tx.QueryRow(ctx, `SELECT client_message_id FROM conversation_messages WHERE id=$1`, result.MessageID).Scan(&mutationID); err != nil {
+				return err
+			}
+			if err := recordAccountObjectChanges(ctx, tx, accountObjectChange{OwnerID: result.OwnerID,
+				ObjectType: "message", ObjectID: result.MessageID, Operation: "upsert", MutationID: mutationID}); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

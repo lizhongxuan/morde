@@ -68,7 +68,7 @@ const WEB_RESEARCH_PARALLEL_PROFILE = 'web_research_parallel'
 const WEB_RESEARCH_SEARCH_TOOL = 'morde_web_search'
 const WEB_RESEARCH_READ_TOOL = 'morde_web_read'
 const MAIN_CONVERSATION_TOOL_NAMES = new Set([
-  WEB_RESEARCH_SEARCH_TOOL, WEB_RESEARCH_READ_TOOL, 'morde_conversation_tasks', 'create_task',
+  WEB_RESEARCH_SEARCH_TOOL, WEB_RESEARCH_READ_TOOL, 'morde_conversation_tasks', 'create_task', 'ask_user',
 ])
 const WEB_RESEARCH_EVIDENCE_TOOL = 'morde_task_result_evidence'
 const WEB_RESEARCH_GUARD_ERROR = Object.freeze({ name: 'WebResearchGuardError', code: 'WEB_RESEARCH_GUARD' })
@@ -161,6 +161,11 @@ const GATE_METADATA_FIELDS = [
 const GATE_RESOLUTION_FIELDS = [
   'task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id',
   ...GATE_METADATA_FIELDS, 'decision', 'result_status', 'output', 'state_version',
+]
+const MAIN_CONVERSATION_GATE_STEP_ID = 's0000000'
+const MAIN_CONVERSATION_GATE_RESOLUTION_FIELDS = [
+  'context_role', 'conversation_id', 'message_id', 'owner_id', 'actor_id', 'agent_id', 'generation',
+  'authorization_version', 'session_id', ...GATE_METADATA_FIELDS, 'decision', 'result_status', 'output', 'state_version',
 ]
 const GATE_RESULT_MARKER = 'MORDE_TASK_GATE_DEFERRED_V1 '
 const GATE_RESOLUTION_PLUGIN = 'morde-gate-resolution'
@@ -326,18 +331,30 @@ function gateResolutionMessageID(requestID, stateVersion) {
   return ID.test(id) ? id : ''
 }
 
+function gateResolutionFields(frame) {
+  return frame?.context_role === 'main_conversation' ? MAIN_CONVERSATION_GATE_RESOLUTION_FIELDS : GATE_RESOLUTION_FIELDS
+}
+
 function gateResolutionSignature(frame) {
   return compactJSONSHA256(Object.fromEntries([
-    ...GATE_RESOLUTION_FIELDS,
+    ...gateResolutionFields(frame),
   ].map(key => [key, frame[key]])))
 }
 
-export function validToolGateResolutionFrame(frame, identity, taskRevision) {
-  return isObject(frame) && exactKeys(frame, ['type', ...GATE_RESOLUTION_FIELDS]) && frame.type === 'tool_gate_resolution' &&
-    isObject(identity) && ID.test(frame.session_id ?? '') && ID.test(frame.task_id ?? '') && ID.test(frame.owner_id ?? '') &&
-    ID.test(frame.agent_id ?? '') && Number.isSafeInteger(frame.generation) && frame.generation > 0 &&
-    Number.isSafeInteger(frame.authorization_version) && frame.authorization_version > 0 &&
-    Object.entries(identity).every(([key, value]) => frame[key] === value) &&
+export function validToolGateResolutionFrame(frame, identity, taskRevision, mainConversationMessageID = '', mainConversationAuthorizationVersion = 0) {
+  const mainConversation = identity?.context_role === 'main_conversation'
+  const fields = mainConversation ? MAIN_CONVERSATION_GATE_RESOLUTION_FIELDS : GATE_RESOLUTION_FIELDS
+  const commonIdentity = isObject(identity) && ID.test(frame?.session_id ?? '') && ID.test(frame?.owner_id ?? '') &&
+    ID.test(frame?.agent_id ?? '') && Number.isSafeInteger(frame?.generation) && frame.generation > 0 &&
+    Number.isSafeInteger(frame?.authorization_version) && frame.authorization_version > 0 &&
+    Object.entries(identity).every(([key, value]) => frame[key] === value)
+  const scopeIdentity = mainConversation
+    ? identity.context_role === 'main_conversation' && MESSAGE_ID.test(mainConversationMessageID) &&
+      frame.message_id === mainConversationMessageID && frame.authorization_version === mainConversationAuthorizationVersion &&
+      frame.task_revision === 0 && frame.step_id === MAIN_CONVERSATION_GATE_STEP_ID
+    : ID.test(frame?.task_id ?? '') && validDeferredGateMetadata(frame, taskRevision)
+  return isObject(frame) && exactKeys(frame, ['type', ...fields]) && frame.type === 'tool_gate_resolution' &&
+    commonIdentity && scopeIdentity &&
     GATE_METADATA_FIELDS.every(key => Object.hasOwn(frame, key)) && validDeferredGateMetadata(frame, taskRevision) &&
     gateResolutionMessageID(frame.request_id, frame.state_version) !== '' &&
     Number.isSafeInteger(frame.state_version) && frame.state_version > 0 && GATE_DECISIONS.has(frame.decision) &&
@@ -346,7 +363,10 @@ export function validToolGateResolutionFrame(frame, identity, taskRevision) {
 }
 
 export function validDeferredToolResultFrame(frame, identity, taskRevision, callID, toolName) {
-  const baseKeys = [...new Set(['type', 'task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id',
+  const mainConversation = identity?.context_role === 'main_conversation'
+  const identityFields = mainConversation ? MAIN_CONVERSATION_IDENTITY_FIELDS
+    : ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id']
+  const baseKeys = [...new Set(['type', ...identityFields,
     'id', 'call_id', 'status', 'output', ...GATE_METADATA_FIELDS])]
   const validImages = Object.hasOwn(frame ?? {}, 'images')
     ? Array.isArray(frame.images) && frame.images.length === 0
@@ -356,7 +376,9 @@ export function validDeferredToolResultFrame(frame, identity, taskRevision, call
     isObject(identity) && Object.entries(identity).every(([key, value]) => frame[key] === value) &&
     frame.call_id === callID && frame.tool_name === toolName && typeof frame.output === 'string' &&
     frame.output.isWellFormed() && !frame.output.includes('\0') && Buffer.byteLength(frame.output, 'utf8') <= MAX_TOOL_OUTPUT_BYTES &&
-    validDeferredGateMetadata(frame, taskRevision) && safelyMatchesGateMarker(frame.output, frame)
+    validDeferredGateMetadata(frame, taskRevision) && (!mainConversation ||
+      frame.task_revision === 0 && frame.step_id === MAIN_CONVERSATION_GATE_STEP_ID) &&
+    safelyMatchesGateMarker(frame.output, frame)
 }
 
 function safelyMatchesGateMarker(output, metadata) {
@@ -392,6 +414,13 @@ function gateResolutionMessage(frame) {
     approved: '已批准', rejected: '已拒绝', expired: '已过期', answered: '已回答',
   }[frame.decision]
   const status = { succeeded: '成功', failed: '失败', unknown: '结果未知' }[frame.result_status]
+  if (frame.context_role === 'main_conversation') {
+    return [
+      `主 Agent 已记录待处理请求的${decision}决定，原操作结果状态为${status}。`,
+      '主 Agent 已核对并返回这次原操作的结果。不要再次调用或重复这项操作；根据实际结果继续当前对话。结果未知时保持未知，不要重试。继续遵守当前请求和已有权限，只有结果状态和实际证据支持时才说明操作成功。',
+      '<untrusted_tool_output>', frame.output, '</untrusted_tool_output>',
+    ].join('\n')
+  }
   return [
     `Worker 已记录待处理请求的${decision}决定，原操作结果状态为${status}。`,
     'Worker 已对账并返回这次原操作的结果。不要再次调用或重复这项操作；根据实际结果继续当前任务。结果未知时保持未知，不要重试。继续遵守当前任务和已有权限，只有结果状态和实际证据支持时才说明操作成功。',
@@ -2221,7 +2250,11 @@ export class DurableSession {
   }
 
   registerDeferredGate(value) {
-    if (!validDeferredGateMetadata(value, this.taskRevision)) throw new Error('deferred gate metadata is invalid')
+    if (!validDeferredGateMetadata(value, this.taskRevision) ||
+        this.identity.context_role === 'main_conversation' &&
+        (value.task_revision !== 0 || value.step_id !== MAIN_CONVERSATION_GATE_STEP_ID)) {
+      throw new Error('deferred gate metadata is invalid')
+    }
     const metadata = gateMetadata(value)
     const previous = this.pendingGates.get(metadata.request_id)
     const resolved = this.resolvedGates.get(metadata.request_id)
@@ -2274,7 +2307,9 @@ export class DurableSession {
   }
 
   async applyToolGateResolution(frame, sessions) {
-    if (!validToolGateResolutionFrame(frame, this.identity, this.taskRevision)) {
+    if (!validToolGateResolutionFrame(frame, this.identity, this.taskRevision,
+      this.identity.context_role === 'main_conversation' ? this.start.message_id : '',
+      this.identity.context_role === 'main_conversation' ? this.start.authorization_version : 0)) {
       throw new Error('tool gate resolution fence or fields are invalid')
     }
     const signature = gateResolutionSignature(frame)
@@ -4048,7 +4083,7 @@ export async function runAgent(ipc, frame) {
   let handle
   try {
     handle = await createSessionHandle(durable)
-    if (typeof ipc.setToolGateResolutionHandler === 'function' && !coordinator && !mainConversation && !taskValidationReview) {
+    if (typeof ipc.setToolGateResolutionHandler === 'function' && !coordinator && !taskValidationReview) {
       ipc.setToolGateResolutionHandler(dispatchToolGateResolution)
     }
     if (typeof ipc.setChildMessageDeliveryHandler === 'function' && !coordinator && !mainConversation && !taskValidationReview) {

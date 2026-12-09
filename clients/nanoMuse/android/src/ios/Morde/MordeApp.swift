@@ -8245,6 +8245,7 @@ private struct MordeSettingsVaultMutation: Decodable {
     @Published var selectedProjectConversationID: String?
     @Published var projectConversationMessages: [MordeProjectConversationMessage] = []
     @Published var projectConversationMessagesState: MordeResourceLoadState = .loading
+    @Published private(set) var conversationTurnGateLoads: [String: MordeConversationTurnGateLoad] = [:]
     @Published private(set) var projectMessageHistory = MordeProjectMessageHistory()
     @Published private(set) var loadingEarlierProjectMessages = false
     @Published private(set) var earlierProjectMessagesError: String?
@@ -8267,6 +8268,7 @@ private struct MordeSettingsVaultMutation: Decodable {
     private var projectWorkItemsLoadGeneration = UUID()
     private var projectConversationLoadGeneration = UUID()
     private var projectConversationMessagesGeneration = UUID()
+    private var conversationTurnGateLoadGenerations: [String: UUID] = [:]
     private var earlierProjectMessagesRequest = UUID()
     private var notificationOpenGeneration = UUID()
     private var devicesLoadGeneration = UUID()
@@ -11352,6 +11354,8 @@ private struct MordeSettingsVaultMutation: Decodable {
         projectConversationLoadGeneration = UUID()
         projectConversationMessagesGeneration = UUID()
         hostControlLoadGenerations = [:]
+        conversationTurnGateLoads = [:]
+        conversationTurnGateLoadGenerations = [:]
         hostRestoreInFlightID = nil
         hostControlActionGeneration = UUID()
         user = nil; hosts = []; sharedHosts = []; workspaces = []; models = []
@@ -13272,6 +13276,8 @@ private struct MordeSettingsVaultMutation: Decodable {
         loadingEarlierProjectMessages = false
         earlierProjectMessagesError = nil
         projectConversationMessages = []
+        conversationTurnGateLoads = conversationTurnGateLoads.filter { $0.key.hasPrefix("personal:") }
+        conversationTurnGateLoadGenerations = conversationTurnGateLoadGenerations.filter { $0.key.hasPrefix("personal:") }
     }
 
     private func clearProjectConversationMessageAccess(_ error: Error) {
@@ -15641,6 +15647,10 @@ private struct MordeSettingsVaultMutation: Decodable {
         messageHistoryError = nil
         self.followsMainConversation = followsMain
         let selectedTaskID = currentConversation == id ? currentTask?.id : nil
+        if currentConversation != id {
+            conversationTurnGateLoads = conversationTurnGateLoads.filter { !$0.key.hasPrefix("personal:") }
+            conversationTurnGateLoadGenerations = conversationTurnGateLoadGenerations.filter { !$0.key.hasPrefix("personal:") }
+        }
         currentConversation = id
         saveRecentConversation(id)
         messages = []
@@ -15718,6 +15728,146 @@ private struct MordeSettingsVaultMutation: Decodable {
     func retryCurrentConversationMessages() async {
         guard let id = currentConversation else { return }
         await showConversation(id, followsMain: followsMainConversation)
+    }
+
+    func conversationTurnGateLoad(for message: MordeClientMessage,
+                                  projectID: String? = nil) -> MordeConversationTurnGateLoad? {
+        guard let conversationID = message.conversation_id,
+              let key = MordeConversationTurnGatePolicy.messageKey(projectID: projectID,
+                  conversationID: conversationID, messageID: message.id) else { return nil }
+        return conversationTurnGateLoads[key]
+    }
+
+    func loadConversationTurnGates(for message: MordeClientMessage, projectID: String? = nil,
+                                   force: Bool = false) async {
+        guard let scope = currentDataScope, let conversationID = message.conversation_id,
+              MordeConversationTurnGatePolicy.isEligibleMessage(message, conversationID: conversationID,
+                  currentActorID: user?.id),
+              let key = MordeConversationTurnGatePolicy.messageKey(projectID: projectID,
+                  conversationID: conversationID, messageID: message.id),
+              let path = MordeConversationTurnGatePolicy.listPath(projectID: projectID,
+                  conversationID: conversationID, messageID: message.id) else { return }
+        if let projectID {
+            guard selectedProjectID == projectID, selectedProjectConversationID == conversationID,
+                  projectConversationMessages.contains(where: { $0.id == message.id && $0.actor_id == user?.id &&
+                      $0.routing_status == "waiting_user" && $0.local_send_status == nil }) else { return }
+        } else {
+            guard currentConversation == conversationID,
+                  messages.contains(where: { $0.id == message.id && $0.actor_id == user?.id &&
+                      $0.routing_status == "waiting_user" && $0.local_send_status == nil }) else { return }
+        }
+        if !force, let current = conversationTurnGateLoads[key], current.status != .failed { return }
+
+        let generation = UUID()
+        conversationTurnGateLoadGenerations[key] = generation
+        let submitted = conversationTurnGateLoads[key]?.gates.filter { $0.status == "answered" } ?? []
+        conversationTurnGateLoads[key] = MordeConversationTurnGateLoad(status: .loading, gates: submitted)
+        do {
+            let page: MordeConversationTurnGatePage
+            if let projectID {
+                page = try await portalCall(path, expectedScope: scope)
+            } else {
+                page = try await call(path)
+            }
+            guard conversationTurnGateLoadGenerations[key] == generation, scope == currentDataScope,
+                  turnGateMessageIsCurrent(messageID: message.id, conversationID: conversationID,
+                                           projectID: projectID) else { return }
+            guard let pending = MordeConversationTurnGatePolicy.validatedClarifications(page.items) else {
+                throw URLError(.cannotParseResponse)
+            }
+            let hasFinalReply = turnGateMessageHasFinalReply(messageID: message.id,
+                conversationID: conversationID, projectID: projectID)
+            var merged = pending
+            if !hasFinalReply {
+                let pendingIDs = Set(pending.map(\.gate_id))
+                merged += submitted.filter { !pendingIDs.contains($0.gate_id) }
+            }
+            conversationTurnGateLoads[key] = MordeConversationTurnGateLoad(status: .loaded, gates: merged)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard conversationTurnGateLoadGenerations[key] == generation, scope == currentDataScope else { return }
+            conversationTurnGateLoads[key] = MordeConversationTurnGateLoad(status: .failed, gates: submitted)
+        }
+    }
+
+    @discardableResult
+    func answerConversationTurnGate(_ gate: MordeConversationTurnGate, message: MordeClientMessage,
+                                    projectID: String? = nil, answer: String,
+                                    idempotencyKey: String) async -> Bool {
+        let cleanAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let scope = currentDataScope, let conversationID = message.conversation_id,
+              MordeConversationTurnGatePolicy.isEligibleMessage(message, conversationID: conversationID,
+                  currentActorID: user?.id),
+              MordeConversationTurnGatePolicy.canSubmitAnswer(cleanAnswer, for: gate),
+              idempotencyKey.range(of: #"^[A-Za-z0-9._~-]{8,128}$"#, options: .regularExpression) != nil,
+              let key = MordeConversationTurnGatePolicy.messageKey(projectID: projectID,
+                  conversationID: conversationID, messageID: message.id),
+              let path = MordeConversationTurnGatePolicy.responsePath(projectID: projectID,
+                  conversationID: conversationID, messageID: message.id, gateID: gate.gate_id),
+              let loaded = conversationTurnGateLoads[key], loaded.status == .loaded,
+              loaded.gates.contains(where: { $0.gate_id == gate.gate_id && $0.version == gate.version &&
+                  MordeConversationTurnGatePolicy.isPendingClarification($0) }) else { return false }
+        if let projectID {
+            guard selectedProjectID == projectID, selectedProjectConversationID == conversationID,
+                  projectConversationMessages.contains(where: { $0.id == message.id && $0.actor_id == user?.id &&
+                      $0.routing_status == "waiting_user" && $0.local_send_status == nil }) else { return false }
+        } else {
+            guard currentConversation == conversationID,
+                  messages.contains(where: { $0.id == message.id && $0.actor_id == user?.id &&
+                      $0.routing_status == "waiting_user" && $0.local_send_status == nil }) else { return false }
+        }
+        do {
+            let result: MordeConversationTurnGateResponse
+            if let projectID {
+                result = try await portalCall(path, method: "POST",
+                    body: ["version": gate.version, "answer": cleanAnswer], key: idempotencyKey,
+                    expectedScope: scope)
+            } else {
+                result = try await call(path, method: "POST",
+                    body: ["version": gate.version, "answer": cleanAnswer], key: idempotencyKey)
+            }
+            guard scope == currentDataScope, turnGateMessageIsCurrent(messageID: message.id,
+                  conversationID: conversationID, projectID: projectID),
+                  result.gate_id == gate.gate_id, result.version == gate.version,
+                  result.kind == "clarification", result.status == "answered" else { return false }
+            guard let latest = conversationTurnGateLoads[key], latest.status == .loaded,
+                  let index = latest.gates.firstIndex(where: { $0.gate_id == gate.gate_id && $0.version == gate.version }) else {
+                return false
+            }
+            var updated = latest.gates
+            updated[index] = updated[index].markedAnswered()
+            conversationTurnGateLoads[key] = MordeConversationTurnGateLoad(status: .loaded, gates: updated)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func turnGateMessageIsCurrent(messageID: String, conversationID: String,
+                                         projectID: String?) -> Bool {
+        if let projectID {
+            return selectedProjectID == projectID && selectedProjectConversationID == conversationID &&
+                projectConversationMessages.contains(where: { $0.id == messageID && $0.conversation_id == conversationID })
+        }
+        return currentConversation == conversationID && messages.contains(where: {
+            $0.id == messageID && $0.conversation_id == conversationID
+        })
+    }
+
+    private func turnGateMessageHasFinalReply(messageID: String, conversationID: String,
+                                              projectID: String?) -> Bool {
+        let transcript: [MordeClientMessage]
+        if let projectID {
+            guard selectedProjectID == projectID, selectedProjectConversationID == conversationID else { return false }
+            transcript = projectConversationMessages.filter { $0.conversation_id == conversationID }.map(\.clientMessage)
+        } else {
+            guard currentConversation == conversationID else { return false }
+            transcript = messages.filter { $0.conversation_id == conversationID }
+        }
+        let ordered = orderedConversationMessages(transcript)
+        guard let index = ordered.firstIndex(where: { $0.id == messageID }) else { return false }
+        return ordered.dropFirst(index + 1).contains { $0.role == "assistant" && $0.displayStatus == "completed" }
     }
 
     func loadEarlierMessages() async {
@@ -21163,6 +21313,56 @@ private struct MordeRoot: View {
         return MordeAgentMessageStatusPresentation.processingMessageIDs(
             messages: client.displayedConversationMessages.filter { $0.conversation_id == conversationID }, tasks: tasks)
     }
+
+    @ViewBuilder
+    private func conversationTurnGateSection(for message: MordeClientMessage,
+                                             projectID: String? = nil,
+                                             refreshToken: String) -> some View {
+        if let conversationID = message.conversation_id,
+           MordeConversationTurnGatePolicy.isEligibleMessage(message, conversationID: conversationID,
+               currentActorID: client.user?.id) {
+            let load = client.conversationTurnGateLoad(for: message, projectID: projectID)
+            VStack(alignment: .leading, spacing: 8) {
+                switch load?.status {
+                case .loading, nil:
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在读取待回答问题…").font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(NanoMuseTones.hairline))
+                case .failed:
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("无法读取这条消息的待回答问题。")
+                            .font(.footnote).foregroundStyle(NanoMuseTones.warning)
+                        Button("重试读取") {
+                            Task { await client.loadConversationTurnGates(for: message, projectID: projectID, force: true) }
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("morde.turnGate.retryLoad.\(message.id)")
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(NanoMuseTones.hairline))
+                case .loaded:
+                    ForEach(load?.gates.filter { $0.kind == "clarification" } ?? []) { gate in
+                        MordeConversationTurnGateCard(gate: gate) { answer, idempotencyKey in
+                            await client.answerConversationTurnGate(gate, message: message, projectID: projectID,
+                                answer: answer, idempotencyKey: idempotencyKey)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 6)
+            .task(id: refreshToken) {
+                await client.loadConversationTurnGates(for: message, projectID: projectID, force: true)
+            }
+        }
+    }
+
     private var canQueueConversationFollowUp: Bool {
         guard let task = currentConversationTask else { return false }
         return ["queued", "running"].contains(task.status)
@@ -21636,6 +21836,8 @@ private struct MordeRoot: View {
                                 }
                                 .onAppear { if isLatestMessage { latestMessageVisible = true } }
                                 .onDisappear { if isLatestMessage { latestMessageVisible = false } }
+                            conversationTurnGateSection(for: message,
+                                refreshToken: "\(message.id):\(message.routing_status ?? ""):\(client.displayedConversationMessages.last?.id ?? "")")
                             MordeConversationVariantControls(message: message,
                                 versions: client.variantVersions(for: message),
                                 selectedVersion: client.selectedVariantVersion(for: message),
@@ -25991,6 +26193,82 @@ private enum MordeConversationBubblePalette {
     static let userMessage = NanoMuseTones.userMessage
 }
 
+private struct MordeConversationTurnGateCard: View {
+    let gate: MordeConversationTurnGate
+    let onSubmit: @MainActor (String, String) async -> Bool
+
+    @State private var answer = ""
+    @State private var sending = false
+    @State private var errorMessage: String?
+    @State private var keyedAnswer: String?
+    @State private var idempotencyKey = UUID().uuidString
+
+    private var isAnswered: Bool { gate.status == "answered" }
+    private var canSubmit: Bool { MordeConversationTurnGatePolicy.canSubmitAnswer(answer, for: gate) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("需要补充信息")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NanoMuseTones.secondaryText)
+            if let question = gate.question {
+                Text(verbatim: question)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("morde.turnGate.question.\(gate.gate_id)")
+            }
+            if isAnswered {
+                Label("已提交，正在等待继续处理。", systemImage: "checkmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(NanoMuseTones.secondaryText)
+                    .accessibilityIdentifier("morde.turnGate.submitted.\(gate.gate_id)")
+            } else if MordeConversationTurnGatePolicy.isPendingClarification(gate) {
+                Text("等待你的回复")
+                    .font(.footnote)
+                    .foregroundStyle(NanoMuseTones.secondaryText)
+                TextField("补充说明", text: $answer, axis: .vertical)
+                    .lineLimit(3...6)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(sending)
+                    .accessibilityIdentifier("morde.turnGate.answer.\(gate.gate_id)")
+                Button(sending ? "正在提交…" : "提交并继续") { submitAnswer() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(sending || !canSubmit)
+                    .accessibilityIdentifier("morde.turnGate.submit.\(gate.gate_id)")
+            }
+            if let errorMessage {
+                Text(verbatim: errorMessage)
+                    .font(.footnote)
+                    .foregroundStyle(NanoMuseTones.warning)
+                    .accessibilityIdentifier("morde.turnGate.error.\(gate.gate_id)")
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(NanoMuseTones.hairline))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("morde.turnGate.\(gate.gate_id)")
+    }
+
+    private func submitAnswer() {
+        let cleanAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sending, MordeConversationTurnGatePolicy.canSubmitAnswer(cleanAnswer, for: gate) else { return }
+        if keyedAnswer != cleanAnswer {
+            keyedAnswer = cleanAnswer
+            idempotencyKey = UUID().uuidString
+        }
+        let requestKey = idempotencyKey
+        sending = true
+        errorMessage = nil
+        Task { @MainActor in
+            let succeeded = await onSubmit(cleanAnswer, requestKey)
+            sending = false
+            if !succeeded { errorMessage = "提交失败，请检查网络后重试。" }
+        }
+    }
+}
+
 private struct MordeChatClarificationCard: View {
     let task: MordeTask
     let request: MordeTask.Clarification
@@ -27574,6 +27852,8 @@ private struct MordeProjectsRoom: View {
                             await client.recordDisplayedFinalReceipt(receipt, projectID: project.id, expectedScopeKey: receiptScope)
                         }
                     }
+                conversationTurnGateSection(for: message.clientMessage, projectID: project.id,
+                    refreshToken: "\(message.id):\(message.routing_status ?? ""):\(conversationMessages.last(where: { $0.conversation_id == conversation.id })?.id ?? "")")
                 if !confirmationItems.isEmpty {
                     MordeTaskResultConfirmationCards(rows: confirmationItems.map { item in
                         MordeTaskResultConfirmationRow(id: item.id, taskID: item.receipt.taskID,

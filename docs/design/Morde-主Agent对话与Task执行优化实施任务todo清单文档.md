@@ -72,7 +72,7 @@
 - [ ] **MA08（进行中，依赖 MA07）步骤或整项等待、续期和精确唤醒**
   - **改动。** 扩展已有用户回复、审批和事件入口，按 Task 修订及步骤或整项登记等待。无在途和可领取工作时释放 Worker，新租约按检查点恢复。沿用 Event、Monitor 或 Schedule，在单次登记到期前保持原等待身份及监控绑定续期，并与事件命中串行提交。错过续期时回查条件与可补读事件，再唤醒、重新登记或回告。复核授权、业务期限、取消状态与目标版本。[登记入口](../../server/internal/app/cloud_dsh_task_wait.go) · [事件唤醒](../../server/internal/store/postgres/task_wait_event_ingress.go)
   - **验收。** 同一 Task 的两个步骤等待不同条件，第三步继续，按整项等待时客户端显示对应状态。覆盖有效回复、重复或错目标事件、续期与事件同时到达、停机错过续期、撤权及重连。只有匹配的等待消费事件一次，已登记的唤醒不丢失，恢复后不重做已结算操作。
-  - **需你处理。** 本地测试无需操作。真实外部事件复验若缺发送方或授权，由你指定可用测试源并开通相应权限。
+  - **需你处理。** PC 实际等待验收依赖本地 API 与 PostgreSQL fixture；当前本机仅剩约 397 MiB，安全重跑 Go/PC 联验建议先释放至少 2 GiB。iOS 原生等待 UI 首次编译因磁盘不足中断，重跑约需 4 GiB 可用空间。真实外部事件复验若缺发送方或授权，由你指定可用测试源并开通相应权限。
   - **开发进度（2026-12-09）。** 已增加按 Task、修订、步骤、Attempt、子会话和授权绑定的步骤等待；旧整项等待保持原合同，两类共用序号并防跨类消费。Webhook 由服务端既有绑定扇出，收件映射与步骤事件原子提交；Monitor/Schedule 新建时可绑定确切等待并保留已接收凭据。新增内部定时复查、来源失效提醒和可续期登记：时间到只要求重新检查，来源有效时续用原等待；来源失效、任务授权失效或明确业务期限到达时显示事实性提示，不伪造审批或任务完成。原检查点与等待结果同事务消费，若来源变化抢先则保留旧检查点重新恢复。
   - **定向验证（2026-12-09）。** 隔离 PostgreSQL `go test -race ./internal/app ./internal/store/postgres -run '^Test(TaskStepWaitAttention|TaskPlanStepWait(Timer|WebhookDeliveryFansOut|WebhookRegistrationAndRevocationSerialize))' -count=1 -v` 通过：包括同 Task 多步骤、签名 webhook、重复收件、后登记隔离、并发撤权、续期、跨停机复查、来源变化及不可用授权。PC 组件的三种状态和 iOS 状态映射定向测试通过；这不等于实际客户端验收。
   - **真实 DSH 等待恢复（2026-12-09）。** `cd server && go test -race ./internal/worker -run '^(TestCloudDSHCheckpointDelegateCandidates|TestCloudDSHPlan(ChildWaitParksAndRecoversOriginalAttempt|TimerWaitParksAndRechecksOriginalAttempt))' -count=1 -v` 退出码 0，4 项通过。真实 Node DSH、TaskWorker、Broker 与隔离 PostgreSQL 验证 Webhook 和 timer 等待会 park、不可提前领取，唤醒后由新租约恢复相同 Attempt/子会话/call/wait_seq 并完成。Webhook 为本地签名合成投递；测试替身提供模型；child-wait 使用测试专用开关。本用例未重启整个 Portal/数据库进程。
@@ -90,10 +90,11 @@
   - **开发进度（2026-12-09）。** 新增默认关闭的版本化续接合同、加密分段与分批投递；真实 DSH 配合可控模型验证了截断续接及约 24 KB 回复的保存和投递。撤权事实由偏好、记忆开关、凭据和项目成员的实际写入事务显式记录；有交接、已发布消息、已交付主 Agent 分段回复或固定摘要来源证据的未完成 Task 可精确阻断，同事务写入安全状态事件和账号内部变更记录。Task manifest 固定具体回复消息 ID，不按会话或时间推断；无关 Task 与已完成 Task 不因同会话而阻断。截断续接的工具进展按已验证结果内容去重，不同查询若返回相同结果不算新进展。
   - **定向验证（2026-12-09）。** 本地隔离 PostgreSQL 的 21 项 `go test -race` 通过，覆盖真实 DSH 撤权后的重启拒绝、凭据和项目成员撤权、锁冲突回滚与幂等、无 Turn fence 的摘要来源，以及真实 HTTP Task SSE 订阅接收脱敏状态。另在 `server/` 配置隔离 PostgreSQL 后执行 `GIN_MODE=release go test -race ./internal/store/postgres -run '^TestPrivacySummaryRevocationSerializesWithRealTaskAdmission$' -count=1 -timeout=2m`，退出码 0：真实 Task 工具准入与摘要来源撤权竞争时，冲突撤权回滚，原准入完成后重试撤权成功，后续准入被拒。锁冲突需重试，自动重试与客户端提示仍未验证。SSE 测试使用测试身份，未代替实际 PC/iOS 验收。[撤权与订阅用例](../../server/internal/store/postgres/main_agent_turn_privacy_revocations_integration_test.go)
   - **Task 来源边验证（2026-12-09）。** `cd server && go test -race ./internal/store/postgres -run '^TestPostgresTaskConversationContextIncludesOnlyDeliveredMainAgentReplyStages$' -count=1 -timeout=3m` 输出 `ok`（1 项，预期退出码 0；CLI 未单独保存显式退出码）。`TestProjectTaskContextIncludesOnlyProvenSharedHistory` 和 `TestProjectRouteHistoryUsesProvenCompletedMemberResults` 两项既有 race 回归也输出 `ok`。验证固定上下文仅带入已投递主 Agent 回复，并能沿消息清单精确阻断撤权后继承该回复的 Task。
+  - **主 Agent 会话代际验证（2026-12-09）。** 隔离 PostgreSQL 上 `CH_TEST_DATABASE_URL=... go test -race ./internal/store/postgres -run '^TestMainAgentPrivacyRevocationRotatesOnlyAffectedSessionGeneration$' -count=1 -v` 曾通过（退出码 0；临时库内已应用 migration 00356），覆盖并发 checkpoint、旧 claim Head/Page/Save 拒绝、新消息获取 generation 2 和当前偏好、summary/compaction scope 隔离、无关会话不变及旧消息不重放。随后在用例中新增 migration Down 防降级断言，当前版本重跑未进入测试：Go linker 因可用磁盘不足报 `no space left on device`。因此 Down 断言及最终共享树组合回归仍待重跑；不把链接失败计为代码测试通过。
   - **续接验证（2026-12-09）。** 另 4 项 PostgreSQL `-race` 通过：真实 DSH 与可控模型在重启后续接及分批投递；模拟证据的 Store 测试保存和投递了 70 段、共约 2.19 MiB，并验证首批投递前撤权。大回复尚未经过真实客户端端到端验证。[DSH 用例](../../server/internal/store/postgres/conversation_main_agent_progress_dsh_e2e_integration_test.go) · [分批用例](../../server/internal/store/postgres/main_agent_reply_delivery_integration_test.go)
   - **PC/iOS 撤权界面验证（2026-12-09）。** PC 组件定向测试 8 项通过，TypeScript typecheck、两页 ESLint 和 `git diff --check` 通过；隔离 `morde-pc` 实测合成已完成 Task 被阻断后隐藏旧助手结果、保留用户消息并提示新建空白会话。iOS Swift 定向测试 2 项通过；`xcodebuild test` 使用已签名的独立模拟器配置通过原生 UI 用例 1/1，验证相同合成撤权状态；xcresult：`/tmp/morde-privacy-ios-derived/Logs/Test/Test-Morde-2026.12.09_13-22-44-+0800.xcresult`。首轮禁用签名的运行只因模拟器 Keychain 登录失败，不计为功能失败。上述为本地客户端与合成状态验收，不证明真实账号撤权、项目会话或离线跨端恢复。
   - **Runtime 集成回归（2026-12-09）。** `npm --prefix runtime/morde-cloud-runtime test` 通过，396/396；包含主 Agent 截断续接、重复工具结果不计进展、真实 DSH 子会话及 checkpoint 恢复回归。
-  - **尚未完成。** 通用非截断循环的真实进展停止条件尚未完成；超过 2 MiB 的真实 DSH→Worker→PC 交付、真实撤权下的全新会话 generation、项目成员与离线跨端刷新尚未验收。旧合同及其固定限制仍有效，完成前不启用新合同。
+  - **尚未完成。** 通用非截断循环的真实进展停止条件尚未完成；超过 2 MiB 的真实 DSH→Worker→PC 交付、项目成员与离线跨端刷新尚未验收。会话 generation 轮换实现及旧 claim 栅栏已有隔离 race 通过记录，但当前版本新增的 Down 防降级断言因磁盘不足未执行，需在恢复空间后复跑组合 PostgreSQL 门禁。旧合同及其固定限制仍有效，完成前不启用新合同。
 
 ## 三、迁移用量合同，逐入口验收
 
@@ -140,7 +141,7 @@
 | API、DB、调度和运行时均参与旧预算合同。 | MA10–MA12 先验证进展、截断与恢复，再分入口迁移，保留在途工作合同。 |
 | 撤权物化已写 Task 账号变更记录和安全 `task.status`；当前 `/api/sync/changes` 不包含 Task，账号记录按 owner 归属。 | MA10 真实 HTTP SSE 已验证，仍需验证 PC/iOS 离线增量同步及项目成员收取状态；不能将写账本当作跨端同步完成。 |
 | Task 固定上下文现已按已交付主 Agent 回复 stage 精确关联来源消息；Task 自身加密检查点和间接 Task 结果仍缺少完整可查询来源边。 | MA10 继续补直接及间接继承的来源追踪；已可精确绑定的来源按关系阻断，不按会话或时间推断。 |
-| 已完成 Turn 的 DSH checkpoint 仍可能被同会话后续消息恢复；未完成 Task 的精确阻断不等于干净会话 generation。 | MA10 在启用前证明旧 checkpoint 不会暴露撤回内容，或在授权变化后切换干净 generation；不能凭本次 Task 阻断宣称隐私闭环完成。 |
+| 主 Agent 撤权后的 checkpoint 风险已实现为 conversation session generation 轮换；旧 claim 读写栅栏及新 summary scope 有一次隔离 PostgreSQL race 通过记录。 | MA10 需在当前完整候选重跑 generation race、migration Down 防降级和相关组合回归；磁盘不足时不得把未执行的测试记为通过。 |
 | 受影响会话或 Task 的行锁被执行事务持有时，撤权事务会安全回滚并返回锁冲突；自动重试及客户端提示尚未验证。 | MA10 补真实请求重试和明确提示，确保用户撤权不会被误认为已生效。 |
 | 当前工作树缺少根约定指向的 UI 规范 HTML，`e11fa6e80^` 中有可读版本。 | 首项涉及界面变化时核对历史规范和现有客户端样式。若无法确认现行规范，记录冲突并请用户指明版本，继续可独立完成的后端工作。 |
 | 多任务 SSE 首批事件恰好覆盖全部终态任务时，游标推进后没有立即结束响应，也没有继续轮询，连接只发送保活。 | MA09/MA13 修正多任务事件流的终态退出条件并增加回归；不改变单任务流或非终态订阅行为。 |

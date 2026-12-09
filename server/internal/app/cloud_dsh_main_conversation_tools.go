@@ -28,6 +28,18 @@ type MainConversationRecoverableTool interface {
 	Recover(context.Context, ConversationRouteClaim, ModelToolCall) (AgentToolResult, bool, error)
 }
 
+// MainConversationContextualTool receives the full checkpoint-bound call for
+// tools whose durable result must bind the active DSH model call and sequence.
+type MainConversationContextualTool interface {
+	ExecuteMainConversationTool(context.Context, MainConversationToolCall) (AgentToolResult, error)
+}
+
+// MainConversationContextualRecoverableTool can safely reconstruct a
+// checkpointed tool result using the same bound identity as its first call.
+type MainConversationContextualRecoverableTool interface {
+	RecoverMainConversationTool(context.Context, MainConversationToolCall) (AgentToolResult, bool, error)
+}
+
 // ErrMainAgentDispatchClosed proves that this call never passed the handoff
 // dispatch fence. It is safe to report a known non-dispatch to the model.
 var ErrMainAgentDispatchClosed = errors.New("main Agent dispatch is closed")
@@ -73,6 +85,55 @@ type MainConversationToolBroker struct {
 	sealer *Sealer
 	tools  map[string]MainConversationTool
 	order  []string
+}
+
+const mainConversationDeferredGateMarkerPrefix = "MORDE_TASK_GATE_DEFERRED_V1 "
+
+type mainConversationDeferredGateMarker struct {
+	RequestID      string `json:"request_id"`
+	RequestVersion int64  `json:"request_version"`
+	RequestKind    string `json:"request_kind"`
+	TaskRevision   int64  `json:"task_revision"`
+	StepID         string `json:"step_id"`
+	CallID         string `json:"call_id"`
+	ToolName       string `json:"tool_name"`
+	RequestHash    string `json:"request_hash"`
+	OperationKey   string `json:"operation_key"`
+	OperationID    string `json:"operation_id"`
+}
+
+// RenderMainConversationToolResult is the exact text DSH checkpoints for a
+// main-conversation tool result. Keep settlement evidence and Runtime output
+// on this same rendering path so deferred gate metadata is included in the
+// checkpoint digest.
+func RenderMainConversationToolResult(result AgentToolResult) (string, error) {
+	if !validMainConversationToolResult(result) {
+		return "", errors.New("main conversation tool result cannot be rendered")
+	}
+	switch result.Status {
+	case AgentToolSucceeded:
+		return result.Output, nil
+	case AgentToolFailed:
+		return "Tool failed: " + result.Output, nil
+	case AgentToolDeferred:
+		gate := result.DeferredGate
+		if len(result.Output) == 0 || len(result.Output) > 64<<10 || strings.ContainsAny(result.Output, "\x00\r\n") ||
+			strings.HasPrefix(result.Output, mainConversationDeferredGateMarkerPrefix) {
+			return "", errors.New("main conversation deferred gate output is invalid")
+		}
+		marker := mainConversationDeferredGateMarker{
+			RequestID: gate.RequestID, RequestVersion: gate.RequestVersion, RequestKind: gate.RequestKind,
+			TaskRevision: gate.TaskRevision, StepID: gate.StepID, CallID: gate.CallID, ToolName: gate.ToolName,
+			RequestHash: fmt.Sprintf("%x", gate.RequestHash), OperationKey: gate.OperationKey, OperationID: gate.OperationID,
+		}
+		encoded, err := json.Marshal(marker)
+		if err != nil {
+			return "", errors.New("main conversation deferred gate metadata cannot be encoded")
+		}
+		return mainConversationDeferredGateMarkerPrefix + string(encoded) + "\n" + result.Output, nil
+	default:
+		return "", errors.New("main conversation tool status is unsupported")
+	}
 }
 
 func NewMainConversationToolBroker(store MainConversationToolStore, sealer *Sealer, tools ...MainConversationTool) (*MainConversationToolBroker, error) {
@@ -209,16 +270,21 @@ func (b *MainConversationToolBroker) Execute(ctx context.Context, call MainConve
 	var result AgentToolResult
 	var runErr error
 	if record.State == "dispatched" || record.State == "unknown" {
-		recoverable, ok := tool.(MainConversationRecoverableTool)
-		if !ok || record.DispatchLeaseOwner == "" || record.DispatchLeaseVersion < 1 {
+		contextualRecoverable, contextualOK := tool.(MainConversationContextualRecoverableTool)
+		recoverable, recoverableOK := tool.(MainConversationRecoverableTool)
+		if (!contextualOK && !recoverableOK) || record.DispatchLeaseOwner == "" || record.DispatchLeaseVersion < 1 {
 			return AgentToolResult{Status: AgentToolFailed, Output: "The tool result is unconfirmed; do not repeat the same operation until it is reconciled."}, nil
 		}
 		var found bool
-		result, found, runErr = recoverable.Recover(ctx, call.Claim, call.Call)
+		call.DispatchLeaseOwner, call.DispatchLeaseVersion = record.DispatchLeaseOwner, record.DispatchLeaseVersion
+		if contextualOK {
+			result, found, runErr = contextualRecoverable.RecoverMainConversationTool(ctx, call)
+		} else {
+			result, found, runErr = recoverable.Recover(ctx, call.Claim, call.Call)
+		}
 		if runErr != nil || !found || !validMainConversationToolResult(result) {
 			return AgentToolResult{Status: AgentToolFailed, Output: "The tool result is unconfirmed; do not repeat the same operation until it is reconciled."}, nil
 		}
-		call.DispatchLeaseOwner, call.DispatchLeaseVersion = record.DispatchLeaseOwner, record.DispatchLeaseVersion
 	} else {
 		if record.State != "prepared" {
 			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "tool dispatch state is invalid")
@@ -227,7 +293,11 @@ func (b *MainConversationToolBroker) Execute(ctx context.Context, call MainConve
 			return AgentToolResult{}, err
 		}
 		call.DispatchLeaseOwner, call.DispatchLeaseVersion = call.Claim.LeaseOwner, call.Claim.LeaseVersion
-		result, runErr = tool.Execute(ctx, call.Claim, call.Call)
+		if contextual, contextualOK := tool.(MainConversationContextualTool); contextualOK {
+			result, runErr = contextual.ExecuteMainConversationTool(ctx, call)
+		} else {
+			result, runErr = tool.Execute(ctx, call.Claim, call.Call)
+		}
 	}
 	unknown := runErr != nil || result.Status == AgentToolUnknown || !validMainConversationToolResult(result)
 	unknownMessage := "The tool result is unconfirmed; do not repeat the same operation until it is reconciled."
@@ -243,9 +313,9 @@ func (b *MainConversationToolBroker) Execute(ctx context.Context, call MainConve
 		}
 		sum := sha256.Sum256(plain)
 		resultDigest = sum[:]
-		rendered := result.Output
-		if result.Status == AgentToolFailed {
-			rendered = "Tool failed: " + rendered
+		rendered, renderErr := RenderMainConversationToolResult(result)
+		if renderErr != nil {
+			return AgentToolResult{}, renderErr
 		}
 		renderedSum := sha256.Sum256([]byte(rendered))
 		renderedDigest = renderedSum[:]
@@ -272,6 +342,15 @@ func (b *MainConversationToolBroker) Execute(ctx context.Context, call MainConve
 }
 
 func validMainConversationToolResult(result AgentToolResult) bool {
+	if result.Status == AgentToolDeferred {
+		gate := result.DeferredGate
+		return utf8.ValidString(result.Output) && len(result.Output) <= 1<<20 && !strings.ContainsRune(result.Output, '\x00') &&
+			len(result.Images) == 0 && len(result.SupersedingMessages) == 0 && result.ExternalID == "" &&
+			result.WaitingReason == "" && !result.TerminalForAttempt && gate != nil &&
+			domain.ValidPendingRequestID(gate.RequestID) && gate.RequestVersion > 0 && gate.RequestKind == "clarification" &&
+			gate.TaskRevision == 0 && gate.StepID == "s0000000" && gate.CallID != "" && gate.ToolName == agentAskUserToolName &&
+			len(gate.RequestHash) == sha256.Size && gate.OperationKey == AgentOperationKey(gate.CallID) && gate.OperationID == ""
+	}
 	return (result.Status == AgentToolSucceeded || result.Status == AgentToolFailed) &&
 		utf8.ValidString(result.Output) && len(result.Output) <= 1<<20 && !strings.ContainsRune(result.Output, '\x00') &&
 		len(result.Images) == 0 && len(result.SupersedingMessages) == 0 && result.DeferredGate == nil &&

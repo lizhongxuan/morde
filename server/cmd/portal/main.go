@@ -283,6 +283,10 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return err
 	}
+	turnGateService, err := app.NewConversationTurnGateService(store, sealer)
+	if err != nil {
+		return fmt.Errorf("initialize conversation Turn requests: %w", err)
+	}
 	if err := store.SetOperationResultSealer(sealer); err != nil {
 		return fmt.Errorf("initialize operation result encryption: %w", err)
 	}
@@ -998,8 +1002,12 @@ func serve(ctx context.Context, configPath string) error {
 		if err != nil {
 			return fmt.Errorf("initialize main Agent Task handoff: %w", err)
 		}
+		askUserTool, err := app.NewMainConversationAskUserTool(turnGateService)
+		if err != nil {
+			return fmt.Errorf("initialize main Agent clarification tool: %w", err)
+		}
 		mainTools := app.MainConversationBuiltinWebTools(cloudDSHWorkers.tools)
-		mainTools = append(mainTools, mainTaskLookup, mainTaskCreation)
+		mainTools = append(mainTools, mainTaskLookup, mainTaskCreation, askUserTool)
 		mainToolBroker, err := app.NewMainConversationToolBroker(store, sealer, mainTools...)
 		if err != nil {
 			return fmt.Errorf("initialize main Agent tool broker: %w", err)
@@ -1007,7 +1015,7 @@ func serve(ctx context.Context, configPath string) error {
 		coordinator, err := worker.NewCloudDSHConversationCoordinator(worker.CloudDSHConversationCoordinatorOptions{
 			AccountRuntimes: cloudDSHWorkers.accountRuntimes, Models: modelGateway, Checkpoints: coordinatorCheckpoints,
 			MainAgentCheckpoints: mainAgentCheckpoints, MainAgentReplyStages: mainAgentReplyStages,
-			MainConversationTools: mainToolBroker, SummaryStore: store,
+			MainConversationTools: mainToolBroker, ConversationTurnGates: turnGateService, SummaryStore: store,
 		})
 		if err != nil {
 			return err
@@ -1100,6 +1108,7 @@ func serve(ctx context.Context, configPath string) error {
 		Control:       controlService, ExecutionControl: executionControlService, Tasks: executionAdapters.tasks, TaskArtifactContent: tasks, TaskFileFetch: tasks,
 		TaskObservationTickets: tasks, TaskPCDeliveryObservations: tasks, TaskCandidateObservations: taskCandidateObservations,
 		Conversations: conversations, ConversationChanges: conversationChanges, Codex: codexService,
+		ConversationTurnGates:          turnGateService,
 		ProjectConversations:           projectConversations,
 		ProjectConversationAttachments: projectConversationAttachments,
 		ProjectWorkItems:               projectWorkItems,

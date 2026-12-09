@@ -63,13 +63,24 @@ type StoredConversationTurnGateResponse struct {
 	Idempotency                       IdempotencyRecord
 }
 
+type ConversationTurnGateResolution struct {
+	RequestID, RequestKind, CallID, ToolName string
+	OperationKey, OperationID, Decision      string
+	ResultStatus, Output                     string
+	RequestVersion, StateVersion             int64
+	RequestHash                              []byte
+}
+
 // ConversationTurnGateStore must serialize each response with the original
 // conversation, gate, current authorization and target. ReadResolved must
 // revalidate those facts under the new Turn and session leases.
 type ConversationTurnGateStore interface {
+	ListPendingConversationTurnGates(context.Context, identity.Principal, string, string) ([]ConversationTurnGate, error)
+	PendingConversationTurnGateQuestion(context.Context, ConversationRouteClaim) (string, bool, error)
 	CreateConversationTurnGate(context.Context, ConversationTurnGateCreate) (ConversationTurnGate, bool, error)
 	RespondConversationTurnGate(context.Context, StoredConversationTurnGateResponse) (ConversationTurnGate, bool, error)
 	ReadResolvedConversationTurnGate(context.Context, MainConversationToolCall) (ConversationTurnGate, error)
+	ListResolvedConversationTurnGates(context.Context, ConversationRouteClaim) ([]ConversationTurnGate, error)
 }
 
 type ConversationTurnGateService struct {
@@ -82,6 +93,85 @@ func NewConversationTurnGateService(store ConversationTurnGateStore, sealer *Sea
 		return nil, domain.InvalidArgument("turn_gate", "Turn request dependencies are required")
 	}
 	return &ConversationTurnGateService{store: store, sealer: sealer}, nil
+}
+
+// ListPending returns only user-visible requests attached to this exact
+// conversation message. The store rechecks current access and the original
+// Turn fence before returning them.
+func (s *ConversationTurnGateService) List(ctx context.Context, principal identity.Principal,
+	conversationID, messageID string) ([]ConversationTurnGate, error) {
+	if s == nil || ctx == nil || validateTaskPrincipal(principal) != nil ||
+		(principal.Kind != identity.KindSession && principal.Kind != identity.KindClient) ||
+		!principal.HasScope(identity.ScopeTaskControl) || !domain.ValidConversationID(conversationID) || !domain.ValidMessageID(messageID) {
+		return nil, domain.InvalidArgument("turn_gate", "Turn request identity is invalid")
+	}
+	values, err := s.store.ListPendingConversationTurnGates(ctx, principal, conversationID, messageID)
+	if err != nil {
+		return nil, err
+	}
+	for index := range values {
+		values[index].ResponseCiphertext, values[index].ResponseDigest = nil, nil
+		values[index].AuthorizationDigest, values[index].RouteInputDigest = nil, nil
+		values[index].CheckpointDigest, values[index].RequestDigest = nil, nil
+		values[index].Host = ConversationTurnGateHost{}
+		values[index].ServiceInstanceID, values[index].OwnerID, values[index].ActorID = "", "", ""
+		values[index].ProjectID, values[index].SessionID, values[index].CallID = "", "", ""
+		values[index].ModelCallID, values[index].ToolName = "", ""
+		values[index].AuthorizationVersion, values[index].ActorExecutionEpoch, values[index].CheckpointThrough = 0, 0, 0
+	}
+	return values, nil
+}
+
+// PendingQuestionForClaim keeps a settled DSH turn from publishing a final
+// reply while its ask_user request is still waiting for the user.
+func (s *ConversationTurnGateService) PendingQuestionForClaim(ctx context.Context,
+	claim ConversationRouteClaim) (string, bool, error) {
+	if s == nil || ctx == nil || ValidateConversationMainAgentIdentity(claim, ConversationMainAgentIdentityForClaim(claim)) != nil ||
+		!claim.MainAgentToolsEnabled {
+		return "", false, domain.InvalidArgument("turn_gate", "Turn request identity is invalid")
+	}
+	return s.store.PendingConversationTurnGateQuestion(ctx, claim)
+}
+
+// ResolutionsForClaim returns checkpoint-bound clarification results for the
+// original main conversation Turn. The worker supplies the DSH identity fields
+// and sends each resolution through the Runtime's durable gate protocol.
+func (s *ConversationTurnGateService) ResolutionsForClaim(ctx context.Context,
+	claim ConversationRouteClaim) ([]ConversationTurnGateResolution, error) {
+	identity := ConversationMainAgentIdentityForClaim(claim)
+	if s == nil || ctx == nil || ValidateConversationMainAgentIdentity(claim, identity) != nil || !claim.MainAgentToolsEnabled {
+		return nil, domain.InvalidArgument("turn_gate", "Turn resolution identity is invalid")
+	}
+	gates, err := s.store.ListResolvedConversationTurnGates(ctx, claim)
+	if err != nil {
+		return nil, err
+	}
+	values := make([]ConversationTurnGateResolution, 0, len(gates))
+	for _, gate := range gates {
+		if gate.Kind != "clarification" || gate.Status != string(task.ClarificationAnswered) ||
+			gate.MessageID != claim.Message.ID || gate.SessionID != identity.SessionID ||
+			gate.AuthorizationVersion != claim.Authorization.Version || len(gate.RequestDigest) != sha256.Size ||
+			len(gate.ResponseCiphertext) == 0 || len(gate.ResponseDigest) != sha256.Size {
+			return nil, domain.NewError(domain.CodeConflict, "Turn clarification no longer matches the resumed request")
+		}
+		aad, err := conversationTurnGateAnswerAAD(gate.ConversationID, gate.MessageID, gate.ID, gate.Version)
+		if err != nil {
+			return nil, err
+		}
+		plain, err := s.sealer.OpenWithAAD(gate.ResponseCiphertext, aad)
+		if err != nil || len(plain) == 0 || len(plain) > 65536 || !utf8.Valid(plain) {
+			return nil, domain.NewError(domain.CodeInvalidState, "Turn clarification answer is unavailable")
+		}
+		digest := sha256.Sum256(plain)
+		if !bytes.Equal(digest[:], gate.ResponseDigest) {
+			return nil, domain.NewError(domain.CodeInvalidState, "Turn clarification answer is invalid")
+		}
+		values = append(values, ConversationTurnGateResolution{RequestID: gate.ID, RequestVersion: gate.Version,
+			RequestKind: gate.Kind, CallID: gate.CallID, ToolName: gate.ToolName,
+			RequestHash: append([]byte(nil), gate.RequestDigest...), OperationKey: AgentOperationKey(gate.CallID),
+			Decision: "answered", ResultStatus: string(AgentToolSucceeded), Output: string(plain), StateVersion: gate.Version})
+	}
+	return values, nil
 }
 
 // Prepare supports an ordinary clarification and a deliberately narrow Host

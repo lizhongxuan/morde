@@ -55,6 +55,9 @@ type cloudDSHMainConversationFrame struct {
 	Request              json.RawMessage `json:"request,omitempty"`
 	CallID               string          `json:"call_id,omitempty"`
 	Name                 string          `json:"name,omitempty"`
+	RequestID            string          `json:"request_id,omitempty"`
+	StateVersion         int64           `json:"state_version,omitempty"`
+	CheckpointDigest     string          `json:"checkpoint_digest,omitempty"`
 	Arguments            json.RawMessage `json:"arguments,omitempty"`
 	Purpose              string          `json:"purpose,omitempty"`
 	State                string          `json:"state,omitempty"`
@@ -267,6 +270,8 @@ func decodeCloudDSHMainConversationFrame(raw []byte) (cloudDSHMainConversationFr
 		expected = append(append([]string(nil), base...), "id")
 	case "tool_call":
 		expected = append(append([]string(nil), base...), "id", "through_seq", "call_id", "name", "arguments")
+	case "tool_gate_resolution_ack":
+		expected = append(append([]string(nil), turn...), "request_id", "state_version", "through_seq", "checkpoint_digest")
 	case "main_conversation_settled":
 		if _, described := keys["result_bytes"]; described {
 			expected = append(append([]string(nil), turn...), "through_seq", "result_bytes", "result_sha256")
@@ -303,6 +308,15 @@ func decodeCloudDSHMainConversationFrame(raw []byte) (cloudDSHMainConversationFr
 	case "tool_call":
 		if !validCloudDSHMainConversationToolFrame(frame.ID, frame.CallID, frame.Name, frame.Through, frame.Arguments) {
 			return cloudDSHMainConversationFrame{}, errors.New("DSH main conversation tool call is invalid")
+		}
+	case "tool_gate_resolution_ack":
+		if !domain.ValidPendingRequestID(frame.RequestID) || frame.StateVersion < 1 || frame.StateVersion > 1<<53-1 ||
+			frame.Through == nil || *frame.Through < 0 || *frame.Through > 1<<53-1 ||
+			!domain.ValidMessageID(frame.MessageID) || frame.AuthorizationVersion < 1 || frame.AuthorizationVersion > 1<<53-1 {
+			return cloudDSHMainConversationFrame{}, errors.New("DSH main conversation gate acknowledgment is invalid")
+		}
+		if _, valid := cloudDSHDigestBytes(frame.CheckpointDigest); !valid {
+			return cloudDSHMainConversationFrame{}, errors.New("DSH main conversation gate checkpoint digest is invalid")
 		}
 	case "main_conversation_settled":
 		_, digestValid := cloudDSHDigestBytes(frame.ResultSHA256)
@@ -568,6 +582,8 @@ func validCloudDSHMainConversationRuntimeFrame(kind string, frame map[string]jso
 		expected = append(append([]string(nil), base...), "id")
 	case "tool_call":
 		expected = append(append([]string(nil), base...), "id", "through_seq", "call_id", "name", "arguments")
+	case "tool_gate_resolution_ack":
+		expected = append(append([]string(nil), turn...), "request_id", "state_version", "through_seq", "checkpoint_digest")
 	case "main_conversation_process_ready":
 		expected = append(append([]string(nil), turn...), "container_pid")
 	case "main_conversation_started":
@@ -632,6 +648,18 @@ func validCloudDSHMainConversationRuntimeFrame(kind string, frame map[string]jso
 		if json.Unmarshal(frame["id"], &id) != nil || json.Unmarshal(frame["call_id"], &callID) != nil ||
 			json.Unmarshal(frame["name"], &name) != nil || json.Unmarshal(frame["through_seq"], &through) != nil ||
 			!validCloudDSHMainConversationToolFrame(id, callID, name, &through, frame["arguments"]) {
+			return false
+		}
+	case "tool_gate_resolution_ack":
+		var requestID, checkpointDigest string
+		var stateVersion, through int64
+		if json.Unmarshal(frame["request_id"], &requestID) != nil || !domain.ValidPendingRequestID(requestID) ||
+			json.Unmarshal(frame["state_version"], &stateVersion) != nil || stateVersion < 1 || stateVersion > 1<<53-1 ||
+			json.Unmarshal(frame["through_seq"], &through) != nil || through < 0 || through > 1<<53-1 ||
+			json.Unmarshal(frame["checkpoint_digest"], &checkpointDigest) != nil {
+			return false
+		}
+		if _, valid := cloudDSHDigestBytes(checkpointDigest); !valid {
 			return false
 		}
 	case "main_conversation_process_ready":

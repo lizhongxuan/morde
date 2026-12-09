@@ -74,6 +74,7 @@ type Deps struct {
 	TaskFileFetch                TaskFileFetchEndpointService
 	TaskObservationTickets       TaskWorkbenchObservationTicketService
 	Conversations                ConversationService
+	ConversationTurnGates        ConversationTurnGateRoutesService
 	ConversationChanges          *app.ConversationChanges
 	ProjectConversations         projectConversationRoutesService
 	ProjectWorkItems             projectWorkItemRoutesService
@@ -670,12 +671,14 @@ func clientCredentialRoute(method, path string) bool {
 			"/api/shared-hosts", "/api/workspaces", "/api/workspaces/:id", "/api/conversations", "/api/conversations/:id",
 			"/api/conversations/:id/messages", "/api/conversations/:id/tasks", "/api/conversations/:id/message-uploads/:client_message_id",
 			"/api/conversations/:id/messages/:message_id/retry-eligibility",
+			"/api/conversations/:id/messages/:message_id/turn-gates",
 			"/api/projects", "/api/projects/:id", "/api/projects/:id/members", "/api/projects/:id/resources",
 			"/api/projects/:id/budget", "/api/projects/:id/budget/ledger", "/api/projects/:id/work-items",
 			"/api/projects/:id/work-items/:work_item_id", "/api/me/project-invitations",
 			"/api/projects/:id/conversations", "/api/projects/:id/conversations/:conversation_id",
 			"/api/projects/:id/conversations/:conversation_id/messages", "/api/projects/:id/conversations/:conversation_id/tasks",
 			"/api/projects/:id/conversations/:conversation_id/message-uploads/:client_message_id",
+			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/turn-gates",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/attachments/:client_attachment_id",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/retry-eligibility",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/attachments/:client_attachment_id/content",
@@ -700,9 +703,11 @@ func clientCredentialRoute(method, path string) bool {
 			"/api/tasks/:id/skill-candidates", "/api/tasks/:id/steps/:step_id/retries",
 			"/api/conversations/:id/message-uploads/:client_message_id/commit",
 			"/api/conversations/:id/messages/:message_id/retry-processing", "/api/conversations/:id/messages/:message_id/variants",
+			"/api/conversations/:id/messages/:message_id/turn-gates/:gate_id/responses",
 			"/api/projects/:id/conversations", "/api/projects/:id/conversations/:conversation_id/messages",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/retry-processing",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/variants",
+			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/turn-gates/:gate_id/responses",
 			"/api/projects/:id/conversations/:conversation_id/message-uploads/:client_message_id/commit",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/attachments/:client_attachment_id/commit",
 			"/api/tasks/:id/workspace-view-deletions",

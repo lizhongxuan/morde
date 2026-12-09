@@ -86,12 +86,13 @@ func (tool *mainAgentWorkerTool) Execute(_ context.Context, _ app.ConversationRo
 }
 
 type mainAgentWorkerToolStore struct {
-	dispatched int
-	settled    int
+	dispatched     int
+	settled        int
+	renderedDigest []byte
 }
 
-func (*mainAgentWorkerToolStore) PrepareMainConversationToolCall(context.Context, app.MainConversationToolCall) (app.MainConversationToolRecord, error) {
-	return app.MainConversationToolRecord{State: "prepared", ModelCallID: "model_call_1"}, nil
+func (*mainAgentWorkerToolStore) PrepareMainConversationToolCall(_ context.Context, call app.MainConversationToolCall) (app.MainConversationToolRecord, error) {
+	return app.MainConversationToolRecord{State: "prepared", ModelCallID: call.ModelCallID}, nil
 }
 func (s *mainAgentWorkerToolStore) BeginMainConversationToolCall(context.Context, app.MainConversationToolCall) error {
 	s.dispatched++
@@ -102,6 +103,7 @@ func (s *mainAgentWorkerToolStore) SettleMainConversationToolCall(_ context.Cont
 		return errors.New("invalid settlement")
 	}
 	s.settled++
+	s.renderedDigest = append([]byte(nil), rendered...)
 	return nil
 }
 func (*mainAgentWorkerToolStore) ValidateMainConversationToolDelivery(context.Context, app.MainConversationToolCall) error {
@@ -189,5 +191,130 @@ func TestCloudDSHMainConversationExecutesToolAndContinuesModel(t *testing.T) {
 	}
 	if !sentResult || !sentToolDelta {
 		t.Fatalf("tool model or result IPC missing: %+v", stream.writes)
+	}
+	expectedRenderedDigest := sha256.Sum256([]byte("Source: https://example.test"))
+	if !bytes.Equal(store.renderedDigest, expectedRenderedDigest[:]) {
+		t.Fatalf("checkpoint rendered-result digest = %x, DSH tool_result output digest = %x", store.renderedDigest, expectedRenderedDigest)
+	}
+}
+
+func TestCloudDSHMainConversationDeferredClarificationIsCheckpointedForDSH(t *testing.T) {
+	claim, _ := coordinatorTestClaimAndContext()
+	claim.ExecutionVersion = app.ConversationRouteExecutionVersionMainAgent
+	claim.MainAgentSessionLeaseVersion = 1
+	claim.MainAgentToolsEnabled = true
+	identity := cloudDSHMainAgentIdentityForClaim(claim)
+	sequence := int64(3)
+	arguments := json.RawMessage(`{"question":"Which project should I use?"}`)
+	call := app.ModelToolCall{CallID: "call_123", Name: "ask_user", Arguments: string(arguments)}
+	requestHash, err := app.MainConversationToolRequestDigest(call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := cloudDSHMainConversationFrame{ID: "ipc_123", CallID: call.CallID, Name: call.Name,
+		Through: &sequence, Arguments: arguments}
+	gate := &app.AgentToolDeferredGate{RequestID: "r1234567", RequestVersion: 1, RequestKind: "clarification",
+		TaskRevision: 0, StepID: cloudDSHMainConversationGateStepID, CallID: call.CallID, ToolName: call.Name,
+		RequestHash: requestHash, OperationKey: app.AgentOperationKey(call.CallID)}
+	result, err := cloudDSHMainConversationToolResultFrame(claim, identity, frame,
+		app.AgentToolResult{Status: app.AgentToolDeferred, Output: "Please answer the question in this card.", DeferredGate: gate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["status"] != app.AgentToolDeferred || result["tool_name"] != call.Name ||
+		result["request_id"] != gate.RequestID || result["request_version"] != gate.RequestVersion ||
+		result["request_hash"] != hex.EncodeToString(requestHash) || result["task_revision"] != int64(0) ||
+		result["step_id"] != cloudDSHMainConversationGateStepID {
+		t.Fatalf("deferred tool result lost the gate identity: %#v", result)
+	}
+	marked, ok := result["output"].(string)
+	parsed, humanOutput, parseErr := parseCloudDSHDeferredGateMarker(marked)
+	if !ok || parseErr != nil || parsed.RequestID != gate.RequestID || humanOutput != "Please answer the question in this card." {
+		t.Fatalf("deferred result marker = %#v, human=%q err=%v", parsed, humanOutput, parseErr)
+	}
+	expectedRendered, renderErr := app.RenderMainConversationToolResult(app.AgentToolResult{Status: app.AgentToolDeferred,
+		Output: "Please answer the question in this card.", DeferredGate: gate})
+	if renderErr != nil || marked != expectedRendered {
+		t.Fatalf("DSH deferred checkpoint output differs from app rendering: equal=%t err=%v", marked == expectedRendered, renderErr)
+	}
+	gate.CallID = "call_other"
+	if _, err := cloudDSHMainConversationToolResultFrame(claim, identity, frame,
+		app.AgentToolResult{Status: app.AgentToolDeferred, DeferredGate: gate, Output: "Please answer the question in this card."}); err == nil {
+		t.Fatal("deferred result with a different call ID was accepted")
+	}
+}
+
+func TestCloudDSHMainConversationGateResolutionFrameIsBoundToCurrentTurn(t *testing.T) {
+	claim, _ := coordinatorTestClaimAndContext()
+	claim.ExecutionVersion = app.ConversationRouteExecutionVersionMainAgent
+	claim.MainAgentSessionLeaseVersion = 1
+	claim.MainAgentToolsEnabled = true
+	identity := cloudDSHMainAgentIdentityForClaim(claim)
+	hash := sha256.Sum256([]byte("ask_user request"))
+	resolution := app.ConversationTurnGateResolution{RequestID: "r1234567", RequestVersion: 2,
+		StateVersion: 2, RequestKind: "clarification", CallID: "call_123", ToolName: "ask_user",
+		RequestHash: hash[:], OperationKey: app.AgentOperationKey("call_123"), Decision: "answered",
+		ResultStatus: string(app.AgentToolSucceeded), Output: "Use project alpha."}
+	frame, err := cloudDSHMainConversationGateResolutionFrame(claim, identity, resolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frame["context_role"] != cloudDSHMainConversationRole || frame["conversation_id"] != identity.ConversationID ||
+		frame["message_id"] != claim.Message.ID || frame["authorization_version"] != claim.Authorization.Version ||
+		frame["request_hash"] != hex.EncodeToString(hash[:]) || frame["task_revision"] != int64(0) ||
+		frame["step_id"] != cloudDSHMainConversationGateStepID || frame["output"] != resolution.Output {
+		t.Fatalf("gate resolution frame lost its turn/checkpoint fence: %#v", frame)
+	}
+	resolution.RequestKind = "approval"
+	if _, err := cloudDSHMainConversationGateResolutionFrame(claim, identity, resolution); err == nil {
+		t.Fatal("unsupported approval resolution was accepted for main conversation")
+	}
+}
+
+func TestCloudDSHMainConversationRequiresCheckpointAckBeforeSettlingResolvedGate(t *testing.T) {
+	claim, _ := coordinatorTestClaimAndContext()
+	claim.ExecutionVersion = app.ConversationRouteExecutionVersionMainAgent
+	claim.MainAgentSessionLeaseVersion = 1
+	claim.MainAgentToolsEnabled = true
+	identity := cloudDSHMainAgentIdentityForClaim(claim)
+	digest := sha256.Sum256([]byte("resolution checkpoint"))
+	through := int64(19)
+	turn := &cloudDSHMainConversationTurn{
+		checkpointDigests:      map[int64][]byte{through: digest[:]},
+		gateResolutionVersions: map[string]int64{"r1234567": 2},
+		gateResolutionAcks:     make(map[string]int64),
+	}
+	if turn.gateResolutionsCheckpointed() {
+		t.Fatal("unacknowledged gate resolution was eligible to settle")
+	}
+	ack := cloudDSHMainConversationFrame{Type: "tool_gate_resolution_ack",
+		ContextRole: cloudDSHMainConversationRole, ConversationID: identity.ConversationID,
+		OwnerID: identity.OwnerID, ActorID: identity.ActorID, AgentID: identity.AgentID,
+		Generation: identity.Generation, SessionID: identity.SessionID, MessageID: claim.Message.ID,
+		AuthorizationVersion: claim.Authorization.Version, RequestID: "r1234567", StateVersion: 2,
+		Through: &through, CheckpointDigest: hex.EncodeToString(digest[:])}
+
+	badVersion := ack
+	badVersion.StateVersion++
+	if err := turn.acceptGateResolutionAck(claim, identity, badVersion); err == nil || turn.gateResolutionsCheckpointed() {
+		t.Fatal("gate ACK with a changed state version was accepted")
+	}
+	badDigest := ack
+	wrongDigest := sha256.Sum256([]byte("different checkpoint"))
+	badDigest.CheckpointDigest = hex.EncodeToString(wrongDigest[:])
+	if err := turn.acceptGateResolutionAck(claim, identity, badDigest); err == nil || turn.gateResolutionsCheckpointed() {
+		t.Fatal("gate ACK with a different checkpoint was accepted")
+	}
+	if err := turn.acceptGateResolutionAck(claim, identity, ack); err != nil || !turn.gateResolutionsCheckpointed() ||
+		turn.gateResolutionAcks["r1234567"] != 2 {
+		t.Fatalf("exact gate ACK did not fence settlement: err=%v, ack=%v", err, turn.gateResolutionAcks)
+	}
+	if err := turn.acceptGateResolutionAck(claim, identity, ack); err != nil {
+		t.Fatalf("exact duplicate gate ACK was not idempotent: %v", err)
+	}
+	unsolicited := ack
+	unsolicited.RequestID = "r7654321"
+	if err := turn.acceptGateResolutionAck(claim, identity, unsolicited); err == nil {
+		t.Fatal("ACK for an unsent gate resolution was accepted")
 	}
 }

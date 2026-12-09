@@ -7,7 +7,7 @@ import { conversationFinalAppliedEvent, newConversationDeliveryObserver } from '
 import { useNativePCFinalDelivery } from '../app/use-native-pc-final-delivery';
 import type { FinalConversationDelivery } from '../app/conversation-delivery-observation';
 import type { ConversationDeliveryStatus, HostEmbedTicket, HostEmbedTicketRequest, HostMemberPermission,
-  TaskActivityPage, TaskActivityRecord, TaskActivityScope, TaskStepOutputStream } from '../app/api';
+  ConversationTurnGate, TaskActivityPage, TaskActivityRecord, TaskActivityScope, TaskStepOutputStream } from '../app/api';
 import type { components } from '../api/schema';
 import { readK2TaskProjection } from '../app/k2-task-projection';
 import type { MessageOutboxEntry } from '../app/use-message-outbox';
@@ -2693,6 +2693,119 @@ function safeTaskActivityText(value: string, maximumCharacters = 2_000): { value
   return { value: `${characters.slice(0, maximumCharacters - 1).join('')}…`, truncated: true };
 }
 
+function MainAgentTurnClarificationCard({ conversationID, messageID, actorID, gate }: {
+  conversationID: string;
+  messageID: string;
+  actorID: string;
+  gate: ConversationTurnGate;
+}) {
+  const client = useQueryClient();
+  const [answer, setAnswer] = useState('');
+  const [interaction, setInteraction] = useState<'pending' | 'submitted' | 'expired' | 'conflict' | 'failed'>('pending');
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [expiredByTime, setExpiredByTime] = useState(false);
+  const attempt = useRef<{ answer: string; key: string } | null>(null);
+  const gateQueryKey = ['conversation-turn-gates', actorID, conversationID, messageID] as const;
+  const visibleState = interaction === 'pending' && expiredByTime ? 'expired' : interaction;
+  useEffect(() => {
+    const expiresAt = gate.expires_at;
+    if (!expiresAt) return undefined;
+    let timeout = 0;
+    const updateExpiry = () => {
+      const remaining = Date.parse(expiresAt) - Date.now();
+      if (remaining <= 0) setExpiredByTime(true);
+      else timeout = window.setTimeout(updateExpiry, Math.min(remaining, 2_147_000_000));
+    };
+    timeout = window.setTimeout(updateExpiry, 0);
+    return () => window.clearTimeout(timeout);
+  }, [gate.expires_at]);
+  const response = useMutation({
+    mutationFn: ({ value, idempotencyKey }: { value: string; idempotencyKey: string }) =>
+      portalApi.respondToConversationTurnGate(conversationID, messageID, gate.gate_id, gate.version, value, idempotencyKey),
+    onSuccess: async () => {
+      setInteraction('submitted');
+      setFeedback('补充信息已提交，主 Agent 正在恢复处理。');
+      await Promise.all([
+        client.invalidateQueries({ queryKey: gateQueryKey, exact: true }),
+        client.invalidateQueries({ queryKey: ['conversation-messages', conversationID], exact: true }),
+      ]);
+    },
+    onError: (error) => {
+      const apiError = error instanceof ApiError ? error : null;
+      if (apiError?.status === 409) {
+        setInteraction('conflict');
+        setFeedback('补充请求已变化，请重新读取最新状态。');
+      } else if (apiError?.status === 404) {
+        setInteraction('conflict');
+        setFeedback('这条补充请求已不可用，请重新读取当前状态。');
+      } else {
+        setInteraction('failed');
+        setFeedback('提交结果暂时无法确认。可以使用相同回答重试。');
+      }
+    },
+  });
+  const refresh = async () => {
+    setFeedback(null);
+    await Promise.all([
+      client.refetchQueries({ queryKey: gateQueryKey, exact: true }),
+      client.refetchQueries({ queryKey: ['conversation-messages', conversationID], exact: true }),
+    ]);
+    if (interaction === 'conflict' || interaction === 'expired') setInteraction('pending');
+  };
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (visibleState !== 'pending' || !answer.trim() || response.isPending) return;
+    const currentAttempt = attempt.current?.answer === answer ? attempt.current : { answer, key: newIdempotencyKey() };
+    attempt.current = currentAttempt;
+    setFeedback(null);
+    response.mutate({ value: answer, idempotencyKey: currentAttempt.key });
+  };
+  const stateLabel = visibleState === 'submitted' ? '已提交'
+    : visibleState === 'expired' ? '已过期'
+      : visibleState === 'conflict' ? '状态已变化'
+        : visibleState === 'failed' ? '提交待确认' : response.isPending ? '正在提交' : '等待补充';
+  const question = safeTaskActivityText(gate.question ?? '', 4_096).value;
+  return <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="Morde 的补充问题">
+    <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
+    <div className="chat-message-body">
+      <section id={`turn-gate-${encodeURIComponent(messageID)}-${encodeURIComponent(gate.gate_id)}-${gate.version}`}
+        className="chat-approval task-approval-card conversation-clarification-card" role="region" aria-label="需要补充信息">
+        <header className="task-approval-card-heading">
+          <h3>需要补充信息</h3>
+          <span>{stateLabel}</span>
+        </header>
+        <p>{question}</p>
+        {feedback && <p role={visibleState === 'conflict' || visibleState === 'expired' ? 'alert' : 'status'}>{feedback}</p>}
+        {(visibleState === 'pending' || visibleState === 'failed') && <form aria-label="提交补充信息" onSubmit={submit}>
+          <label className="sr-only" htmlFor={`turn-gate-answer-${encodeURIComponent(messageID)}-${encodeURIComponent(gate.gate_id)}`}>补充信息答复</label>
+          <textarea id={`turn-gate-answer-${encodeURIComponent(messageID)}-${encodeURIComponent(gate.gate_id)}`}
+            aria-label="补充信息答复" value={answer} maxLength={16_384}
+            placeholder="在这里补充信息…" disabled={response.isPending}
+            onChange={(event) => {
+              setAnswer(event.target.value);
+              if (attempt.current?.answer !== event.target.value) attempt.current = null;
+              if (interaction === 'failed') setInteraction('pending');
+            }} />
+          <div className="chat-approval-actions">
+            {interaction === 'failed' && <button type="button" className="button button-secondary" disabled={response.isPending}
+              onClick={() => {
+                const currentAttempt = attempt.current;
+                if (currentAttempt && currentAttempt.answer === answer && answer.trim()) {
+                  response.mutate({ value: currentAttempt.answer, idempotencyKey: currentAttempt.key });
+                }
+              }}>使用相同回答重试</button>}
+            <button type="submit" className="button button-primary" disabled={!answer.trim() || response.isPending}>
+              {response.isPending ? '正在提交…' : '提交并继续'}
+            </button>
+          </div>
+        </form>}
+        {(visibleState === 'conflict' || visibleState === 'expired') && <button type="button" className="button button-secondary"
+          disabled={response.isPending} onClick={() => void refresh()}>重新检查</button>}
+      </section>
+    </div>
+  </div>;
+}
+
 function taskAgentActivityGroups(task: Task): TaskAgentActivityGroup[] {
   const steps = task.steps.filter(isTaskWorkItem)
     .sort((left, right) => left.sequence - right.sequence);
@@ -4609,6 +4722,26 @@ export function Assistant() {
   const selectedVariantMap = new Map(Object.entries(selectedMessageVariantVersions).map(([groupID, version]) => [groupID, version]));
   const variantTimeline = buildMessageVariantTimeline(mergedDisplayMessages, selectedVariantMap);
   const displayMessages = variantTimeline.items;
+  const tasklessClarificationMessages = displayMessages.filter((message) => Boolean(user?.id) && message.role === 'user' &&
+    message.conversation_id === conversationID && message.delivery_status === 'applied' && message.routing_status === 'waiting_user' &&
+    !message.task_id && !message.related_task_id && !message.duplicate_of_message_id);
+  const turnGateQueries = useQueries({ queries: tasklessClarificationMessages.map((message) => {
+    const actorID = user?.id ?? '';
+    return {
+      queryKey: ['conversation-turn-gates', actorID, message.conversation_id, message.id],
+      queryFn: () => portalApi.conversationTurnGates(message.conversation_id, message.id),
+      enabled: Boolean(actorID && !conversationContentAccessRevoked),
+      retry: false,
+      staleTime: 0,
+      refetchOnWindowFocus: true,
+      refetchInterval: (query: { state: { data: Awaited<ReturnType<typeof portalApi.conversationTurnGates>> | undefined } }) =>
+        query.state.data?.items.some((gate) => gate.kind === 'clarification' && gate.status === 'pending' &&
+          (!gate.expires_at || Date.parse(gate.expires_at) > Date.now())) ? 5_000 : false,
+      refetchIntervalInBackground: false,
+    };
+  }) });
+  const turnGatesByMessageID = new Map(tasklessClarificationMessages.map((message, index) =>
+    [message.id, turnGateQueries[index]] as const));
   const localDeliveryObserver = useMemo(() => newConversationDeliveryObserver((detail) => {
     window.dispatchEvent(new CustomEvent(conversationFinalAppliedEvent, { detail }));
   }), []);
@@ -6800,6 +6933,23 @@ export function Assistant() {
                     </section>}
                     </div>
                     </div>
+                    {message.role === 'user' && (() => {
+                      const gateQuery = turnGatesByMessageID.get(message.id);
+                      if (!gateQuery) return null;
+                      if (gateQuery.isError) return <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="补充问题状态">
+                        <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
+                        <div className="chat-message-body"><p className="chat-message-status" role="status">暂时无法读取这条消息的补充问题。
+                          <button type="button" className="button button-small button-secondary" onClick={() => void gateQuery.refetch()}>重新检查</button>
+                        </p></div>
+                      </div>;
+                      if (gateQuery.isPending && !gateQuery.data) return <div className="chat-message-row chat-message-row-assistant" role="status">
+                        <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
+                        <div className="chat-message-body"><p className="chat-message-status">正在读取补充问题…</p></div>
+                      </div>;
+                      return (gateQuery.data?.items ?? []).filter((gate) => gate.kind === 'clarification').map((gate) =>
+                        <MainAgentTurnClarificationCard key={`${gate.gate_id}:${gate.version}`} conversationID={message.conversation_id}
+                          messageID={message.id} actorID={user?.id ?? ''} gate={gate} />);
+                    })()}
                     {(longReplyIsPending || longReplyIsProcessing || longReplyIsCancelRequested || longReplyIsPartial || longReplyIsCancelled) && <div
                       className="chat-message-row chat-message-row-assistant" role="group"
                       aria-label={`回复状态：${longReplyIsPartial ? '部分完成' : longReplyIsCancelled ? '已取消' : longReplyIsCancelRequested ? '正在取消' : longReplyIsPending ? '等待处理' : '正在生成'}`}>

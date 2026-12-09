@@ -13,7 +13,7 @@ import {
   MAIN_CONVERSATION_IDENTITY_FIELDS, modelCallID, modelRecoveryCallIDs, MAX_CHILD_SUMMARY_UTF16_UNITS, shortChildSummary,
   TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, progressTruncationMadeProgress, runAgent,
   taskValidationReviewModelCallID, validChildSummary, validDelegateArguments, validDelegateSelection, validLateChildTools,
-  validMessageDelivery, validStart,
+  validMessageDelivery, validStart, validToolGateResolutionFrame,
 } from '../src/engine.mjs'
 import { WorkerIPC } from '../src/ipc.mjs'
 
@@ -54,6 +54,61 @@ test('main conversation recovery only accepts an uninterrupted chain of its own 
   extra.splice(5, 0, { type: 'user/message', seq: 5.5, data: { ...user, id: 'different_message' } })
   assert.throws(() => settle(extra), /not bound to this message/)
   assert.throws(() => settle(original, { ...frame, resume: false }), /not complete/)
+})
+
+test('main conversation gate resolution is bound to the original message and checkpointed once', async () => {
+  const identity = { context_role: 'main_conversation', conversation_id: 'c1234567', owner_id: 'u1234567',
+    actor_id: 'u1234567', agent_id: 'a1234567', generation: 2, session_id: 'session_turn_gate' }
+  const start = { ...identity, message_id: 'm1234567', authorization_version: 3, model: 'test-model' }
+  const gate = { request_id: 'r1234567', request_version: 1, request_kind: 'clarification', task_revision: 0,
+    step_id: 's0000000', call_id: 'call_gate_1', tool_name: 'ask_user',
+    request_hash: createHash('sha256').update('question').digest('hex'), operation_key: 'operation_key_gate_1', operation_id: '' }
+  const frame = { type: 'tool_gate_resolution', ...identity, message_id: start.message_id,
+    authorization_version: start.authorization_version, ...gate, decision: 'answered',
+    result_status: 'succeeded', output: 'The user selected the second option.', state_version: 1 }
+  assert.equal(validToolGateResolutionFrame(frame, identity, undefined, start.message_id, start.authorization_version), true)
+  for (const mismatch of [
+    { ...frame, conversation_id: 'c7654321' },
+    { ...frame, message_id: 'm7654321' },
+    { ...frame, actor_id: 'u7654321' },
+    { ...frame, authorization_version: 4 },
+    { ...frame, task_revision: 1 },
+    { ...frame, step_id: 's7654321' },
+  ]) {
+    assert.equal(validToolGateResolutionFrame(mismatch, identity, undefined, start.message_id, start.authorization_version), false)
+  }
+
+  const durable = new DurableSession({}, identity, start)
+  durable.registerDeferredGate(gate)
+  const events = []
+  const followups = []
+  durable.agent = { session: { snapshotEvents: () => events }, followup(message) {
+    followups.push(message)
+    events.push({ type: 'user/message', seq: events.length + 1, data: message })
+  } }
+  durable.checkpointPageForSequence = sequence => ({ through: sequence, digest: 'a'.repeat(64) })
+  const sessions = { flush: async () => true }
+  const ack = await durable.applyToolGateResolution(frame, sessions)
+  assert.equal(ack.through_seq, 1)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].data.source.plugin, 'morde-gate-resolution')
+  assert.match(events[0].data.content[0].text, /主 Agent 已记录待处理请求的已回答决定/)
+  assert.deepEqual(await durable.applyToolGateResolution(frame, sessions), ack)
+  assert.equal(followups.length, 1, 'a duplicate resolution must not append another message')
+
+  await assert.rejects(durable.applyToolGateResolution({ ...frame, call_id: 'call_other' }, sessions), /conflicts with its checkpoint|does not match a pending request/)
+  await assert.rejects(durable.applyToolGateResolution({ ...frame, request_hash: 'f'.repeat(64) }, sessions), /conflicts with its checkpoint|does not match a pending request/)
+
+  const restored = new DurableSession({}, identity, { ...start, resume: true, checkpoint_through_seq: 1,
+    checkpoint_sha256: 'a'.repeat(64) })
+  restored.restored = { events: [{ type: 'user/message', seq: 1, data: events[0].data }] }
+  restored.rememberCheckpointPage(0, 1, 'a'.repeat(64))
+  restored.rebuildGateState({ calls: [{ id: gate.call_id, name: gate.tool_name, deferredGate: gate }] })
+  const restoredFollowups = []
+  restored.agent = { session: { snapshotEvents: () => events }, followup(message) { restoredFollowups.push(message) } }
+  restored.checkpointPageForSequence = sequence => ({ through: sequence, digest: 'a'.repeat(64) })
+  assert.deepEqual(await restored.applyToolGateResolution(frame, sessions), ack)
+  assert.equal(restoredFollowups.length, 0, 'restart recovery must reuse the committed resolution message')
 })
 
 test('progress main conversation describes large settled output without a large IPC result', () => {

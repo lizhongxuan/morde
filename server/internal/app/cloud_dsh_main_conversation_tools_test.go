@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -71,5 +73,70 @@ func TestMainConversationPublicWebRejectsCommonSensitiveInputsBeforeEgress(t *te
 	})
 	if err != nil || result.Status != AgentToolSucceeded || client.callCalls != 1 {
 		t.Fatalf("public request=%+v upstream calls=%d err=%v", result, client.callCalls, err)
+	}
+}
+
+func TestMainConversationToolDeferredClarificationRequiresExactGateMetadata(t *testing.T) {
+	callID := "call_ask_user_1"
+	valid := AgentToolResult{Status: AgentToolDeferred, Output: "Waiting for your answer.", DeferredGate: &AgentToolDeferredGate{
+		RequestID: "r1234567", RequestVersion: 1, RequestKind: "clarification", TaskRevision: 0,
+		StepID: mainConversationTurnGateStepID, CallID: callID, ToolName: agentAskUserToolName,
+		RequestHash: make([]byte, sha256.Size), OperationKey: AgentOperationKey(callID),
+	}}
+	if !validMainConversationToolResult(valid) {
+		t.Fatal("valid checkpoint-bound clarification was rejected")
+	}
+	for name, mutate := range map[string]func(*AgentToolResult){
+		"wrong call":             func(result *AgentToolResult) { result.DeferredGate.CallID = "another_call" },
+		"wrong tool":             func(result *AgentToolResult) { result.DeferredGate.ToolName = "create_task" },
+		"wrong revision":         func(result *AgentToolResult) { result.DeferredGate.TaskRevision = 1 },
+		"wrong step":             func(result *AgentToolResult) { result.DeferredGate.StepID = "s1234567" },
+		"wrong operation key":    func(result *AgentToolResult) { result.DeferredGate.OperationKey = "agent:wrong" },
+		"missing request hash":   func(result *AgentToolResult) { result.DeferredGate.RequestHash = nil },
+		"unexpected image":       func(result *AgentToolResult) { result.Images = []ModelImage{{}} },
+		"unexpected side effect": func(result *AgentToolResult) { result.ExternalID = "external" },
+		"missing gate metadata":  func(result *AgentToolResult) { result.DeferredGate = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			result := valid
+			gate := *valid.DeferredGate
+			gate.RequestHash = append([]byte(nil), valid.DeferredGate.RequestHash...)
+			result.DeferredGate = &gate
+			mutate(&result)
+			if validMainConversationToolResult(result) {
+				t.Fatal("invalid deferred clarification was accepted")
+			}
+		})
+	}
+}
+
+func TestRenderMainConversationToolResultMatchesDeferredCheckpointText(t *testing.T) {
+	callID := "call_ask_user_1"
+	gate := &AgentToolDeferredGate{RequestID: "r1234567", RequestVersion: 2, RequestKind: "clarification",
+		TaskRevision: 0, StepID: mainConversationTurnGateStepID, CallID: callID, ToolName: agentAskUserToolName,
+		RequestHash: make([]byte, sha256.Size), OperationKey: AgentOperationKey(callID)}
+	deferred := AgentToolResult{Status: AgentToolDeferred, Output: "This conversation is waiting for the user's answer.", DeferredGate: gate}
+	rendered, err := RenderMainConversationToolResult(deferred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, body, found := strings.Cut(rendered, "\n")
+	if !found || !strings.HasPrefix(line, mainConversationDeferredGateMarkerPrefix) || body != deferred.Output {
+		t.Fatalf("deferred rendering = %q", rendered)
+	}
+	var marker mainConversationDeferredGateMarker
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(line, mainConversationDeferredGateMarkerPrefix)), &marker); err != nil ||
+		marker.RequestID != gate.RequestID || marker.RequestVersion != gate.RequestVersion || marker.RequestKind != gate.RequestKind ||
+		marker.TaskRevision != gate.TaskRevision || marker.StepID != gate.StepID || marker.CallID != gate.CallID ||
+		marker.ToolName != gate.ToolName || marker.OperationKey != gate.OperationKey || marker.OperationID != gate.OperationID {
+		t.Fatalf("deferred rendering marker=%+v err=%v", marker, err)
+	}
+	failed, err := RenderMainConversationToolResult(AgentToolResult{Status: AgentToolFailed, Output: "rejected"})
+	if err != nil || failed != "Tool failed: rejected" {
+		t.Fatalf("failed rendering = %q err=%v", failed, err)
+	}
+	plain, err := RenderMainConversationToolResult(AgentToolResult{Status: AgentToolSucceeded, Output: "answer"})
+	if err != nil || plain != "answer" {
+		t.Fatalf("succeeded rendering = %q err=%v", plain, err)
 	}
 }

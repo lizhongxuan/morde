@@ -19,7 +19,7 @@ import { messageVariantOutbox } from '../app/message-variant-outbox';
 import type { PendingMessageVariantOperation } from '../app/message-variant-outbox';
 import { submitTaskApprovalMcpAppDecision, taskApprovalMcpAppDriver } from '../components/TaskApprovalMcpApp.test-utils';
 import * as messageVariantAPI from '../app/message-variants';
-import type { MainConversation, TaskActivityRecord } from '../app/api';
+import type { ConversationTurnGate, MainConversation, TaskActivityRecord } from '../app/api';
 import { ToastNoticeCenter, ToastProvider } from '../app/toast';
 import { Assistant, assistantMainConversationCacheKey, assistantRecentConversationKey, mergeTaskAssistantMessage, resolveTaskObservationURL } from './Assistant';
 import { assistantComposerDraftScope, assistantDraftStorage } from './assistant-drafts';
@@ -286,6 +286,10 @@ function mockCommon(options: { conversations?: Conversation[]; messages?: Conver
   vi.spyOn(portalApi, 'ensureMainConversation').mockResolvedValue({ status: 'ready', conversation_id: conversation.id, version: 1 });
   vi.spyOn(portalApi, 'setMainConversation').mockImplementation(async (conversationID) => ({ status: 'ready', conversation_id: conversationID, version: 2 }));
   vi.spyOn(portalApi, 'conversationMessages').mockResolvedValue({ items: options.messages ?? [], next_cursor: null });
+  vi.spyOn(portalApi, 'conversationTurnGates').mockResolvedValue({ items: [] });
+  vi.spyOn(portalApi, 'respondToConversationTurnGate').mockResolvedValue({
+    gate_id: 'r1234567', version: 1, kind: 'clarification', status: 'answered', replayed: false,
+  });
   vi.spyOn(portalApi, 'conversationMessageRetryEligibility').mockImplementation(async (_conversationID, messageID) => {
     const failed = options.messages?.find((item) => item.id === messageID);
     return failed?.routing_failure_reason === 'message_too_long'
@@ -363,6 +367,35 @@ describe('Assistant durable tasks', () => {
   });
   afterEach(() => { cleanup(); server.resetHandlers(); localStorage.clear(); authUser.id = 'u1234567'; Reflect.deleteProperty(window, 'morde'); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
   afterAll(() => server.close());
+
+  it('binds personal and project turn-gate requests to the exact message and idempotency key', async () => {
+    const requests: Request[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        window.location.origin), init);
+      requests.push(request);
+      if (request.method === 'GET') return Response.json({ items: [{ gate_id: 'r1234567', version: 2,
+        kind: 'clarification', status: 'pending', question: '要使用哪个项目？' }] });
+      return Response.json({ gate_id: 'r1234567', version: 2, kind: 'clarification', status: 'answered', replayed: false });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(portalApi.conversationTurnGates('c1234567', 'm1234567')).resolves.toMatchObject({
+      items: [{ gate_id: 'r1234567', version: 2, kind: 'clarification', status: 'pending', question: '要使用哪个项目？' }],
+    });
+    await portalApi.conversationTurnGates('c1234567', 'm1234567', 'j1234567');
+    await expect(portalApi.respondToConversationTurnGate('c1234567', 'm1234567', 'r1234567', 2,
+      '项目 A', 'turn-gate-answer-key', 'j1234567')).resolves.toMatchObject({ status: 'answered', replayed: false });
+
+    expect(requests.map((request) => new URL(request.url).pathname)).toEqual([
+      '/api/conversations/c1234567/messages/m1234567/turn-gates',
+      '/api/projects/j1234567/conversations/c1234567/messages/m1234567/turn-gates',
+      '/api/projects/j1234567/conversations/c1234567/messages/m1234567/turn-gates/r1234567/responses',
+    ]);
+    expect(requests[0]?.cache).toBe('no-store');
+    expect(requests[2]?.headers.get('Idempotency-Key')).toBe('turn-gate-answer-key');
+    expect(await requests[2]?.json()).toEqual({ version: 2, answer: '项目 A' });
+  });
 
   it('requests identity-bound output pages with no-store caching and validates byte offsets', async () => {
     let request: Request | undefined;
@@ -10370,6 +10403,69 @@ describe('Assistant durable tasks', () => {
     expect(within(activity).queryByRole('region', { name: '待补充信息' })).not.toBeInTheDocument();
     expect(within(activity).queryByRole('textbox')).not.toBeInTheDocument();
     expect(within(activity).queryByRole('button', { name: /补充|提交并继续/u })).not.toBeInTheDocument();
+  });
+
+  it('shows a plain-text clarification for the exact taskless user message and refreshes after answering', async () => {
+    const waitingMessage = { ...message, id: 'm3456789', task_id: undefined, related_task_id: undefined,
+      duplicate_of_message_id: undefined, routing_status: 'waiting_user' as const, delivery_status: 'applied' as const };
+    const gate: ConversationTurnGate = { gate_id: 'r7654321', version: 3, kind: 'clarification', status: 'pending',
+      question: '**需要选择项目？** <script>alert(1)</script>' };
+    mockCommon({ conversations: [conversation], messages: [waitingMessage] });
+    vi.mocked(portalApi.conversationTurnGates).mockResolvedValue({ items: [gate] });
+    const respond = vi.mocked(portalApi.respondToConversationTurnGate);
+    const readMessages = vi.mocked(portalApi.conversationMessages);
+    const user = userEvent.setup();
+    renderPage();
+
+    const card = await screen.findByRole('region', { name: '需要补充信息' });
+    expect(within(card).getByText(gate.question!)).toBeInTheDocument();
+    expect(within(card).queryByText('需要选择项目？', { exact: true })).not.toBeInTheDocument();
+    expect(within(card).queryByRole('button', { name: /允许|拒绝/u })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: '需要批准的操作' })).not.toBeInTheDocument();
+
+    await user.type(within(card).getByRole('textbox', { name: '补充信息答复' }), '使用项目 A');
+    await user.click(within(card).getByRole('button', { name: '提交并继续' }));
+    await waitFor(() => expect(respond).toHaveBeenCalledWith(conversation.id, waitingMessage.id, gate.gate_id,
+      gate.version, '使用项目 A', expect.any(String)));
+    expect(respond.mock.calls[0]?.[5]).toBeTruthy();
+    expect(await within(card).findByRole('status')).toHaveTextContent('补充信息已提交，主 Agent 正在恢复处理。');
+    expect(within(card).queryByRole('textbox', { name: '补充信息答复' })).not.toBeInTheDocument();
+    await waitFor(() => expect(readMessages.mock.calls.filter(([id]) => id === conversation.id).length).toBeGreaterThan(1));
+  });
+
+  it('renders an expired turn clarification without an answer control', async () => {
+    const waitingMessage = { ...message, id: 'm4567890', task_id: undefined, related_task_id: undefined,
+      duplicate_of_message_id: undefined, routing_status: 'waiting_user' as const, delivery_status: 'applied' as const };
+    mockCommon({ conversations: [conversation], messages: [waitingMessage] });
+    vi.mocked(portalApi.conversationTurnGates).mockResolvedValue({ items: [{ gate_id: 'r7654322', version: 1,
+      kind: 'clarification', status: 'pending', question: '需要补充信息。', expires_at: '2020-01-01T00:00:00.000Z' }] });
+    renderPage();
+
+    const card = await screen.findByRole('region', { name: '需要补充信息' });
+    await waitFor(() => expect(within(card).getByText('已过期')).toBeInTheDocument());
+    expect(within(card).queryByRole('textbox', { name: '补充信息答复' })).not.toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: '重新检查' })).toBeInTheDocument();
+  });
+
+  it('shows a version conflict and requires a refresh before continuing', async () => {
+    const waitingMessage = { ...message, id: 'm5678901', task_id: undefined, related_task_id: undefined,
+      duplicate_of_message_id: undefined, routing_status: 'waiting_user' as const, delivery_status: 'applied' as const };
+    mockCommon({ conversations: [conversation], messages: [waitingMessage] });
+    vi.mocked(portalApi.conversationTurnGates).mockResolvedValue({ items: [{ gate_id: 'r7654323', version: 1,
+      kind: 'clarification', status: 'pending', question: '请补充范围。' }] });
+    vi.mocked(portalApi.respondToConversationTurnGate).mockRejectedValue(new ApiError({
+      message: 'The request version changed', code: 'conflict', status: 409,
+    }));
+    const user = userEvent.setup();
+    renderPage();
+
+    const card = await screen.findByRole('region', { name: '需要补充信息' });
+    await user.type(within(card).getByRole('textbox', { name: '补充信息答复' }), '范围 A');
+    await user.click(within(card).getByRole('button', { name: '提交并继续' }));
+    expect(await within(card).findByRole('alert')).toHaveTextContent('补充请求已变化，请重新读取最新状态。');
+    expect(within(card).getByText('状态已变化')).toBeInTheDocument();
+    expect(within(card).queryByRole('textbox', { name: '补充信息答复' })).not.toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: '重新检查' })).toBeInTheDocument();
   });
 
   it('shows an actionable clarification even when the original task message is on an older page', async () => {

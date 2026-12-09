@@ -264,6 +264,20 @@ func (h *api) registerConversations(group *gin.RouterGroup, conversations Conver
 		group.GET("/conversations/:id/tasks", h.listConversationActiveTasks(tasks))
 		registerConversationMessageUploads(group, tasks)
 	}
+	if turnGates := h.deps.ConversationTurnGates; turnGates != nil {
+		// Verify route identity against the conversation API before forwarding;
+		// the Store rechecks the immutable gate and project scope transactionally.
+		group.GET("/conversations/:id/messages/:message_id/turn-gates",
+			h.listConversationTurnGates(turnGates, conversations, false))
+		group.POST("/conversations/:id/messages/:message_id/turn-gates/:gate_id/responses",
+			h.respondToConversationTurnGate(turnGates, conversations, false))
+		if conversations != nil {
+			group.GET("/projects/:id/conversations/:conversation_id/messages/:message_id/turn-gates",
+				h.listConversationTurnGates(turnGates, conversations, true))
+			group.POST("/projects/:id/conversations/:conversation_id/messages/:message_id/turn-gates/:gate_id/responses",
+				h.respondToConversationTurnGate(turnGates, conversations, true))
+		}
+	}
 }
 
 func parseConversationResponseMode(raw json.RawMessage) (string, bool) {

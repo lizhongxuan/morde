@@ -115,6 +115,7 @@ type CloudDSHConversationCoordinatorOptions struct {
 	MainAgentCheckpoints  *app.ConversationMainAgentCheckpointService
 	MainAgentReplyStages  *app.MainAgentReplyStageService
 	MainConversationTools *app.MainConversationToolBroker
+	ConversationTurnGates *app.ConversationTurnGateService
 	SummaryStore          app.ConversationSummaryStore
 }
 

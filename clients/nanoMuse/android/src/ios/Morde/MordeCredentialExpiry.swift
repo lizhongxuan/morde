@@ -2069,6 +2069,96 @@ struct MordeProjectConversationMessage: Decodable, Identifiable {
     }
 }
 
+struct MordeConversationTurnGatePage: Decodable, Equatable {
+    let items: [MordeConversationTurnGate]
+}
+
+struct MordeConversationTurnGate: Decodable, Equatable, Identifiable {
+    let gate_id: String
+    let version: Int64
+    let kind: String
+    var status: String
+    let question: String?
+
+    var id: String { gate_id }
+
+    func markedAnswered() -> MordeConversationTurnGate {
+        var value = self
+        value.status = "answered"
+        return value
+    }
+}
+
+struct MordeConversationTurnGateResponse: Decodable, Equatable {
+    let gate_id: String
+    let version: Int64
+    let kind: String
+    let status: String
+    let replayed: Bool
+}
+
+enum MordeConversationTurnGateLoadStatus: Equatable {
+    case loading
+    case loaded
+    case failed
+}
+
+struct MordeConversationTurnGateLoad: Equatable {
+    var status: MordeConversationTurnGateLoadStatus
+    var gates: [MordeConversationTurnGate]
+}
+
+enum MordeConversationTurnGatePolicy {
+    static func messageKey(projectID: String?, conversationID: String, messageID: String) -> String? {
+        guard MordeProjectPolicy.hasValidConversationID(conversationID),
+              messageID.range(of: #"^m[a-z0-9]{7}$"#, options: .regularExpression) != nil else { return nil }
+        if let projectID, !MordeProjectPolicy.hasValidID(projectID) { return nil }
+        return "\(projectID ?? "personal"):\(conversationID):\(messageID)"
+    }
+
+    static func listPath(projectID: String?, conversationID: String, messageID: String) -> String? {
+        guard messageKey(projectID: projectID, conversationID: conversationID, messageID: messageID) != nil else { return nil }
+        if let projectID {
+            return "/api/projects/\(projectID)/conversations/\(conversationID)/messages/\(messageID)/turn-gates"
+        }
+        return "/api/conversations/\(conversationID)/messages/\(messageID)/turn-gates"
+    }
+
+    static func responsePath(projectID: String?, conversationID: String, messageID: String,
+                             gateID: String) -> String? {
+        guard let base = listPath(projectID: projectID, conversationID: conversationID, messageID: messageID),
+              MordeTaskResponsePolicy.hasValidRequestID(gateID) else { return nil }
+        return "\(base)/\(gateID)/responses"
+    }
+
+    static func isEligibleMessage(_ message: MordeClientMessage, conversationID: String,
+                                  currentActorID: String?) -> Bool {
+        message.id.range(of: #"^m[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+            message.conversation_id == conversationID && MordeProjectPolicy.hasValidConversationID(conversationID) &&
+            message.role == "user" && message.routing_status == "waiting_user" &&
+            message.local_send_status == nil && message.actor_id == currentActorID && currentActorID != nil
+    }
+
+    static func validatedClarifications(_ gates: [MordeConversationTurnGate]) -> [MordeConversationTurnGate]? {
+        guard gates.count <= 128 else { return nil }
+        let clarifications = gates.filter { $0.kind == "clarification" }
+        guard clarifications.allSatisfy(isPendingClarification),
+              Set(clarifications.map(\.gate_id)).count == clarifications.count else { return nil }
+        return clarifications
+    }
+
+    static func isPendingClarification(_ gate: MordeConversationTurnGate) -> Bool {
+        guard gate.kind == "clarification", gate.status == "pending", gate.version > 0,
+              MordeTaskResponsePolicy.hasValidRequestID(gate.gate_id), let question = gate.question else { return false }
+        return !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !question.contains("\0") && question.unicodeScalars.count <= 4096
+    }
+
+    static func canSubmitAnswer(_ answer: String, for gate: MordeConversationTurnGate) -> Bool {
+        isPendingClarification(gate) && MordeTaskResponsePolicy.hasValidAnswer(answer)
+    }
+}
+
 struct MordeTaskOutcomeProjection: Decodable, Hashable {
     private enum CodingKeys: String, CodingKey {
         case version, state, task_revision, kind, message_id, confirmation

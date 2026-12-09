@@ -362,6 +362,7 @@ function pendingMainConversationResponse(frame, mainConversation) {
     pending.from = frame.from_seq
   } else {
     pending.callID = frame.call_id
+    pending.name = frame.name
   }
   pending.key = mainConversationResponseKey(responseType, frame.id, mainConversation.runtimeSequence)
   return pending
@@ -375,6 +376,11 @@ function matchesLateMainConversationResponse(frame, pending, runtime) {
       MAIN_CONVERSATION_FENCE_FIELDS.some(key => frame[key] !== pending.fence[key])) return false
   if (frame.type === 'tool_result') {
     const base = ['type', ...MAIN_CONVERSATION_FENCE_FIELDS, 'id', 'call_id', 'status', 'output', ...accountKeys]
+    if (frame.status === 'deferred') {
+      if (frame.call_id !== pending.callID || frame.tool_name !== pending.name) return false
+      const withoutAccountFields = Object.fromEntries(Object.entries(frame).filter(([key]) => !accountKeys.includes(key)))
+      return validDeferredToolResultFrame(withoutAccountFields, pending.fence, 0, pending.callID, pending.name)
+    }
     return (exactKeys(frame, base) || exactKeys(frame, [...base, 'images'])) && frame.call_id === pending.callID &&
       ['succeeded', 'failed'].includes(frame.status) && typeof frame.output === 'string' && frame.output.isWellFormed() &&
       !frame.output.includes('\0') && Buffer.byteLength(frame.output, 'utf8') <= MAX_TOOL_OUTPUT_BYTES &&
@@ -670,6 +676,12 @@ function validMainConversationChildFrame(frame, mainConversation) {
       Number.isSafeInteger(frame.through_seq) && frame.through_seq >= 0 &&
       frame.arguments && typeof frame.arguments === 'object' && !Array.isArray(frame.arguments)
   }
+  if (frame.type === 'tool_gate_resolution_ack') {
+    return exactKeys(frame, [...base, 'message_id', 'authorization_version', 'request_id', 'state_version', 'through_seq', 'checkpoint_digest']) &&
+      frame.message_id === mainConversation.messageID && frame.authorization_version === mainConversation.authorizationVersion &&
+      ID.test(frame.request_id ?? '') && Number.isSafeInteger(frame.state_version) && frame.state_version > 0 &&
+      Number.isSafeInteger(frame.through_seq) && frame.through_seq >= 0 && /^[a-f0-9]{64}$/.test(frame.checkpoint_digest ?? '')
+  }
   if (frame.type === 'model_cancel') return exactKeys(frame, [...base, 'id']) && ID.test(frame.id ?? '')
   if (frame.type === 'main_conversation_settled') {
     const common = frame.message_id === mainConversation.messageID &&
@@ -691,17 +703,24 @@ function validMainConversationChildFrame(frame, mainConversation) {
   return false
 }
 
-function validMainConversationResponseFrame(frame, identity) {
+function validMainConversationResponseFrame(frame, mainConversation) {
+  const identity = mainConversation.fence
   const base = ['type', ...MAIN_CONVERSATION_FENCE_FIELDS]
   if (!validMainConversationFence(mainConversationFence(frame)) ||
       MAIN_CONVERSATION_FENCE_FIELDS.some(key => frame[key] !== identity[key])) return false
   if (frame.type === 'tool_result') {
+    if (frame.status === 'deferred') {
+      return validDeferredToolResultFrame(frame, identity, 0, frame.call_id, frame.tool_name)
+    }
     const keys = [...base, 'id', 'call_id', 'status', 'output']
     return (exactKeys(frame, keys) || exactKeys(frame, [...keys, 'images'])) && ID.test(frame.id ?? '') &&
       ID.test(frame.call_id ?? '') && ['succeeded', 'failed'].includes(frame.status) &&
       typeof frame.output === 'string' && frame.output.isWellFormed() && !frame.output.includes('\0') &&
       Buffer.byteLength(frame.output, 'utf8') <= MAX_TOOL_OUTPUT_BYTES &&
       (!Object.hasOwn(frame, 'images') || Array.isArray(frame.images) && frame.images.length === 0)
+  }
+  if (frame.type === 'tool_gate_resolution') {
+    return validToolGateResolutionFrame(frame, identity, 0, mainConversation.messageID, mainConversation.authorizationVersion)
   }
   if (frame.type === 'checkpoint_ack') {
     return exactKeys(frame, [...base, 'id', 'ok', 'through_seq', 'sha256']) && ID.test(frame.id ?? '') &&
@@ -1819,8 +1838,8 @@ export class AccountRuntime {
     const validFrame = frame.type === 'main_conversation_cancel'
       ? exactKeys(cleanFrame, ['type', ...MAIN_CONVERSATION_FENCE_FIELDS, 'message_id', 'authorization_version']) &&
         frame.message_id === mainConversation?.messageID && frame.authorization_version === mainConversation?.authorizationVersion
-      : ['checkpoint_ack', 'checkpoint_page', 'model_chunk', 'model_end', 'tool_result'].includes(frame.type) &&
-        validMainConversationResponseFrame(cleanFrame, fence)
+      : ['checkpoint_ack', 'checkpoint_page', 'model_chunk', 'model_end', 'tool_result', 'tool_gate_resolution'].includes(frame.type) &&
+        mainConversation && validMainConversationResponseFrame(cleanFrame, mainConversation)
     if (!validFrame) {
       await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'invalid_main_conversation_frame' })
       return

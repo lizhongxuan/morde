@@ -120,9 +120,67 @@ func (f turnGateFixture) create(t *testing.T, expires *time.Time) app.Conversati
 	return gate
 }
 
+func (f turnGateFixture) waitForAnswer(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	updated, err := f.route.store.pool.Exec(ctx, `UPDATE conversation_message_routes SET state='waiting_user',
+aggregation_state='settled',lease_owner='',lease_expires_at=NULL,lease_version=lease_version+1,failure_reason=''
+WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3 AND actor_id=$4 AND conversation_id=$5
+ AND state='processing' AND lease_owner=$6 AND lease_version=$7`, f.claim.ServiceInstanceID, f.claim.Message.ID,
+		f.claim.Message.OwnerID, f.claim.Message.ActorID, f.claim.Message.ConversationID, f.claim.LeaseOwner, f.claim.LeaseVersion)
+	if err != nil || updated.RowsAffected() != 1 {
+		t.Fatalf("park original Turn for user answer: rows=%d err=%v", updated.RowsAffected(), err)
+	}
+	updated, err = f.route.store.pool.Exec(ctx, `UPDATE conversation_main_agent_session_leases
+SET active_message_id=NULL,lease_owner='',lease_expires_at=NULL
+WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND active_message_id=$5
+ AND lease_owner=$6 AND lease_version=$7`, f.claim.ServiceInstanceID, f.claim.Message.OwnerID, f.claim.Message.ActorID,
+		f.claim.Message.ConversationID, f.claim.Message.ID, f.claim.LeaseOwner, f.claim.MainAgentSessionLeaseVersion)
+	if err != nil || updated.RowsAffected() != 1 {
+		t.Fatalf("release original main Agent session lease: rows=%d err=%v", updated.RowsAffected(), err)
+	}
+}
+
+func (f turnGateFixture) claimResumed(t *testing.T) app.ConversationRouteClaim {
+	t.Helper()
+	claim, found, err := f.route.store.ClaimConversationRoute(context.Background(), "turn-gate-resumed-worker", time.Minute)
+	if err != nil || !found || claim.Message.ID != f.claim.Message.ID {
+		t.Fatalf("claim resumed clarification Turn: found=%t message=%q err=%v", found, claim.Message.ID, err)
+	}
+	return claim
+}
+
 func (f turnGateFixture) response(gate app.ConversationTurnGate, key string) app.ConversationTurnGateResponse {
 	return app.ConversationTurnGateResponse{ConversationID: gate.ConversationID, MessageID: gate.MessageID,
 		GateID: gate.ID, Version: gate.Version, IdempotencyKey: key}
+}
+
+func TestConversationTurnGateListReturnsOnlyPendingExactMessageRequest(t *testing.T) {
+	ctx := context.Background()
+	f := newTurnGateFixture(t, "turn-gate-list", false)
+	gate := f.create(t, nil)
+	f.waitForAnswer(t)
+	values, err := f.service.List(ctx, f.principal, gate.ConversationID, gate.MessageID)
+	if err != nil || len(values) != 1 || values[0].ID != gate.ID || values[0].Version != gate.Version ||
+		values[0].Kind != "clarification" || values[0].Status != "pending" || values[0].Question != gate.Question ||
+		len(values[0].RequestDigest) != 0 || len(values[0].AuthorizationDigest) != 0 || len(values[0].CheckpointDigest) != 0 ||
+		values[0].ServiceInstanceID != "" || values[0].ActorID != "" {
+		t.Fatalf("pending request projection = %#v err=%v", values, err)
+	}
+	wrongMessageID := mustID(t, domain.NewMessageID)
+	values, err = f.service.List(ctx, f.principal, gate.ConversationID, wrongMessageID)
+	if err != nil || len(values) != 0 {
+		t.Fatalf("different message returned request = %#v err=%v", values, err)
+	}
+	response := f.response(gate, "turn-gate-list-answer")
+	response.Answer = "The second option"
+	if _, _, err := f.service.Respond(ctx, f.principal, response); err != nil {
+		t.Fatal(err)
+	}
+	values, err = f.service.List(ctx, f.principal, gate.ConversationID, gate.MessageID)
+	if err != nil || len(values) != 0 {
+		t.Fatalf("resolved request remained in pending projection = %#v err=%v", values, err)
+	}
 }
 
 func TestConversationTurnGateClarificationIsEncryptedAndResumesExactCall(t *testing.T) {
@@ -139,6 +197,11 @@ func TestConversationTurnGateClarificationIsEncryptedAndResumesExactCall(t *test
 	if _, _, err := f.service.ReadResolved(ctx, f.call); domain.CodeOf(err) != domain.CodeConflict {
 		t.Fatalf("unanswered gate was readable as resolved: %v", err)
 	}
+	question, found, err := f.service.PendingQuestionForClaim(ctx, f.claim)
+	if err != nil || !found || question != gate.Question {
+		t.Fatalf("pending question for current Turn = %q found=%t err=%v", question, found, err)
+	}
+	f.waitForAnswer(t)
 	response := f.response(gate, "turn-gate-answer-01")
 	response.Answer = "The second option"
 	answered, replayed, err := f.service.Respond(ctx, f.principal, response)
@@ -161,9 +224,11 @@ func TestConversationTurnGateClarificationIsEncryptedAndResumesExactCall(t *test
 	if _, _, err := f.service.Respond(ctx, f.principal, changed); domain.CodeOf(err) != domain.CodeIdempotencyConflict {
 		t.Fatalf("same key with different answer = %v", err)
 	}
-	resolved, answer, err := f.service.ReadResolved(ctx, f.call)
-	if err != nil || resolved.ID != gate.ID || answer != response.Answer {
-		t.Fatalf("read resolved gate = %+v answer=%q err=%v", resolved, answer, err)
+	resumed := f.claimResumed(t)
+	resolutions, err := f.service.ResolutionsForClaim(ctx, resumed)
+	if err != nil || len(resolutions) != 1 || resolutions[0].RequestID != gate.ID || resolutions[0].CallID != f.call.Call.CallID ||
+		resolutions[0].RequestKind != "clarification" || resolutions[0].Output != response.Answer {
+		t.Fatalf("resumed DSH gate resolution = %+v err=%v", resolutions, err)
 	}
 	var toolState string
 	if err := f.route.store.pool.QueryRow(ctx, `SELECT state FROM conversation_main_agent_tool_calls WHERE message_id=$1 AND call_id=$2`,
@@ -302,6 +367,7 @@ expires_at=clock_timestamp()-interval '1 hour' WHERE id=$1`, gate.ID); err != ni
 	t.Run("competing answers", func(t *testing.T) {
 		f := newTurnGateFixture(t, "turn-gate-race", false)
 		gate := f.create(t, nil)
+		f.waitForAnswer(t)
 		var wg sync.WaitGroup
 		errs := make([]error, 2)
 		for i := range errs {
@@ -318,14 +384,17 @@ expires_at=clock_timestamp()-interval '1 hour' WHERE id=$1`, gate.ID); err != ni
 			(errs[1] == nil && domain.CodeOf(errs[0]) == domain.CodeConflict)) {
 			t.Fatalf("two concurrent different answers = %v", errs)
 		}
-		_, answer, err := f.service.ReadResolved(context.Background(), f.call)
-		if err != nil || (answer != "answer-0" && answer != "answer-1") {
-			t.Fatalf("winning answer = %q %v", answer, err)
+		resumed := f.claimResumed(t)
+		resolutions, err := f.service.ResolutionsForClaim(context.Background(), resumed)
+		if err != nil || len(resolutions) != 1 ||
+			(resolutions[0].Output != "answer-0" && resolutions[0].Output != "answer-1") {
+			t.Fatalf("winning answer resolution = %+v %v", resolutions, err)
 		}
 	})
 	t.Run("same answer retry", func(t *testing.T) {
 		f := newTurnGateFixture(t, "turn-gate-same-answer", false)
 		gate := f.create(t, nil)
+		f.waitForAnswer(t)
 		response := f.response(gate, "turn-gate-same-answer")
 		response.Answer = "one answer"
 		var wg sync.WaitGroup

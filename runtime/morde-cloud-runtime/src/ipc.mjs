@@ -610,10 +610,14 @@ export class WorkerIPC {
       return
     }
     if (frame.type === 'tool_gate_resolution') {
-      const identity = Object.fromEntries(['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version']
-        .map(key => [key, this.startFrame[key]]))
-      if (this.cancelled || this.startFrame.context_role ||
-          !validToolGateResolutionFrame(frame, identity, this.startFrame.task_revision)) {
+      const mainConversation = this.startFrame.context_role === 'main_conversation'
+      const identityFields = mainConversation ? MAIN_CONVERSATION_IDENTITY_FIELDS
+        : ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version']
+      const identity = Object.fromEntries(identityFields.map(key => [key, this.startFrame[key]]))
+      const valid = mainConversation
+        ? validToolGateResolutionFrame(frame, identity, 0, this.startFrame.message_id, this.startFrame.authorization_version)
+        : !this.startFrame.context_role && validToolGateResolutionFrame(frame, identity, this.startFrame.task_revision)
+      if (this.cancelled || !valid) {
         throw new Error('invalid tool gate resolution')
       }
       if (this.toolGateResolutionClosed) return
@@ -926,9 +930,13 @@ export class WorkerIPC {
           !Number.isSafeInteger(receipt.through_seq) || receipt.through_seq < 0 || !/^[a-f0-9]{64}$/.test(receipt.checkpoint_digest)) {
         throw new Error('tool gate resolution checkpoint receipt is invalid')
       }
+      const mainConversation = frame.context_role === 'main_conversation'
+      const identityFields = mainConversation ? MAIN_CONVERSATION_IDENTITY_FIELDS
+        : ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id']
       await this.send({ type: 'tool_gate_resolution_ack', ...Object.fromEntries(
-        ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id']
-          .map(key => [key, frame[key]])), request_id: frame.request_id, state_version: frame.state_version,
+        identityFields.map(key => [key, frame[key]])),
+        ...(mainConversation ? { message_id: frame.message_id, authorization_version: frame.authorization_version } : {}),
+        request_id: frame.request_id, state_version: frame.state_version,
         through_seq: receipt.through_seq, checkpoint_digest: receipt.checkpoint_digest })
     }
     void run().catch(error => {
