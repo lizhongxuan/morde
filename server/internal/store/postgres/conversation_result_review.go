@@ -159,9 +159,9 @@ WHERE message_id=$1 AND state='pending'`, batch.MessageID); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO conversation_message_routes
-(service_instance_id,owner_id,actor_id,conversation_id,message_id,client_message_id,request_hash,request_metadata,authorization_snapshot)
-VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb)`, batch.ServiceInstanceID, batch.OwnerID, batch.ActorID,
-		batch.ConversationID, triggerID, clientMessageID, requestDigest[:], string(metadata), string(authorizationJSON)); err != nil {
+(service_instance_id,owner_id,actor_id,conversation_id,message_id,client_message_id,request_hash,request_metadata,authorization_snapshot,execution_version)
+VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10)`, batch.ServiceInstanceID, batch.OwnerID, batch.ActorID,
+		batch.ConversationID, triggerID, clientMessageID, requestDigest[:], string(metadata), string(authorizationJSON), app.ConversationRouteExecutionVersionMainAgent); err != nil {
 		return false, fmt.Errorf("persist task result review route: %w", err)
 	}
 	result, err := tx.Exec(ctx, `UPDATE conversation_result_batches SET state='processing',trigger_message_id=$2,updated_at=clock_timestamp()

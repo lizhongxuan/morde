@@ -1,6 +1,6 @@
 -- +goose Up
 ALTER TABLE conversation_message_routes
-  ADD COLUMN execution_version smallint NOT NULL DEFAULT 2 CHECK (execution_version > 0);
+  ADD COLUMN execution_version smallint NOT NULL DEFAULT 1 CHECK (execution_version > 0);
 
 -- DSH main Agent context compaction uses the existing encrypted model-call
 -- recovery ledger under a session-scoped identity. It does not publish a
@@ -32,17 +32,11 @@ ALTER TABLE conversation_compaction_operations
     (scope_kind = 'dsh_main_agent' AND scope_id ~ '^main_session_[a-f0-9]{40}$' AND scope_version = 0)
   );
 
--- A Worker from the previous message handler cannot safely retain a route
--- lease across the DSH main Agent cutover. Return in-flight messages to the
--- durable queue and fence every old claim.
-UPDATE conversation_message_routes
-SET execution_version=2,
-    state='pending',
-    lease_owner='',
-    lease_expires_at=NULL,
-    lease_version=lease_version+1,
-    updated_at=clock_timestamp()
-WHERE state IN ('pending','processing');
+-- Existing messages keep the previous handler version, including inserts by
+-- the previous binary between migration and restart. The new binary selects
+-- its own version explicitly when accepting a message. Existing route leases
+-- and model-call receipts are left intact: the previous worker can finish, or
+-- its normal lease expiry and model-call recovery can safely take over.
 
 CREATE TABLE conversation_main_agent_session_leases (
   service_instance_id uuid NOT NULL REFERENCES service_identity(instance_id) ON DELETE RESTRICT,
