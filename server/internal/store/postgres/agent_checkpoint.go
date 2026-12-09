@@ -36,10 +36,35 @@ func (s *Store) SaveAgentCheckpoint(ctx context.Context, value app.StoredAgentCh
 		value.From < 0 || value.Through < value.From || len(value.Digest) != 32 || len(value.Ciphertext) == 0 || len(value.Ciphertext) > (1<<20)+64 {
 		return false, domain.InvalidArgument("checkpoint", "checkpoint fields are invalid")
 	}
+	if receipt := value.PlanChildWait; receipt != nil {
+		current := receipt.Fence
+		if current.Validate() != nil || fence.AgentSessionID == rootSessionID || receipt.ChildSessionID != fence.AgentSessionID ||
+			current.TaskID != fence.TaskID || current.OwnerID != fence.OwnerID || current.InitiatorID != fence.InitiatorID ||
+			current.AgentSessionID != rootSessionID || current.AgentInstanceID != fence.AgentInstanceID ||
+			current.AgentGeneration != fence.AgentGeneration || current.AuthorizationVersion != fence.AuthorizationVersion ||
+			current.LeaseOwner != fence.LeaseOwner || current.LeaseVersion != fence.LeaseVersion ||
+			current.EngineVersion != fence.EngineVersion || current.ProfileVersion != fence.ProfileVersion ||
+			receipt.CheckpointThrough != value.Through || !bytes.Equal(receipt.CheckpointDigest, value.Digest) {
+			return false, domain.InvalidArgument("checkpoint", "child wait receipt does not match its checkpoint")
+		}
+	}
 	var replayed bool
 	var deliveryErr error
 	// Lock authorization and the task with the checkpoint row in one transaction.
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		if receipt := value.PlanChildWait; receipt != nil {
+			// Match the wait/rebind order before taking the child lock: Workspace,
+			// Task/current Agent, Attempt, then the wait and child checkpoint.
+			if err := lockTaskPlanStepWaitFence(ctx, tx, receipt.Fence); err != nil {
+				return err
+			}
+			var lockedAttempt string
+			if err := tx.QueryRow(ctx, `SELECT attempt_id FROM task_plan_node_attempts
+WHERE attempt_id=$1 AND task_id=$2 AND owner_id=$3 FOR UPDATE`, receipt.AttemptID,
+				fence.TaskID, fence.OwnerID).Scan(&lockedAttempt); err != nil {
+				return err
+			}
+		}
 		current, err := lockAuthorizedAgentTask(ctx, tx, agentCheckpointInstanceFence(fence, rootSessionID))
 		if err != nil {
 			return err
@@ -107,6 +132,10 @@ WHERE task_id=$1 AND agent_session_id=$2 AND (from_seq=$3 OR through_seq=$4)`,
 				return domain.NewError(domain.CodeIdempotencyConflict, "checkpoint sequence was reused with different content")
 			}
 			replayed = true
+			if value.PlanChildWait != nil {
+				_, err := consumeTaskPlanStepWaitInTx(ctx, tx, *value.PlanChildWait)
+				return err
+			}
 			return nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -321,6 +350,11 @@ FOR UPDATE OF message`, message.ID, fence.OwnerID, fence.TaskID).Scan(&role, &co
 		if _, err := tx.Exec(ctx, `UPDATE task_agent_sessions SET checkpoint_through_seq=$4,checkpoint_digest=$5
 WHERE task_id=$1 AND owner_id=$2 AND session_id=$3`, fence.TaskID, fence.OwnerID, fence.AgentSessionID, value.Through, value.Digest); err != nil {
 			return fmt.Errorf("advance agent session checkpoint: %w", err)
+		}
+		if value.PlanChildWait != nil {
+			if _, err := consumeTaskPlanStepWaitInTx(ctx, tx, *value.PlanChildWait); err != nil {
+				return err
+			}
 		}
 		if fence.AgentSessionID == rootSessionID {
 			if _, err := tx.Exec(ctx, `UPDATE tasks SET checkpoint_through_seq=$2,checkpoint_digest=$3,updated_at=clock_timestamp()
@@ -1226,6 +1260,11 @@ FROM task_agent_sessions WHERE task_id=$1 AND owner_id=$2 AND session_id=$3 FOR 
 		if request.Through > sessionThrough || request.Through == sessionThrough && !bytes.Equal(sessionDigest, request.ThroughDigest) {
 			return domain.NewError(domain.CodeUnauthenticated, "checkpoint page is outside the pinned session history")
 		}
+		// A current root may inspect its directly delegated child's persisted
+		// checkpoint. Its own active checkpoint and other session branches are
+		// never opened through this recovery-oriented reader. The Task, active
+		// Agent lease and pinned child head have already been locked above.
+		currentDirectChild := request.SessionID != fence.AgentSessionID && parentSessionID == fence.AgentSessionID
 		var pinned bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (
  SELECT 1 FROM task_agent_checkpoints c
@@ -1236,9 +1275,15 @@ FROM task_agent_sessions WHERE task_id=$1 AND owner_id=$2 AND session_id=$3 FOR 
 	 JOIN task_agent_sessions s ON s.task_id=c.task_id AND s.owner_id=c.owner_id AND s.session_id=c.agent_session_id
  WHERE c.task_id=$1 AND c.owner_id=$2 AND c.agent_session_id=$3 AND c.agent_root_session_id=$4
   AND c.through_seq=$5 AND c.digest=$6 AND c.auth_version=$7 AND c.engine_version=$8 AND c.profile_version=$9
-  AND c.agent_generation<$10 AND i.state='stopped'
+  AND ((c.agent_generation<$10 AND i.state='stopped'
+    AND (i.stop_receipt IS NOT NULL OR i.guardian_stop_attestation IS NOT NULL)
+    AND (i.stop_receipt IS NULL OR i.stop_receipt_digest=sha256(i.stop_receipt))
+    AND (i.guardian_stop_attestation IS NULL OR i.guardian_stop_attestation_digest=sha256(i.guardian_stop_attestation)))
+   OR ($11::boolean AND c.agent_generation=$10 AND i.state='active' AND i.agent_instance_id=$12
+    AND i.lease_owner=$13 AND i.lease_version=$14))
 )`, fence.TaskID, fence.OwnerID, request.SessionID, fence.AgentSessionID, request.Through, request.ThroughDigest,
-			fence.AuthorizationVersion, fence.EngineVersion, fence.ProfileVersion, fence.AgentGeneration).Scan(&pinned); err != nil {
+			fence.AuthorizationVersion, fence.EngineVersion, fence.ProfileVersion, fence.AgentGeneration,
+			currentDirectChild, fence.AgentInstanceID, fence.LeaseOwner, fence.LeaseVersion).Scan(&pinned); err != nil {
 			return fmt.Errorf("verify pinned checkpoint history: %w", err)
 		}
 		if !pinned {
@@ -1253,8 +1298,14 @@ JOIN task_agent_instances i ON i.task_id=c.task_id AND i.owner_id=c.owner_id
  AND i.profile_version=c.profile_version AND i.auth_version=c.auth_version AND i.lease_version=c.lease_version
 WHERE c.task_id=$1 AND c.owner_id=$2 AND c.agent_session_id=$3 AND c.agent_root_session_id=$4 AND c.from_seq=$5
  AND c.through_seq<=$6 AND c.auth_version=$7 AND c.engine_version=$8 AND c.profile_version=$9
- AND c.agent_generation<$10 AND i.state='stopped'`, fence.TaskID, fence.OwnerID, request.SessionID, fence.AgentSessionID,
-			request.From, request.Through, fence.AuthorizationVersion, fence.EngineVersion, fence.ProfileVersion, fence.AgentGeneration).
+ AND ((c.agent_generation<$10 AND i.state='stopped'
+   AND (i.stop_receipt IS NOT NULL OR i.guardian_stop_attestation IS NOT NULL)
+   AND (i.stop_receipt IS NULL OR i.stop_receipt_digest=sha256(i.stop_receipt))
+   AND (i.guardian_stop_attestation IS NULL OR i.guardian_stop_attestation_digest=sha256(i.guardian_stop_attestation)))
+  OR ($11::boolean AND c.agent_generation=$10 AND i.state='active' AND i.agent_instance_id=$12
+   AND i.lease_owner=$13 AND i.lease_version=$14))`, fence.TaskID, fence.OwnerID, request.SessionID, fence.AgentSessionID,
+			request.From, request.Through, fence.AuthorizationVersion, fence.EngineVersion, fence.ProfileVersion, fence.AgentGeneration,
+			currentDirectChild, fence.AgentInstanceID, fence.LeaseOwner, fence.LeaseVersion).
 			Scan(&result.Fence.AgentInstanceID, &result.Fence.AgentGeneration, &result.Fence.AgentSessionID, &result.Fence.AgentRootSessionID,
 				&result.From, &result.Through, &result.Digest, &result.Ciphertext,
 				&result.Fence.EngineVersion, &result.Fence.ProfileVersion, &result.Fence.AuthorizationVersion,

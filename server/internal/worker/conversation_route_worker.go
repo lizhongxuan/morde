@@ -127,6 +127,26 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	}
 	routeCtx, cancel := context.WithDeadline(ctx, claim.LeaseExpiresAt.Add(-time.Second))
 	defer cancel()
+	if blocked, err := w.failPrivacyBlockedConversationTurn(routeCtx, claim); blocked || err != nil {
+		return true, err
+	}
+	if claim.ExecutionVersion == app.ConversationRouteExecutionVersionMainAgent && claim.MainAgentToolsEnabled &&
+		claim.ProgressContractVersion == 1 && claim.Input.ResultReviewID == "" &&
+		claim.Input.ResponseMode != app.ConversationResponseLongForm {
+		fence, ok := w.options.Actions.(app.MainAgentTurnPrivacyFence)
+		if !ok {
+			return true, w.failRoute(ctx, claim, "routing_context_unavailable", errors.New("main Agent privacy fence is unavailable"))
+		}
+		if _, err := fence.CheckExistingMainAgentTurnPrivacyFence(routeCtx, claim); err != nil {
+			if blocked, blockErr := w.blockMainAgentTurnOnError(routeCtx, claim, "", err); blocked || blockErr != nil {
+				return true, blockErr
+			}
+			return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
+		}
+	}
+	if handled, err := w.resumeMainAgentReplyDelivery(routeCtx, claim); handled || err != nil {
+		return true, err
+	}
 	conversationRouteStage(routeCtx, "route_context_loading_started")
 	snapshot, err := w.options.Actions.LoadConversationRouteSnapshot(routeCtx, claim)
 	if err != nil {
@@ -291,6 +311,20 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		return true, w.failRoute(ctx, claim, "message_too_long",
 			conversationRouteBudgetDiagnostic(err, "worker_context_fit", contextWindow, capacityKnown, classifyContext))
 	}
+	if claim.ExecutionVersion == app.ConversationRouteExecutionVersionMainAgent && claim.MainAgentToolsEnabled &&
+		claim.ProgressContractVersion == 1 && claim.Input.ResultReviewID == "" &&
+		claim.Input.ResponseMode != app.ConversationResponseLongForm {
+		fence, ok := w.options.Actions.(app.MainAgentTurnPrivacyFence)
+		if !ok {
+			return true, w.failRoute(ctx, claim, "routing_context_unavailable", errors.New("main Agent privacy fence is unavailable"))
+		}
+		if err := fence.BeginMainAgentTurnPrivacyFence(routeCtx, claim, classifyContext.PersonalPreferences); err != nil {
+			if blocked, blockErr := w.blockMainAgentTurnOnError(routeCtx, claim, "", err); blocked || blockErr != nil {
+				return true, blockErr
+			}
+			return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
+		}
+	}
 	conversationRouteStage(routeCtx, "route_context_ready")
 	if claim.Input.ResponseMode == app.ConversationResponseLongForm {
 		generator, ok := w.options.Models.(app.ConversationRouteLongReplyGenerator)
@@ -326,6 +360,15 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 			w.metrics.classificationTime.Observe(time.Since(classificationStarted).Seconds())
 		}
 		if err != nil {
+			if errors.Is(err, app.ErrMainAgentReplyDeliveryInterrupted) {
+				if w.options.Changes != nil {
+					w.options.Changes.Notify(claim.Message.OwnerID, claim.Message.ConversationID)
+				}
+				return true, nil
+			}
+			if blocked, blockErr := w.blockMainAgentTurnOnError(routeCtx, claim, "", err); blocked || blockErr != nil {
+				return true, blockErr
+			}
 			if handled, deferErr := w.deferConversationRouteForModelCapacity(ctx, claim, err); handled {
 				return true, deferErr
 			}
@@ -391,7 +434,52 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		}
 	}
 	if err := revalidateConversationRoutePersonalPreferences(routeCtx, claim, w.options.Actions, classifyContext); err != nil {
+		if domain.CodeOf(err) == domain.CodeConflict || domain.CodeOf(err) == domain.CodeNotFound ||
+			domain.CodeOf(err) == domain.CodeForbidden || domain.CodeOf(err) == domain.CodeUnauthenticated {
+			if blocked, blockErr := w.blockMainAgentTurnOnError(routeCtx, claim, decision.ReplyStageID,
+				errors.Join(app.ErrMainAgentReplyPrivacyChanged, err)); blocked || blockErr != nil {
+				return true, blockErr
+			}
+		}
 		return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
+	}
+	if decision.ReplyStageID != "" {
+		if decision.Action != app.ConversationRouteReply || decision.InvalidOutput || decision.Reply != "" ||
+			decision.Question != "" || decision.ModelOutput != "" || decision.Acknowledge || decision.TaskID != "" ||
+			decision.TargetMessageID != "" || decision.ExplicitNew || decision.ExpectedRevision != 0 ||
+			len(decision.DependencyTaskIDs) != 0 || len(decision.AggregateMessageIDs) != 0 ||
+			decision.ToolName != "" || decision.ToolArguments != "" || decision.ToolEvidenceCallID != "" ||
+			decision.FileDeliveryIntent != "" || decision.AgentToolProfile != "" || decision.AcceptancePlan != "" ||
+			decision.TaskTitle != "" || decision.LongReply || decision.Partial || decision.Cancelled {
+			return true, w.failRoute(ctx, claim, "routing_action_unavailable", errors.New("staged reply decision is invalid"))
+		}
+		delivery, ok := w.options.Actions.(app.MainAgentReplyDelivery)
+		if !ok || claim.ProgressContractVersion != 1 || !claim.MainAgentToolsEnabled {
+			return true, w.failRoute(ctx, claim, "routing_action_unavailable", errors.New("staged reply delivery is unavailable"))
+		}
+		if err := delivery.BeginMainAgentReplyDelivery(routeCtx, claim, snapshot, decision.ReplyStageID); err != nil {
+			if reason, shouldBlock := app.MainAgentReplyBlockReasonForError(err); shouldBlock && routeCtx.Err() == nil {
+				blocked, blockErr := delivery.BlockMainAgentReplyDelivery(routeCtx, claim, decision.ReplyStageID, reason)
+				if blocked && blockErr == nil {
+					if w.options.Changes != nil {
+						w.options.Changes.Notify(claim.Message.OwnerID, claim.Message.ConversationID)
+					}
+					return true, nil
+				}
+				if blockErr != nil {
+					return true, errors.Join(err, blockErr)
+				}
+			}
+			if errors.Is(err, app.ErrMainAgentReplySnapshotChanged) {
+				return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
+			}
+			return true, err
+		}
+		handled, err := w.resumeMainAgentReplyDelivery(routeCtx, claim)
+		if !handled && err == nil {
+			err = errors.New("staged reply delivery was not retained")
+		}
+		return true, err
 	}
 	if decision.InvalidOutput {
 		if claim.Input.ResultReviewID != "" &&
@@ -975,6 +1063,14 @@ func shortenConversationRoutePreview(value string) (string, bool) {
 func (w *ConversationRouteWorker) failRoute(ctx context.Context, claim app.ConversationRouteClaim, reason string, cause error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if blocked, err := w.failPrivacyBlockedConversationTurn(ctx, claim); blocked || err != nil {
+		return err
+	}
+	if claim.ProgressContractVersion == 1 && claim.MainAgentToolsEnabled {
+		if blocked, err := w.blockMainAgentTurnOnError(ctx, claim, "", cause); blocked || err != nil {
+			return err
+		}
 	}
 	stage := cloudDSHSafeRuntimeStartupStage(cause)
 	if reason == "model_unavailable" && stage != "" {

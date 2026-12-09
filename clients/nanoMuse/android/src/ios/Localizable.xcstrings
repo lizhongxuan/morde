@@ -1,6 +1,118 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Task result delivery interrupted" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Zustellung des Aufgabenergebnisses unterbrochen" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Task result delivery interrupted" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Entrega del resultado interrumpida" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Remise du résultat interrompue" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "タスク結果の配信が中断されました" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "작업 결과 전달이 중단됨" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Доставка результата задачи прервана" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "任务结果投递已中断" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "任務結果傳遞已中斷" } }
+      }
+    },
+    "Task result delivery was interrupted because privacy settings changed. Start a new empty conversation and describe your request again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Die Zustellung des Aufgabenergebnisses wurde wegen geänderter Datenschutzeinstellungen unterbrochen. Beginnen Sie eine neue leere Unterhaltung und beschreiben Sie Ihre Anfrage erneut." } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Task result delivery was interrupted because privacy settings changed. Start a new empty conversation and describe your request again." } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "La entrega del resultado se interrumpió porque cambiaron los ajustes de privacidad. Inicia una conversación nueva vacía y describe de nuevo tu solicitud." } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "La remise du résultat a été interrompue suite à une modification des paramètres de confidentialité. Ouvrez une nouvelle conversation vide et décrivez à nouveau votre demande." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プライバシー設定の変更によりタスク結果の配信が中断されました。新しい空の会話を作成し、依頼をもう一度説明してください。" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "개인정보 설정이 변경되어 작업 결과 전달이 중단되었습니다. 새 빈 대화를 시작하고 요청을 다시 설명해 주세요." } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Доставка результата прервана из-за изменения настроек конфиденциальности. Начните новый пустой разговор и повторно опишите запрос." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "隐私设置已变化，任务结果投递已中断。请新建空白会话并重新描述你的请求。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "隱私設定已變更，任務結果傳遞已中斷。請建立空白對話並重新描述你的請求。" } }
+      }
+    },
+    "This conversation cannot continue. Start a new empty conversation and describe your request again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Diese Unterhaltung kann nicht fortgesetzt werden. Starten Sie eine neue leere Unterhaltung und beschreiben Sie Ihre Anfrage erneut." } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "This conversation cannot continue. Start a new empty conversation and describe your request again." } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "No se puede continuar esta conversación. Inicia una conversación nueva vacía y describe de nuevo tu solicitud." } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Cette conversation ne peut pas continuer. Ouvrez une nouvelle conversation vide et décrivez à nouveau votre demande." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "この会話は続けられません。新しい空の会話を作成し、依頼をもう一度説明してください。" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "이 대화를 계속할 수 없습니다. 새 빈 대화를 시작하고 요청을 다시 설명해 주세요." } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Этот разговор нельзя продолжить. Начните новый пустой разговор и повторно опишите запрос." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "当前会话无法继续处理新消息。请新建空白会话并重新描述你的请求。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "目前對話無法繼續處理新訊息。請建立空白對話並重新描述你的請求。" } }
+      }
+    },
+    "The reply was interrupted and may be incomplete. Start a new empty conversation and describe your request again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Die Antwort wurde unterbrochen und ist möglicherweise unvollständig. Starten Sie eine neue leere Unterhaltung und beschreiben Sie Ihre Anfrage erneut." } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "The reply was interrupted and may be incomplete. Start a new empty conversation and describe your request again." } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "La respuesta se interrumpió y puede estar incompleta. Inicia una conversación nueva vacía y describe de nuevo tu solicitud." } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "La réponse a été interrompue et peut être incomplète. Ouvrez une nouvelle conversation vide et décrivez à nouveau votre demande." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "回答が中断され、内容が不完全な可能性があります。新しい空の会話を作成し、依頼をもう一度説明してください。" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "응답이 중단되어 내용이 불완전할 수 있습니다. 새 빈 대화를 시작하고 요청을 다시 설명해 주세요." } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Ответ прерван и может быть неполным. Начните новый пустой разговор и повторно опишите запрос." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "回复已中断，已显示的内容可能不完整。请新建空白会话并重新描述你的请求。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "回覆已中斷，已顯示的內容可能不完整。請建立空白對話並重新描述你的請求。" } }
+      }
+    },
+    "Waiting source needs attention" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Wartequelle benötigt Aufmerksamkeit" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Waiting source needs attention" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "La fuente de espera necesita atención" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "La source d’attente nécessite votre attention" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "待機元の確認が必要です" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "대기 소스 확인이 필요합니다" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Источник ожидания требует внимания" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "等待来源需要处理" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "等待來源需要處理" } }
+      }
+    },
+    "Task authorization needs attention" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Aufgabenberechtigung benötigt Aufmerksamkeit" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Task authorization needs attention" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "La autorización de la tarea necesita atención" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "L’autorisation de la tâche nécessite votre attention" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "タスクの権限の確認が必要です" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "작업 권한 확인이 필요합니다" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Разрешение задачи требует внимания" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "任务授权需要处理" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "任務授權需要處理" } }
+      }
+    },
+    "Waiting deadline reached" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Wartefrist erreicht" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Waiting deadline reached" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Se alcanzó el plazo de espera" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Délai d’attente atteint" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "待機期限に達しました" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "대기 기한에 도달했습니다" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Срок ожидания истёк" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "等待期限已到" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "等待期限已到" } }
+      }
+    },
+    "Waiting for step conditions" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Warten auf Schrittbedingungen" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Waiting for step conditions" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Esperando las condiciones del paso" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "En attente des conditions de l’étape" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ステップの条件を待機中" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "단계 조건 대기 중" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Ожидание условий шага" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "等待步骤条件" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "等待步驟條件" } }
+      }
+    },
     "Original requirement" : {
       "extractionState" : "manual",
       "localizations" : {

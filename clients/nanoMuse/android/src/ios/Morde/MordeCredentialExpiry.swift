@@ -1562,7 +1562,7 @@ struct MordeTaskEventCursor: Equatable, Sendable {
 enum MordeTaskEventSnapshotPolicy {
     static func requiresRefresh(type: String) -> Bool {
         ["task.status", "task.step", "task.operation", "task.message", "task.batch_item",
-         "task.artifact", "task.waiting_user", "task.response", "task.result", "task.plan", "task.priority"].contains(type)
+         "task.artifact", "task.waiting_user", "task.wait", "task.response", "task.result", "task.plan", "task.priority"].contains(type)
     }
 }
 
@@ -2547,6 +2547,47 @@ enum MordeConversationMessageOrder {
     }
 }
 
+struct MordeTaskPrivacyFence {
+    private var scope: String?
+    private var blockedTaskIDs: Set<String> = []
+
+    static func isBlocked(_ reason: String?) -> Bool {
+        guard let reason else { return false }
+        return !reason.isEmpty
+    }
+
+    mutating func observe(taskID: String, reason: String?, scope: String) -> Bool {
+        if self.scope != scope {
+            self.scope = scope
+            blockedTaskIDs.removeAll()
+        }
+        guard Self.isBlocked(reason) else { return false }
+        return blockedTaskIDs.insert(taskID).inserted
+    }
+
+    func contains(taskID: String, scope: String) -> Bool {
+        self.scope == scope && blockedTaskIDs.contains(taskID)
+    }
+
+    func blockedIDs(scope: String) -> Set<String> {
+        self.scope == scope ? blockedTaskIDs : []
+    }
+
+    static func visibleMessages(_ messages: [MordeClientMessage], blockedTaskIDs: Set<String>) -> [MordeClientMessage] {
+        messages.map { message in
+            let blocked = message.role == "assistant" && (message.task_id.map(blockedTaskIDs.contains) == true ||
+                message.related_task_id.map(blockedTaskIDs.contains) == true ||
+                (message.sources ?? []).contains { blockedTaskIDs.contains($0.task_id) })
+            guard blocked else { return message }
+            return MordeClientMessage(id: message.id, conversation_id: message.conversation_id, sequence: message.sequence,
+                task_id: message.task_id, message_kind: message.message_kind, role: message.role,
+                content: NSLocalizedString("Task result delivery was interrupted because privacy settings changed. Start a new empty conversation and describe your request again.", comment: "Blocked task delivery"),
+                delivery_status: message.delivery_status, created_at: message.created_at,
+                related_task_id: message.related_task_id, owner_id: message.owner_id, actor_id: message.actor_id)
+        }
+    }
+}
+
 enum MordeTaskSnapshotMessageMerge {
     /// Reconcile a task's assistant snapshot with its current task state before presenting it.
     /// A late snapshot can still say `streaming` after the task has already reached a terminal
@@ -2808,8 +2849,8 @@ enum MordeTaskStartPresentation {
 enum MordeTaskStatusPresentation {
     // nanoMuse: Keep the localized string lookup keys beside the wire status mapping.
     static func localizationKey(status: String, waitingReason: String? = nil,
-                                stopRequestStatus: String? = nil) -> String {
-        switch label(status: status, waitingReason: waitingReason, stopRequestStatus: stopRequestStatus) {
+                                stopRequestStatus: String? = nil, attentionReason: String? = nil) -> String {
+        switch label(status: status, waitingReason: waitingReason, stopRequestStatus: stopRequestStatus, attentionReason: attentionReason) {
         case "排队中": return "Queued"
         case "运行中": return "Running"
         case "等你审批": return "Waiting for approval"
@@ -2827,6 +2868,10 @@ enum MordeTaskStatusPresentation {
         case "所需电脑文件暂不可用": return "Required workspace is unavailable"
         case "电脑操作结果待核对": return "Computer operation result needs review"
         case "等待外部条件": return "Waiting for external conditions"
+        case "等待步骤条件": return "Waiting for step conditions"
+        case "等待来源需要处理": return "Waiting source needs attention"
+        case "任务授权需要处理": return "Task authorization needs attention"
+        case "等待期限已到": return "Waiting deadline reached"
         case "外部等待已超时": return "External wait expired"
         case "任务已绑定其他云端电脑，无法安全切换；请为新目标另发起任务。":
             return "Task is bound to another cloud computer; start a new task for the new target."
@@ -2858,9 +2903,21 @@ enum MordeTaskStatusPresentation {
         }
     }
 
-    static func label(status: String, waitingReason: String? = nil, stopRequestStatus: String? = nil) -> String {
+    static func label(status: String, waitingReason: String? = nil, stopRequestStatus: String? = nil,
+                      attentionReason: String? = nil) -> String {
+        if ["queued", "running", "waiting_user", "paused"].contains(status) {
+            switch attentionReason {
+            case "step_wait_source_changed": return "等待来源需要处理"
+            case "step_wait_authorization_changed": return "任务授权需要处理"
+            case "step_wait_deadline_reached": return "等待期限已到"
+            default: break
+            }
+        }
         switch status {
-        case "queued": return waitingReason == "external_conditions" ? "等待外部条件" : "排队中"
+        case "queued":
+            if waitingReason == "external_conditions" { return "等待外部条件" }
+            if waitingReason == "plan_step_waits" { return "等待步骤条件" }
+            return "排队中"
         case "running": return "运行中"
         case "waiting_user":
             if waitingReason == "approval_required" { return "等你审批" }
@@ -2943,11 +3000,15 @@ enum MordeRoutingPresentation {
         case "routing_context_unavailable": return "Task context unavailable"
         case "routing_action_unavailable": return "Unable to update the task"
         case "message_too_long": return "Message and context exceed the model input limit; the original is retained. Shorten and send again."
+        case "partial_reply_interrupted": return "The reply was interrupted and may be incomplete. Start a new empty conversation and describe your request again."
+        case "privacy_context_reset_required": return "This conversation cannot continue. Start a new empty conversation and describe your request again."
         default: return "Message processing failed"
         }
     }
 
-    static func canRetryProcessing(_ reason: String?) -> Bool { reason != "message_too_long" }
+    static func canRetryProcessing(_ reason: String?) -> Bool {
+        reason != "message_too_long" && reason != "partial_reply_interrupted" && reason != "privacy_context_reset_required"
+    }
 
     static func canRetryProcessing(taskID: String?, relatedTaskID: String?, duplicateOfMessageID: String?,
                                    routingStatus: String?, failureReason: String?) -> Bool {

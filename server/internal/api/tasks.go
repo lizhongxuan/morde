@@ -195,6 +195,8 @@ type taskSummaryResponse struct {
 	Validation                  taskValidationResponse    `json:"validation"`
 	CreatedAt                   time.Time                 `json:"created_at"`
 	UpdatedAt                   time.Time                 `json:"updated_at"`
+
+	ConversationDeliveryBlockedReason *string `json:"conversation_delivery_blocked_reason,omitempty"`
 }
 
 type taskDependencyResponse struct {
@@ -1775,7 +1777,8 @@ func (h *api) getTask(service TaskService) gin.HandlerFunc {
 			writeError(c, err)
 			return
 		}
-		if !value.ReadRestricted && domain.ValidConversationID(value.Task.ConversationID) {
+		if !value.ReadRestricted && value.ConversationDeliveryBlockedReason == "" &&
+			value.Task.ConversationDeliveryBlockedReason == "" && domain.ValidConversationID(value.Task.ConversationID) {
 			target := &taskConversationTargetResponse{Kind: "personal", ConversationID: value.Task.ConversationID}
 			if value.Task.ProjectID == "" {
 				response.ConversationTarget = target
@@ -1860,6 +1863,19 @@ func toTaskFileFetchResponse(value app.TaskFileFetch) (taskFileFetchResponse, er
 }
 
 func toTaskSummaryResponseWithK2(value task.Task, projection app.TaskK2Projection) (taskSummaryResponse, error) {
+	if value.ConversationDeliveryBlockedReason != "" && value.ConversationDeliveryBlockedReason != "privacy_context_blocked" {
+		return taskSummaryResponse{}, domain.NewError(domain.CodeInternal, "internal error")
+	}
+	if value.ConversationDeliveryBlockedReason == "privacy_context_blocked" {
+		// The list endpoint must not expose child titles or historical result
+		// metadata while the original conversation's context is blocked.
+		value.Objective = "任务内容暂不可查看"
+		value.DisplayTitle = ""
+		value.CurrentStep = ""
+		projection.Dependencies = nil
+		projection.ChildJobs = nil
+		projection.ResultReview = nil
+	}
 	initiatorID := value.InitiatorID
 	if initiatorID == "" {
 		initiatorID = value.OwnerID
@@ -1900,6 +1916,8 @@ func toTaskSummaryResponseWithK2(value task.Task, projection app.TaskK2Projectio
 		}, Dependencies: make([]taskDependencyResponse, 0), ChildJobs: make([]taskChildJobResponse, 0),
 		Validation: taskValidationResponse{State: app.TaskValidationPending},
 		CreatedAt:  value.CreatedAt, UpdatedAt: value.UpdatedAt,
+
+		ConversationDeliveryBlockedReason: stringPointer(value.ConversationDeliveryBlockedReason),
 	}
 	for _, dependency := range projection.Dependencies {
 		if !domain.ValidTaskID(dependency.TaskID) || dependency.RequiredRevision < 0 || !validTaskStatusResponse(dependency.TaskStatus) {
@@ -2064,6 +2082,28 @@ func validTaskSHA256Digest(value string) bool {
 }
 
 func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
+	reason := value.ConversationDeliveryBlockedReason
+	if reason == "" {
+		reason = value.Task.ConversationDeliveryBlockedReason
+	}
+	if reason != "" && reason != "privacy_context_blocked" ||
+		value.ConversationDeliveryBlockedReason != "" && value.Task.ConversationDeliveryBlockedReason != "" &&
+			value.ConversationDeliveryBlockedReason != value.Task.ConversationDeliveryBlockedReason {
+		return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
+	}
+	if reason == "privacy_context_blocked" {
+		// Preserve the real Task status, but withhold result and operational
+		// bodies from this conversation's public Task projection.
+		value.Task.ConversationDeliveryBlockedReason = reason
+		value.Task.Result, value.Task.CurrentStep = "", ""
+		value.Attention, value.Outcome, value.AssistantMessage, value.ValidationEvidence = nil, nil, nil, nil
+		value.Dependencies, value.ChildJobs, value.ResultReview = nil, nil, nil
+		value.Steps, value.Agents, value.BatchItems, value.Artifacts = nil, nil, nil, nil
+		value.PendingRequest, value.HarnessWait, value.ClarificationRequests, value.StopRequest = nil, nil, nil, nil
+		value.Plan, value.RequirementManifestConfirmation, value.RequirementRebaseReview = nil, nil, nil
+		value.PlanEventSequence, value.ExternalWait = nil, nil
+		value.ResultMessagePending, value.ResultMessagePublished = false, false
+	}
 	taskSummary := value.Task
 	taskSummary.StepCount, taskSummary.CompletedStepCount = task.StepCounts(value.Steps)
 	summary, err := toTaskSummaryResponseWithK2(taskSummary, app.TaskK2Projection{

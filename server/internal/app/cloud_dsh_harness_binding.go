@@ -183,7 +183,7 @@ func (b *CloudDSHToolBroker) ResolveHarnessBinding(ctx context.Context, claimed 
 				return CloudDSHHarnessBinding{}, domain.NewError(domain.CodeInvalidState, "current Task requirement manifest is invalid")
 			}
 			binding.RequirementManifestDigest = digest
-			binding.EvidenceRequirements = append([]task.PlanVerificationObligation(nil), manifest.Obligations...)
+			binding.EvidenceRequirements = append([]task.PlanVerificationObligation{}, manifest.Obligations...)
 			binding.RequirementManifestState = "candidate"
 			confirmation := details.RequirementManifestConfirmation
 			if confirmation != nil && confirmation.TaskID == current.ID && confirmation.TaskRevision == plan.TaskRevision &&
@@ -206,7 +206,7 @@ func (b *CloudDSHToolBroker) ResolveHarnessBinding(ctx context.Context, claimed 
 			}
 			prior.State = "candidate"
 			prior.ManifestSHA256 = digest
-			prior.Requirements = append([]task.PlanVerificationObligation(nil), manifest.Obligations...)
+			prior.Requirements = append([]task.PlanVerificationObligation{}, manifest.Obligations...)
 		}
 		binding.PriorRequirementSet = prior
 	}

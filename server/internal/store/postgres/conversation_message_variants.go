@@ -178,8 +178,8 @@ attachment_source_message_id,variant_group_id,expected_version,variant_version,a
 				return fmt.Errorf("encode conversation variant authorization: %w", err)
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO conversation_message_routes
-(service_instance_id,owner_id,actor_id,conversation_id,message_id,client_message_id,request_hash,request_metadata,authorization_snapshot,execution_version)
-VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10)`, command.ServiceInstanceID, ownerID, principal.UserID,
+(service_instance_id,owner_id,actor_id,conversation_id,message_id,client_message_id,request_hash,request_metadata,authorization_snapshot,execution_version,main_agent_tools_enabled)
+VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,true)`, command.ServiceInstanceID, ownerID, principal.UserID,
 				command.ConversationID, userMessageID, clientID, requestHash, metadata, authorization, app.ConversationRouteExecutionVersionMainAgent); err != nil {
 				return fmt.Errorf("insert conversation variant route: %w", err)
 			}

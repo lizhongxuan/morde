@@ -49,6 +49,10 @@ type AgentCheckpointCommand struct {
 	Through int64
 	Digest  []byte
 	Payload []byte
+	// PlanChildWait is constructed only by the trusted Worker after checking
+	// the exact tool result in the candidate checkpoint. It is never decoded
+	// from a model, client, or DSH IPC frame.
+	PlanChildWait *TaskPlanStepWaitConsumption `json:"-"`
 }
 
 type AgentCheckpointPageRequest struct {
@@ -77,6 +81,7 @@ type StoredAgentCheckpoint struct {
 	InboxSplices                []AgentInboxSplice
 	InboxSplicesInvalid         bool
 	RootTurnStarted             bool
+	PlanChildWait               *TaskPlanStepWaitConsumption `json:"-"`
 }
 
 type AgentMessageDeliveryMode string
@@ -253,6 +258,20 @@ func (s *AgentCheckpointService) Save(ctx context.Context, command AgentCheckpoi
 	if err := validateAgentCheckpoint(command.Fence, command.From, command.Through, command.Digest, command.Payload); err != nil {
 		return false, err
 	}
+	if receipt := command.PlanChildWait; receipt != nil {
+		fence := receipt.Fence
+		checkpoint := command.Fence
+		if fence.Validate() != nil || checkpoint.AgentSessionID == checkpoint.AgentRootSessionID ||
+			receipt.ChildSessionID != checkpoint.AgentSessionID || fence.AgentSessionID != checkpoint.AgentRootSessionID ||
+			fence.TaskID != checkpoint.TaskID || fence.OwnerID != checkpoint.OwnerID || fence.InitiatorID != checkpoint.InitiatorID ||
+			fence.AgentInstanceID != checkpoint.AgentInstanceID || fence.AgentGeneration != checkpoint.AgentGeneration ||
+			fence.AuthorizationVersion != checkpoint.AuthorizationVersion || fence.LeaseOwner != checkpoint.LeaseOwner ||
+			fence.LeaseVersion != checkpoint.LeaseVersion || fence.EngineVersion != checkpoint.EngineVersion ||
+			fence.ProfileVersion != checkpoint.ProfileVersion || receipt.CheckpointThrough != command.Through ||
+			!bytes.Equal(receipt.CheckpointDigest, command.Digest) || len(receipt.ResultDigest) != sha256.Size {
+			return false, domain.InvalidArgument("checkpoint", "child wait checkpoint receipt does not match its fence")
+		}
+	}
 	var messages []AgentConversationMessage
 	var invalidMessages bool
 	var inboxSplices []AgentInboxSplice
@@ -275,11 +294,19 @@ func (s *AgentCheckpointService) Save(ctx context.Context, command AgentCheckpoi
 	if err != nil {
 		return false, fmt.Errorf("seal agent checkpoint: %w", err)
 	}
+	var childWait *TaskPlanStepWaitConsumption
+	if command.PlanChildWait != nil {
+		copy := *command.PlanChildWait
+		copy.CheckpointDigest = append([]byte(nil), copy.CheckpointDigest...)
+		copy.ResultDigest = append([]byte(nil), copy.ResultDigest...)
+		childWait = &copy
+	}
 	return s.store.SaveAgentCheckpoint(ctx, StoredAgentCheckpoint{
 		Fence: command.Fence, From: command.From, Through: command.Through,
 		Digest: append([]byte(nil), command.Digest...), Ciphertext: ciphertext,
 		ConversationMessages: messages, ConversationMessagesInvalid: invalidMessages, RootTurnStarted: turnStarted,
 		InboxSplices: inboxSplices, InboxSplicesInvalid: invalidInboxSplices,
+		PlanChildWait: childWait,
 	})
 }
 

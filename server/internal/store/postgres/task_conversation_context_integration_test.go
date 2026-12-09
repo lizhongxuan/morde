@@ -9,8 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/conversation"
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/schedule"
@@ -85,6 +88,97 @@ func TestPostgresTaskConversationContextFixesSubmissionBoundaries(t *testing.T) 
 		if message.Content == thirdSubmission.Task.Objective {
 			t.Fatal("current Task input was included in its preceding history")
 		}
+	}
+}
+
+func TestPostgresTaskConversationContextIncludesOnlyDeliveredMainAgentReplyStages(t *testing.T) {
+	ctx := context.Background()
+	f := newRouteActionsTestFixture(t)
+	preference := personal.Object{ObjectType: personal.ObjectTypeMemory, ObjectID: "global",
+		Body: json.RawMessage(`{"content":"请优先保留这条受权偏好。","category":"preference"}`)}
+	principal := identity.Principal{UserID: f.ownerID, Role: identity.RoleUser, Kind: identity.KindSession,
+		TokenID: f.authorization.TokenID, Scopes: []identity.Scope{identity.ScopeTaskRead, identity.ScopeTaskSubmit}}
+	if _, err := f.store.ApplyPersonalMutation(ctx, principal, personalContentMutationForTest(t, f.ownerID, 851, preference, 0)); err != nil {
+		t.Fatalf("create preference used by main Agent: %v", err)
+	}
+	claim := f.receiveMainAgent(t, "main-agent-context-source-001", "Explain the verified result.", app.ConversationRoutingInput{ModelID: "p1234567"})
+	preferences, err := app.LoadConversationRoutePersonalPreferences(ctx, claim, f.store)
+	if err != nil || len(preferences.Items) != 1 {
+		t.Fatalf("load main Agent preference: items=%d err=%v", len(preferences.Items), err)
+	}
+	if err := f.store.BeginMainAgentTurnPrivacyFence(ctx, claim, &preferences); err != nil {
+		t.Fatalf("fence main Agent preference context: %v", err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_messages SET delivery_status='applied' WHERE id=$1`, claim.Message.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_message_routes SET state='routed' WHERE message_id=$1`, claim.Message.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	const answer = "Verified: the requested public result is available."
+	answerID := mustID(t, domain.NewMessageID)
+	answerHash := sha256.Sum256([]byte(answer))
+	stageID := "reply_" + strings.Repeat("a", 64)
+	checkpointDigest := sha256.Sum256([]byte("checkpoint"))
+	sourceDigest := sha256.Sum256([]byte("verified source"))
+	receiptCiphertext := make([]byte, 29)
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		if err := insertMessage(ctx, tx, conversation.Message{ID: answerID, OwnerID: f.ownerID, ActorID: f.ownerID,
+			ConversationID: f.conversation.ID, Role: conversation.RoleAssistant, Content: answer,
+			SourceKind: "conversation", DeliveryStatus: conversation.DeliveryApplied}); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO main_agent_reply_stages
+(stage_id,service_instance_id,owner_id,actor_id,conversation_id,message_id,session_id,agent_id,generation,authorization_version,
+ checkpoint_through,checkpoint_digest,source_bytes,source_digest,state,next_chunk,total_bytes,chain_digest,next_evidence,last_evidence_event,
+ final_observed,verified_receipt,next_delivery_chunk,next_delivery_batch,delivered_bytes)
+VALUES ($1,$2::uuid,$3,$3,$4,$5,'main_session_context','main_context',1,1,0,$6,15,$7,'delivered',1,$8,$9,1,1,true,$10,1,1,$8)`,
+			stageID, f.instanceID, f.ownerID, f.conversation.ID, claim.Message.ID, checkpointDigest[:], sourceDigest[:],
+			len(answer), answerHash[:], receiptCiphertext); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO main_agent_reply_stage_deliveries
+(stage_id,batch_index,first_chunk,next_chunk,content_bytes,content_digest,message_id)
+VALUES ($1,0,0,1,$2,$3,$4)`, stageID, len(answer), answerHash[:], answerID)
+		return err
+	}); err != nil {
+		t.Fatalf("seed persisted delivered reply evidence: %v", err)
+	}
+
+	submission := newTestTaskSubmission(t, f.ownerID, "", "main-agent-context-task-001", "Use the answer just given.")
+	submission.Task.ConversationID = f.conversation.ID
+	submission.Message.ConversationID = f.conversation.ID
+	created, err := f.store.SubmitTask(ctx, submission)
+	if err != nil {
+		t.Fatalf("submit Task after delivered main Agent reply: %v", err)
+	}
+	manifest := readTaskConversationContextManifest(t, ctx, f.store, created.Task.ID)
+	if !containsString(manifest.MessageIDs, answerID) {
+		t.Fatalf("fixed Task context manifest does not bind delivered reply message %q: %+v", answerID, manifest.MessageIDs)
+	}
+	claimed, found, err := f.store.ClaimNextTask(ctx, "main-agent-context-worker", time.Minute)
+	if err != nil || !found || claimed.ID != created.Task.ID || claimed.ConversationContext == nil {
+		t.Fatalf("claim Task with delivered main Agent context: found=%t task=%q err=%v", found, claimed.ID, err)
+	}
+	var foundAnswer bool
+	for _, message := range claimed.ConversationContext.Messages {
+		if message.ID == answerID && message.Content == answer && message.Role == "assistant" {
+			foundAnswer = true
+		}
+	}
+	if !foundAnswer {
+		t.Fatalf("Task context omitted the exact delivered main Agent reply: %+v", claimed.ConversationContext.Messages)
+	}
+
+	preference.Body = json.RawMessage(`{"content":"偏好已更新，不应再由旧回复上下文继续执行。","category":"preference"}`)
+	if _, err := f.store.ApplyPersonalMutation(ctx, principal, personalContentMutationForTest(t, f.ownerID, 852, preference, 1)); err != nil {
+		t.Fatalf("revoke preference inherited by the fixed Task context: %v", err)
+	}
+	var blockedReason string
+	if err := f.store.pool.QueryRow(ctx, `SELECT COALESCE(conversation_delivery_blocked_reason,'') FROM tasks WHERE id=$1`, created.Task.ID).
+		Scan(&blockedReason); err != nil || blockedReason != "privacy_context_blocked" {
+		t.Fatalf("exact delivered reply source did not privacy-block the Task: reason=%q err=%v", blockedReason, err)
 	}
 }
 

@@ -986,9 +986,28 @@ func serve(ctx context.Context, configPath string) error {
 		if err != nil {
 			return err
 		}
+		mainAgentReplyStages, err := app.NewMainAgentReplyStageService(store, sealer)
+		if err != nil {
+			return err
+		}
+		mainTaskLookup, err := app.NewCloudDSHMainConversationTasks(tasks, store, store, sealer)
+		if err != nil {
+			return fmt.Errorf("initialize main Agent Task discovery: %w", err)
+		}
+		mainTaskCreation, err := app.NewMainConversationCreateTask(store)
+		if err != nil {
+			return fmt.Errorf("initialize main Agent Task handoff: %w", err)
+		}
+		mainTools := app.MainConversationBuiltinWebTools(cloudDSHWorkers.tools)
+		mainTools = append(mainTools, mainTaskLookup, mainTaskCreation)
+		mainToolBroker, err := app.NewMainConversationToolBroker(store, sealer, mainTools...)
+		if err != nil {
+			return fmt.Errorf("initialize main Agent tool broker: %w", err)
+		}
 		coordinator, err := worker.NewCloudDSHConversationCoordinator(worker.CloudDSHConversationCoordinatorOptions{
 			AccountRuntimes: cloudDSHWorkers.accountRuntimes, Models: modelGateway, Checkpoints: coordinatorCheckpoints,
-			MainAgentCheckpoints: mainAgentCheckpoints, SummaryStore: store,
+			MainAgentCheckpoints: mainAgentCheckpoints, MainAgentReplyStages: mainAgentReplyStages,
+			MainConversationTools: mainToolBroker, SummaryStore: store,
 		})
 		if err != nil {
 			return err
@@ -1429,6 +1448,7 @@ type cloudDSHTaskWorkerBundle struct {
 	taskWorker      *worker.TaskWorker
 	accountRuntimes *worker.CloudDSHAccountRuntimeManager
 	checkpoints     *app.AgentCheckpointService
+	tools           *app.CloudDSHToolBroker
 }
 
 func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, tasks *app.TaskService, authorizer app.TaskAuthorizer,
@@ -1578,7 +1598,7 @@ func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, tasks *ap
 	if err != nil {
 		return nil, err
 	}
-	return &cloudDSHTaskWorkerBundle{taskWorker: taskWorker, accountRuntimes: accountRuntimes, checkpoints: checkpoints}, nil
+	return &cloudDSHTaskWorkerBundle{taskWorker: taskWorker, accountRuntimes: accountRuntimes, checkpoints: checkpoints, tools: tools}, nil
 }
 
 func cloudDSHModelBudgetPlannerFor(enabled bool, service worker.CloudDSHModelBudgetPreparationService) (worker.CloudDSHModelBudgetPlanner, error) {

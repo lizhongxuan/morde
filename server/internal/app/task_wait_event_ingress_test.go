@@ -79,6 +79,11 @@ func TestTaskWaitEventIngressRejectsInvalidOrUnauthorizedRequestsBeforeWrite(t *
 		wantCode   domain.ErrorCode
 	}{
 		{name: "invalid identity", request: TaskWaitEventIngressRequest{}, version: 1, wantCode: domain.CodeInvalidArgument},
+		{name: "external timer", request: func() TaskWaitEventIngressRequest {
+			request := validTaskWaitEventIngressRequest()
+			request.SourceKind, request.SourceID, request.EventType = task.TaskWaitEventSourceTimer, "internal-step-recheck", "recheck_due"
+			return request
+		}(), version: 1, wantCode: domain.CodeInvalidArgument},
 		{name: "unauthorized source", request: validTaskWaitEventIngressRequest(), version: 0, authorizer: denied, wantCode: domain.CodeInternal},
 		{name: "stale wait authorization", request: validTaskWaitEventIngressRequest(), version: 0, wantCode: domain.CodeConflict},
 	}

@@ -37,6 +37,13 @@ func recordAccountObjectChanges(ctx context.Context, tx pgx.Tx, changes ...accou
 	if err != nil {
 		return err
 	}
+	// Record revoked Turn dependencies before reading the counter value:
+	// materializing related Task changes advances the same owner's counter.
+	for _, change := range changes {
+		if err := recordPersonalTurnPrivacyRevocationInTx(ctx, tx, ownerID, change.ObjectType, change.ObjectID); err != nil {
+			return err
+		}
+	}
 	lastSequence, err := lockAccountChangeCounter(ctx, tx, instanceID, ownerID)
 	if err != nil {
 		return err

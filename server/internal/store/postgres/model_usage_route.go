@@ -18,6 +18,8 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
+	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/project"
 	"morde/server/internal/domain/task"
 )
@@ -203,6 +205,11 @@ func checkConversationRouteModelFence(ctx context.Context, tx pgx.Tx, fence app.
 	}
 	expected := snapshot.Context
 	expected.ModelID = modelID
+	if err := checkConversationRoutePersonalProjection(ctx, tx, claim, value); err != nil {
+		return err
+	}
+	expected.ConversationID = value.ConversationID
+	expected.PersonalPreferences = value.PersonalPreferences
 	if !conversationRouteModelContentProjectionMatches(&expected, value, claim) {
 		return domain.NewError(domain.CodeConflict, "authorized route message source changed")
 	}
@@ -407,6 +414,72 @@ WHERE m.id=$1 FOR SHARE OF m`, item.MessageID, claim.Message.ConversationID, cla
 			string(candidate.Status), candidate.Revision, candidate.Objective).Scan(&valid)
 		if err != nil || !valid {
 			return domain.NewError(domain.CodeConflict, "route candidate changed")
+		}
+	}
+	return nil
+}
+
+// Only the Worker may enrich the database snapshot with personal preferences.
+// Check their exact authorized source under the same transaction before
+// admitting the enriched context as a model input.
+func checkConversationRoutePersonalProjection(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim,
+	value app.ConversationRouteContext) error {
+	preferences := value.PersonalPreferences
+	if value.ConversationID != "" && value.ConversationID != claim.Message.ConversationID {
+		return domain.NewError(domain.CodeConflict, "conversation personal context identity changed")
+	}
+	if preferences == nil {
+		return nil
+	}
+	if claim.Input.ProjectID != "" || claim.Message.ActorID != claim.Message.OwnerID ||
+		value.ConversationID != claim.Message.ConversationID || preferences.OwnerID != claim.Message.OwnerID ||
+		preferences.ConversationID != claim.Message.ConversationID || preferences.TokenID != claim.Authorization.TokenID ||
+		string(preferences.CredentialKind) != claim.Authorization.Kind || preferences.AuthorizationVersion != claim.Authorization.Version ||
+		preferences.SettingsRevision < 0 || preferences.DataWatermark < 0 || len(preferences.Items) > 8 ||
+		(!preferences.MemoryEnabled && len(preferences.Items) != 0) {
+		return domain.NewError(domain.CodeForbidden, "conversation personal context is not authorized")
+	}
+	if err := requireConversationRouteScope(ctx, tx, claim, identity.ScopeTaskRead); err != nil {
+		return errors.Join(app.ErrMainAgentReplyAuthorizationChanged, err)
+	}
+	if len(preferences.Items) == 0 {
+		if _, err := tx.Exec(ctx, `INSERT INTO account_change_counters (service_instance_id,owner_id,last_sequence)
+VALUES ($1::uuid,$2,0) ON CONFLICT (service_instance_id,owner_id) DO NOTHING`, claim.ServiceInstanceID, claim.Message.OwnerID); err != nil {
+			return err
+		}
+		var sequence int64
+		if err := tx.QueryRow(ctx, `SELECT last_sequence FROM account_change_counters WHERE service_instance_id=$1::uuid AND owner_id=$2 FOR SHARE`,
+			claim.ServiceInstanceID, claim.Message.OwnerID).Scan(&sequence); err != nil {
+			return err
+		}
+		enabled, revision, err := conversationRouteMemorySettingInTx(ctx, tx, claim.ServiceInstanceID, claim.Message.OwnerID)
+		if err != nil {
+			return err
+		}
+		if enabled != preferences.MemoryEnabled || revision != preferences.SettingsRevision {
+			return errors.Join(app.ErrMainAgentReplyPrivacyChanged, domain.NewError(domain.CodeConflict, "conversation memory setting changed"))
+		}
+		return nil
+	}
+	if err := lockConversationRoutePersonalPreferences(ctx, tx, claim,
+		app.ConversationRouteSnapshot{Context: app.ConversationRouteContext{PersonalPreferences: preferences}}); err != nil {
+		return mainAgentTurnPrivacyError(err)
+	}
+	for _, item := range preferences.Items {
+		var body []byte
+		err := tx.QueryRow(ctx, `SELECT body FROM personal_objects WHERE service_instance_id=$1::uuid AND owner_id=$2
+ AND object_type=$3 AND object_id=$4`, claim.ServiceInstanceID, claim.Message.OwnerID, personal.ObjectTypeMemory, item.ObjectID).Scan(&body)
+		var saved struct {
+			Content  string  `json:"content"`
+			Category *string `json:"category"`
+		}
+		if err != nil || personal.ValidateObjectBody(personal.ObjectTypeMemory, item.ObjectID, body) != nil ||
+			json.Unmarshal(body, &saved) != nil || saved.Category == nil || *saved.Category != "preference" {
+			return domain.NewError(domain.CodeConflict, "conversation preference source is unavailable")
+		}
+		preview, _ := app.ConversationRouteTextPreview(saved.Content, 512)
+		if preview != item.Content {
+			return domain.NewError(domain.CodeConflict, "conversation preference content changed")
 		}
 	}
 	return nil

@@ -51,6 +51,13 @@ type TaskWaitSchedulerStore interface {
 	ClaimDueWait(context.Context) (bool, error)
 }
 
+// TaskPlanStepWaitSchedulerStore advances one durable step recheck. The Store
+// authorizes the wait and records a wake signal; it never claims that the
+// external condition itself has become true.
+type TaskPlanStepWaitSchedulerStore interface {
+	ClaimDuePlanStepWait(context.Context) (bool, error)
+}
+
 type TaskExecutor interface {
 	ExecuteTask(context.Context, task.Task) error
 }
@@ -184,11 +191,13 @@ func (w *TaskWorker) Run(ctx context.Context) (runErr error) {
 			w.runApprovalExpiryLoopRecovering(runCtx, expirer)
 		}()
 	}
-	if scheduler, ok := w.store.(TaskWaitSchedulerStore); ok {
+	scheduler, hasWaitScheduler := w.store.(TaskWaitSchedulerStore)
+	planScheduler, hasPlanWaitScheduler := w.store.(TaskPlanStepWaitSchedulerStore)
+	if hasWaitScheduler || hasPlanWaitScheduler {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			w.runTaskWaitLoopRecovering(runCtx, scheduler)
+			w.runTaskWaitLoopRecovering(runCtx, scheduler, planScheduler)
 		}()
 	}
 	for range w.maxConcurrentTasks {
@@ -244,7 +253,7 @@ func (w *TaskWorker) runApprovalExpiryLoop(ctx context.Context, expirer TaskAppr
 	}
 }
 
-func (w *TaskWorker) runTaskWaitLoopRecovering(ctx context.Context, scheduler TaskWaitSchedulerStore) {
+func (w *TaskWorker) runTaskWaitLoopRecovering(ctx context.Context, scheduler TaskWaitSchedulerStore, planScheduler TaskPlanStepWaitSchedulerStore) {
 	for ctx.Err() == nil {
 		panicked := func() (panicked bool) {
 			defer func() {
@@ -253,7 +262,7 @@ func (w *TaskWorker) runTaskWaitLoopRecovering(ctx context.Context, scheduler Ta
 					panicked = true
 				}
 			}()
-			w.runTaskWaitLoop(ctx, scheduler)
+			w.runTaskWaitLoop(ctx, scheduler, planScheduler)
 			return false
 		}()
 		if !panicked || !waitTaskWorker(ctx, w.pollInterval) {
@@ -262,13 +271,29 @@ func (w *TaskWorker) runTaskWaitLoopRecovering(ctx context.Context, scheduler Ta
 	}
 }
 
-func (w *TaskWorker) runTaskWaitLoop(ctx context.Context, scheduler TaskWaitSchedulerStore) {
+func (w *TaskWorker) runTaskWaitLoop(ctx context.Context, scheduler TaskWaitSchedulerStore, planScheduler TaskPlanStepWaitSchedulerStore) {
 	for ctx.Err() == nil {
-		handled, err := scheduler.ClaimDueWait(ctx)
-		if err != nil && ctx.Err() == nil {
-			w.logger.Warn("advance due task wait failed", zap.String("error_type", fmt.Sprintf("%T", err)))
+		var handled, failed bool
+		if scheduler != nil {
+			advanced, err := scheduler.ClaimDueWait(ctx)
+			handled = handled || advanced && err == nil
+			if err != nil && ctx.Err() == nil {
+				failed = true
+				w.logger.Warn("advance due task wait failed", zap.String("error_type", fmt.Sprintf("%T", err)))
+			}
 		}
-		if handled && err == nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if planScheduler != nil {
+			advanced, err := planScheduler.ClaimDuePlanStepWait(ctx)
+			handled = handled || advanced && err == nil
+			if err != nil && ctx.Err() == nil {
+				failed = true
+				w.logger.Warn("advance due plan step wait failed", zap.String("error_type", fmt.Sprintf("%T", err)))
+			}
+		}
+		if handled && !failed {
 			continue
 		}
 		if !waitTaskWorker(ctx, w.pollInterval) {

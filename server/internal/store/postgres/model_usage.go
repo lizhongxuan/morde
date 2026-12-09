@@ -102,6 +102,9 @@ func reserveModelCallInTxWithState(ctx context.Context, tx pgx.Tx, request app.M
 			return err
 		}
 	}
+	if err := lockTaskModelDispatchPrivacyInTx(ctx, tx, request); err != nil {
+		return err
+	}
 	allowScheduledRecovery := initialState == "prepared"
 	if err := checkModelCallerWithScheduledRecovery(ctx, tx, request, allowScheduledRecovery, sealers...); err != nil {
 		return err
@@ -493,6 +496,9 @@ func (s *Store) beginModelCallDispatch(ctx context.Context, request app.ModelCal
 			if _, _, err := lockPlatformModelBudget(ctx, tx, request.OwnerID); err != nil {
 				return err
 			}
+		}
+		if err := lockTaskModelDispatchPrivacyInTx(ctx, tx, request); err != nil {
+			return err
 		}
 		if err := checkModelCaller(ctx, tx, request, s.operationResultSealer.Load()); err != nil {
 			return err

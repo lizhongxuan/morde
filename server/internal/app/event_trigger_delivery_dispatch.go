@@ -27,6 +27,12 @@ type EventTriggerDeliveryTaskSubmitter interface {
 	SubmitEventTriggerTask(context.Context, eventtrigger.Trigger, eventtrigger.Delivery, []byte) (TaskSubmissionResult, error)
 }
 
+// EventTriggerStepWaitDispatcher resolves Step targets from durable server
+// bindings. Webhook payload fields are never used to select a Step.
+type EventTriggerStepWaitDispatcher interface {
+	DispatchEventTriggerStepWaits(context.Context, eventtrigger.Delivery) (bool, error)
+}
+
 type EventTriggerDeliveryDispatchError struct {
 	Code  string
 	Cause error
@@ -165,11 +171,43 @@ func (dispatcher *EventTriggerDeliveryDispatcher) Dispatch(ctx context.Context, 
 	if trigger.Action != eventtrigger.ActionWakeWait {
 		return deliveryDispatchFailure("action_not_supported", domain.NewError(domain.CodeUnsupported, "webhook trigger action is not supported by this dispatcher"))
 	}
+	// Validate the signed envelope before waking any Step, even if the body
+	// does not contain a legacy whole-Task target.
+	object, err := parseWebhookJSONObject(payload)
+	if err != nil {
+		return deliveryDispatchFailure("payload_invalid", err)
+	}
+	switch delivery.Protocol {
+	case eventtrigger.WebhookProtocolGeneric:
+		eventType, ok := object["event_type"].(string)
+		if !ok || !eventtrigger.ValidEventType(eventType) {
+			return deliveryDispatchFailure("payload_invalid", errors.New("signed webhook payload has no valid event_type"))
+		}
+		if eventType != delivery.EventType {
+			return deliveryDispatchFailure("event_type_mismatch", domain.NewError(domain.CodeConflict, "signed webhook event type does not match its receipt"))
+		}
+	case eventtrigger.WebhookProtocolGitHub:
+		if delivery.EventType != "repository_dispatch" {
+			return deliveryDispatchFailure("github_event_unsupported", domain.NewError(domain.CodeUnsupported, "GitHub wake_wait supports repository_dispatch only"))
+		}
+	default:
+		return deliveryDispatchFailure("protocol_unsupported", domain.NewError(domain.CodeInvalidState, "webhook protocol is unsupported"))
+	}
+	stepDelivered := false
+	if fanout, ok := dispatcher.triggers.(EventTriggerStepWaitDispatcher); ok {
+		stepDelivered, err = fanout.DispatchEventTriggerStepWaits(ctx, delivery)
+		if err != nil {
+			return deliveryDispatchFailure("wait_not_current", err)
+		}
+	}
 	var parsed eventTriggerWaitTarget
 	switch delivery.Protocol {
 	case eventtrigger.WebhookProtocolGeneric:
 		parsed, err = parseEventTriggerWaitTarget(payload)
 		if err != nil {
+			if stepDelivered {
+				return nil
+			}
 			return deliveryDispatchFailure("payload_invalid", err)
 		}
 		if parsed.EventType != delivery.EventType {
@@ -181,19 +219,30 @@ func (dispatcher *EventTriggerDeliveryDispatcher) Dispatch(ctx context.Context, 
 		}
 		parsed, err = parseGitHubRepositoryDispatchWaitTarget(payload, delivery.EventType)
 		if err != nil {
+			if stepDelivered {
+				return nil
+			}
 			return deliveryDispatchFailure("payload_invalid", err)
 		}
 	default:
 		return deliveryDispatchFailure("protocol_unsupported", domain.NewError(domain.CodeInvalidState, "webhook protocol is unsupported"))
 	}
 
-	_, err = dispatcher.ingress.Record(ctx, TaskWaitEventIngressRequest{
+	accepted, err := dispatcher.ingress.Record(ctx, TaskWaitEventIngressRequest{
 		TaskID: parsed.TaskID, OwnerID: delivery.OwnerID, TaskRevision: parsed.TaskRevision,
 		WaitSequence: parsed.WaitSequence, EventID: delivery.ReceiptID, EventType: trigger.ActionEventType,
 		SourceKind: task.TaskWaitEventSourceWebhook, SourceID: string(trigger.ID),
 		SourceAuthorizationVersion: trigger.Revision,
 	})
+	if err == nil && (accepted || stepDelivered) {
+		return nil
+	}
 	if err == nil {
+		err = domain.NewError(domain.CodeConflict, "webhook wait event was not accepted")
+	}
+	if stepDelivered && (domain.CodeOf(err) == domain.CodeForbidden || domain.CodeOf(err) == domain.CodeNotFound || domain.CodeOf(err) == domain.CodeConflict) {
+		// The old whole-Task target may be absent or stale while a server-bound
+		// Step was already signaled. No target from this payload is promoted.
 		return nil
 	}
 	switch domain.CodeOf(err) {

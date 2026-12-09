@@ -90,6 +90,25 @@ const projectSharedHistoryEvidenceSQL = `EXISTS (
             OR project_source_task.auth_version IS DISTINCT FROM project_source.authorization_version
             OR project_source.authorization_version IS DISTINCT FROM project_batch.authorization_version
             OR project_source.payload_sha256 IS DISTINCT FROM sha256(convert_to(project_source.content,'UTF8'))))
+      OR (project_result.output_status IS NULL AND EXISTS (
+        SELECT 1 FROM main_agent_reply_stage_deliveries project_delivery
+        JOIN main_agent_reply_stages project_stage ON project_stage.stage_id=project_delivery.stage_id
+          AND project_stage.state='delivered'
+        JOIN conversation_messages project_request ON project_request.id=project_stage.message_id
+          AND project_request.owner_id=project_stage.owner_id AND project_request.actor_id=project_stage.actor_id
+          AND project_request.conversation_id=project_stage.conversation_id AND project_request.role='user'
+          AND project_request.delivery_status='applied'
+        JOIN conversation_message_routes project_route ON project_route.message_id=project_request.id
+          AND project_route.service_instance_id=project_stage.service_instance_id
+          AND project_route.owner_id=project_request.owner_id AND project_route.actor_id=project_request.actor_id
+          AND project_route.conversation_id=project_request.conversation_id AND project_route.state='routed'
+        JOIN service_identity project_instance ON project_instance.singleton=true
+          AND project_instance.instance_id=project_stage.service_instance_id
+        WHERE project_delivery.message_id=project_result.id
+          AND project_stage.owner_id=project_result.owner_id AND project_stage.actor_id=project_result.actor_id
+          AND project_stage.conversation_id=project_result.conversation_id
+          AND project_stage.project_id=project_scope.project_id
+      ))
     ))
 )`
 
@@ -124,6 +143,16 @@ func captureTaskConversationContext(ctx context.Context, tx pgx.Tx, ownerID, con
 	}, sealer...)
 }
 
+// The caller holds the conversation row lock so a privacy interruption cannot
+// race a new snapshot or a resumed snapshot read in this transaction.
+func taskConversationPrivacyBlocked(ctx context.Context, tx pgx.Tx, value task.Task) (bool, error) {
+	blocked, err := conversationPrivacyContextBlockedForActorInTx(ctx, tx, value.OwnerID, value.InitiatorID, value.ConversationID)
+	if err != nil {
+		return false, fmt.Errorf("check Task conversation privacy context: %w", err)
+	}
+	return blocked, nil
+}
+
 func captureTaskConversationContextForTask(ctx context.Context, tx pgx.Tx, value task.Task, sealer ...*app.Sealer) (task.ConversationContext, taskConversationContextManifest, error) {
 	if value.ProjectID == "" {
 		if value.InitiatorID != value.OwnerID {
@@ -144,6 +173,14 @@ func captureTaskConversationContextForTask(ctx context.Context, tx pgx.Tx, value
 	}
 	if err != nil {
 		return task.ConversationContext{}, taskConversationContextManifest{}, fmt.Errorf("verify conversation context scope: %w", err)
+	}
+	blocked, err := taskConversationPrivacyBlocked(ctx, tx, value)
+	if err != nil {
+		return task.ConversationContext{}, taskConversationContextManifest{}, err
+	}
+	if blocked {
+		return task.ConversationContext{}, taskConversationContextManifest{}, domain.NewError(domain.CodeConflict,
+			"conversation requires a new privacy context")
 	}
 	var through int64
 	err = tx.QueryRow(ctx, `SELECT COALESCE(MAX(sequence),0) FROM conversation_messages
@@ -236,6 +273,25 @@ func readTaskConversationContextWithProjectLock(ctx context.Context, tx pgx.Tx, 
 			return nil, fmt.Errorf("read Task project membership version: %w", err)
 		}
 	}
+	var conversationProjectID string
+	// Task claiming may already hold the Task row while a conversation action
+	// locks in the opposite order. Do not wait while holding that Task lock;
+	// a busy conversation rolls back the claim and can be retried safely.
+	err = tx.QueryRow(ctx, `SELECT COALESCE(project_id,'') FROM conversations WHERE id=$1 AND owner_id=$2 FOR SHARE NOWAIT`,
+		value.ConversationID, value.OwnerID).Scan(&conversationProjectID)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && conversationProjectID != value.ProjectID {
+		return nil, taskContextSnapshotError("Task conversation context scope changed")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read Task conversation context scope: %w", err)
+	}
+	blocked, err := taskConversationPrivacyBlocked(ctx, tx, value)
+	if err != nil {
+		return nil, err
+	}
+	if blocked {
+		return nil, taskContextSnapshotError("Task conversation requires a new privacy context")
+	}
 	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
 		return nil, taskContextSnapshotError("Task conversation context metadata is invalid")
 	}
@@ -265,14 +321,6 @@ func readTaskConversationContextWithProjectLock(ctx context.Context, tx pgx.Tx, 
 			return nil, taskContextSnapshotError("Task conversation context message references are invalid")
 		}
 		seen[id] = struct{}{}
-	}
-	var conversationProjectID string
-	err = tx.QueryRow(ctx, `SELECT COALESCE(project_id,'') FROM conversations WHERE id=$1 AND owner_id=$2`, value.ConversationID, value.OwnerID).Scan(&conversationProjectID)
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && conversationProjectID != value.ProjectID {
-		return nil, taskContextSnapshotError("Task conversation context scope changed")
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read Task conversation context scope: %w", err)
 	}
 	expectedDigest, err := hex.DecodeString(manifest.DigestSHA256)
 	if err != nil || len(expectedDigest) != sha256.Size {
@@ -605,6 +653,21 @@ WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.sequence <= $3
         JOIN service_identity instance ON instance.singleton=true AND instance.instance_id=b.service_instance_id
         WHERE b.state='published' AND b.message_id=m.id AND b.published_message_id=m.id
           AND b.owner_id=m.owner_id AND b.actor_id=m.actor_id AND b.conversation_id=m.conversation_id
+      ))
+      OR (m.task_id IS NULL AND m.source_kind='conversation' AND EXISTS (
+        SELECT 1 FROM main_agent_reply_stage_deliveries delivery
+        JOIN main_agent_reply_stages stage ON stage.stage_id=delivery.stage_id AND stage.state='delivered'
+        JOIN conversation_messages request ON request.id=stage.message_id
+          AND request.owner_id=stage.owner_id AND request.actor_id=stage.actor_id
+          AND request.conversation_id=stage.conversation_id AND request.role='user'
+          AND request.delivery_status='applied'
+        JOIN conversation_message_routes route ON route.message_id=request.id
+          AND route.service_instance_id=stage.service_instance_id AND route.owner_id=request.owner_id
+          AND route.actor_id=request.actor_id AND route.conversation_id=request.conversation_id AND route.state='routed'
+        JOIN service_identity instance ON instance.singleton=true AND instance.instance_id=stage.service_instance_id
+        JOIN conversations scope ON scope.id=m.conversation_id AND scope.owner_id=m.owner_id
+        WHERE delivery.message_id=m.id AND stage.owner_id=m.owner_id AND stage.actor_id=m.actor_id
+          AND stage.conversation_id=m.conversation_id AND stage.project_id IS NOT DISTINCT FROM scope.project_id
       ))
       OR (m.task_id IS NOT NULL AND EXISTS (
         SELECT 1 FROM task_assistant_message_snapshots s

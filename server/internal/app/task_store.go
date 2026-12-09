@@ -166,6 +166,8 @@ type TaskDetails struct {
 	ExternalWait                    *TaskExternalWaitOutcome
 	ValidationReplayEvidence        *TaskValidationReplayEvidence `json:"-"`
 	Billing                         *TaskBilling
+
+	ConversationDeliveryBlockedReason string
 }
 
 type TaskBilling struct {
@@ -786,6 +788,8 @@ type TaskEventPage struct {
 	Status          task.Status
 	CurrentSequence int64
 	Items           []task.Event
+
+	ConversationDeliveryBlockedReason string
 }
 
 type TaskWorkspaceViewDeletion struct {

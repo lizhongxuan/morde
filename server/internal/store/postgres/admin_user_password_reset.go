@@ -64,7 +64,8 @@ func (s *Store) ResetUserPasswordWithAudit(ctx context.Context, actorID string, 
 		if err := requestMCPRuntimeCancellationsForActor(ctx, tx, userID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE tokens SET revoked_at=COALESCE(revoked_at, now()) WHERE owner_id=$1 AND revoked_at IS NULL`, userID); err != nil {
+		if err := revokeTokensWithPrivacyRecordInTx(ctx, tx, userID, `UPDATE tokens SET revoked_at=COALESCE(revoked_at, now())
+WHERE owner_id=$1 AND revoked_at IS NULL RETURNING id`, userID); err != nil {
 			return fmt.Errorf("revoke account credentials: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE client_installations SET revoked_at=COALESCE(revoked_at, now())

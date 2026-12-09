@@ -250,6 +250,24 @@ func (s *Store) PublishTaskTerminalDeliveryReply(ctx context.Context, ready app.
 			!bytes.Equal(stored.ResponseSHA256, requested.ResponseSHA256) {
 			return nil
 		}
+		blockedReason, err := taskConversationDeliveryBlockedReason(ctx, tx, stored.TaskID, stored.OwnerID)
+		if err != nil {
+			return err
+		}
+		if blockedReason != "" {
+			changed, err := tx.Exec(ctx, `UPDATE task_terminal_delivery_outbox
+SET state='invalidated',blocked_reason='privacy_context_blocked',lease_owner=NULL,lease_expires_at=NULL,updated_at=clock_timestamp()
+WHERE id=$1 AND state='reply_ready' AND claim_generation=$2 AND response_ciphertext=$3 AND response_sha256=$4`,
+				stored.ID, stored.ClaimGeneration, stored.ResponseCiphertext, stored.ResponseSHA256)
+			if err != nil {
+				return fmt.Errorf("record blocked Task terminal delivery: %w", err)
+			}
+			if changed.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeConflict, "Task terminal delivery changed before privacy block")
+			}
+			_, err = markTaskConversationDeliveryBlockedInTx(ctx, tx, stored.TaskID, stored.OwnerID)
+			return err
+		}
 		current, err := taskTerminalDeliveryCurrentAndAuthorizedInTx(ctx, tx, stored)
 		if err != nil {
 			return err

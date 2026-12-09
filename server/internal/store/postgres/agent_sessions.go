@@ -247,7 +247,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,(SELECT current_revision FROM tasks WH
 			if err := verifyTaskPlanStepExecutionSource(ctx, tx, *planFence, &binding); err != nil {
 				return err
 			}
-			if err := persistTaskPlanStepExecutionBindingInTx(ctx, tx, *planFence, request.PlanStepID, binding); err != nil {
+			if err := persistTaskPlanStepExecutionBindingInTx(ctx, tx, *planFence, request.PlanStepID, binding, true); err != nil {
 				return err
 			}
 		}
@@ -714,6 +714,11 @@ FOR UPDATE OF s,st`, fence.TaskID, fence.OwnerID, sessionID, actorSessionID).Sca
 				result.ResultBytes != resultBytes || !bytes.Equal(result.ResultSHA256, resultSHA256) {
 				return domain.NewError(domain.CodeIdempotencyConflict, "child Agent Session settlement changed")
 			}
+			if status == task.StepUnknown {
+				if err := markTaskPlanAttemptSourceUnknownInTx(ctx, tx, fence.TaskID, planStepExecutionChild, sessionID); err != nil {
+					return err
+				}
+			}
 			replayed = true
 			return nil
 		}
@@ -740,6 +745,11 @@ FOR UPDATE OF s,st`, fence.TaskID, fence.OwnerID, sessionID, actorSessionID).Sca
 		if _, err := tx.Exec(ctx, `UPDATE task_agent_sessions SET result_bytes=$4,result_sha256=$5
 WHERE task_id=$1 AND owner_id=$2 AND session_id=$3`, fence.TaskID, fence.OwnerID, sessionID, nullableAgentResultBytes(resultBytes), nullableAgentResultDigest(resultSHA256)); err != nil {
 			return fmt.Errorf("persist child Agent result reference: %w", err)
+		}
+		if status == task.StepUnknown {
+			if err := markTaskPlanAttemptSourceUnknownInTx(ctx, tx, fence.TaskID, planStepExecutionChild, sessionID); err != nil {
+				return err
+			}
 		}
 		result.Step.Status, result.Step.Summary, result.Step.SummaryTruncated = status, summary, summaryTruncated
 		result.ResultBytes, result.ResultSHA256 = resultBytes, append([]byte(nil), resultSHA256...)

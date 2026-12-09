@@ -36,6 +36,21 @@ type monitorAuthorizationTaskReaderStub struct {
 	calls   int
 }
 
+type monitorAuthorizationStepWaitReaderStub struct {
+	*monitorAuthorizationTaskReaderStub
+	current bool
+	err     error
+	action  monitor.Action
+}
+
+func (stub *monitorAuthorizationStepWaitReaderStub) ValidateMonitorStepWaitTarget(_ context.Context, ownerID, conversationID string, action monitor.Action) (bool, error) {
+	if ownerID != "u1234567" || conversationID != "c1234567" {
+		return false, domain.NewError(domain.CodeForbidden, "wrong scope")
+	}
+	stub.action = action
+	return stub.current, stub.err
+}
+
 func (stub *monitorAuthorizationTaskReaderStub) GetTask(_ context.Context, taskID, ownerID string) (TaskDetails, error) {
 	stub.calls++
 	stub.taskID, stub.ownerID = taskID, ownerID
@@ -256,6 +271,24 @@ func TestMonitorAuthorizationResumeWaitChecksStateRevisionSequenceAndEvent(t *te
 				t.Fatalf("invalid external wait error = %v, want conflict", err)
 			}
 		})
+	}
+}
+
+func TestMonitorAuthorizationUsesPersistedStepWaitTarget(t *testing.T) {
+	fixture := newMonitorAuthorizationFixture(t)
+	fixture.tasks.details = monitorAuthorizationTaskDetails("u1234567", "c1234567", 3, 12)
+	fixture.tasks.details.Task.Status = task.StatusRunning
+	reader := &monitorAuthorizationStepWaitReaderStub{monitorAuthorizationTaskReaderStub: fixture.tasks, current: true}
+	fixture.service.tasks = reader
+	value := monitorAuthorizationBase()
+	value.Action = monitor.Action{Kind: monitor.ActionResume, TaskID: "q1234567", TaskRevision: 3,
+		WaitSequence: 7, EventType: "workspace_changed"}
+	if version, err := fixture.service.AuthorizeMonitor(context.Background(), "u1234567", value); err != nil || version != 12 || reader.action != value.Action {
+		t.Fatalf("authorized persisted step wait = (%d, %v), action=%+v", version, err, reader.action)
+	}
+	reader.current = false
+	if _, err := fixture.service.AuthorizeMonitor(context.Background(), "u1234567", value); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("unmatched step wait was authorized: %v", err)
 	}
 }
 

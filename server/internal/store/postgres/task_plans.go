@@ -344,6 +344,11 @@ type taskPlanStepBindingFence struct {
 	planRevision         int64
 	authorizationVersion int64
 	agentSessionID       string
+	agentInstanceID      string
+	agentGeneration      int64
+	leaseOwner           string
+	leaseVersion         int64
+	dagContractVersion   int16
 	planStepID           string
 	plan                 task.Plan
 	planTaskStepSequence int64
@@ -624,8 +629,15 @@ func bindCloudDSHTaskPlanStepOperationInTx(ctx context.Context, tx pgx.Tx, curre
 	if blocked != "" {
 		return taskPlanStepBindingConflict(blocked)
 	}
+	actor, err := taskPlanOperationActorInTx(ctx, tx, fence, operation.Key)
+	if err != nil {
+		return err
+	}
+	if actor != toolCall.AgentSessionID {
+		return domain.NewError(domain.CodeUnauthenticated, "task plan operation actor changed")
+	}
 	binding := taskPlanStepExecutionBinding{kind: planStepExecutionOperation, executionID: operation.ID,
-		agentSessionID: toolCall.AgentSessionID, callID: toolCall.CallKey, toolName: toolCall.ToolName,
+		agentSessionID: actor, callID: toolCall.CallKey, toolName: toolCall.ToolName,
 		requestDigest: append([]byte(nil), toolCall.RequestDigest...), authorizationVersion: toolCall.AuthorizationVersion}
 	if err := verifyTaskPlanStepExecutionSource(ctx, tx, fence, &binding); err != nil {
 		return err
@@ -647,7 +659,7 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND plan_revision=$4 AND e
 	if !ready {
 		return taskPlanStepBindingConflict(reason)
 	}
-	return persistTaskPlanStepExecutionBindingInTx(ctx, tx, fence, planStepID, binding)
+	return persistTaskPlanStepExecutionBindingInTx(ctx, tx, fence, planStepID, binding, operation.Status != task.OperationPrepared)
 }
 
 // BindCloudDSHTaskPlanStepMCPConnectorOperation records an existing
@@ -694,7 +706,7 @@ func (s *Store) BindCloudDSHTaskPlanStepChildSession(ctx context.Context, curren
 func (s *Store) AdmitCloudDSHTaskPlanStepRead(ctx context.Context, current task.Task, planRevision int64,
 	planStepID string, toolCall app.TaskToolCallProgress) error {
 	if ctx == nil || !validPlanStepToolCall(current, planRevision, planStepID, toolCall) ||
-		current.AgentSessionID == "" || toolCall.AgentSessionID != current.AgentSessionID ||
+		current.AgentSessionID == "" ||
 		current.ExecutionLocation != "server" {
 		return domain.InvalidArgument("task_plan_step.read", "task plan read identity is invalid")
 	}
@@ -707,6 +719,9 @@ func (s *Store) AdmitCloudDSHTaskPlanStepRead(ctx context.Context, current task.
 		if blocked != "" {
 			return taskPlanStepBindingConflict(blocked)
 		}
+		if fence.dagContractVersion != 1 && toolCall.AgentSessionID != current.AgentSessionID {
+			return domain.NewError(domain.CodeForbidden, "child plan read is unavailable under the original contract")
+		}
 		ready, reason, err := taskPlanStepDependenciesReadyInTx(ctx, tx, fence, planStepID)
 		if err != nil {
 			return err
@@ -718,6 +733,11 @@ func (s *Store) AdmitCloudDSHTaskPlanStepRead(ctx context.Context, current task.
 			executionID:    taskPlanReadToolExecutionID(toolCall.AgentSessionID, toolCall.CallKey),
 			agentSessionID: toolCall.AgentSessionID, callID: toolCall.CallKey, toolName: toolCall.ToolName,
 			requestDigest: append([]byte(nil), toolCall.RequestDigest...), authorizationVersion: toolCall.AuthorizationVersion}
+		if fence.dagContractVersion == 1 && binding.agentSessionID != fence.agentSessionID {
+			if err := requireTaskPlanChildActorInTx(ctx, tx, fence, planStepID, binding); err != nil {
+				return err
+			}
+		}
 		var stored taskPlanStepBindingRow
 		err = tx.QueryRow(ctx, `SELECT plan_step_id,execution_kind,execution_id,agent_session_id,call_id,tool_name,
 connector_id,child_step_id,parent_step_id,request_digest,authorization_version,result_digest,task_step_id
@@ -738,7 +758,7 @@ FROM task_plan_step_execution_bindings WHERE owner_id=$1 AND task_id=$2 AND task
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("read existing task plan read binding: %w", err)
 		}
-		return persistTaskPlanStepExecutionBindingInTx(ctx, tx, fence, planStepID, binding)
+		return persistTaskPlanStepExecutionBindingInTx(ctx, tx, fence, planStepID, binding, true)
 	})
 }
 
@@ -749,7 +769,7 @@ FROM task_plan_step_execution_bindings WHERE owner_id=$1 AND task_id=$2 AND task
 func (s *Store) SettleCloudDSHTaskPlanStepRead(ctx context.Context, current task.Task, planRevision int64,
 	planStepID string, toolCall app.TaskToolCallProgress, resultDigest []byte) error {
 	if ctx == nil || !validPlanStepToolCall(current, planRevision, planStepID, toolCall) ||
-		current.AgentSessionID == "" || toolCall.AgentSessionID != current.AgentSessionID ||
+		current.AgentSessionID == "" ||
 		current.ExecutionLocation != "server" || len(resultDigest) != 32 {
 		return domain.InvalidArgument("task_plan_step.read", "task plan read settlement is invalid")
 	}
@@ -761,6 +781,9 @@ func (s *Store) SettleCloudDSHTaskPlanStepRead(ctx context.Context, current task
 		}
 		if blocked != "" {
 			return taskPlanStepBindingConflict(blocked)
+		}
+		if fence.dagContractVersion != 1 && toolCall.AgentSessionID != current.AgentSessionID {
+			return domain.NewError(domain.CodeForbidden, "child plan read is unavailable under the original contract")
 		}
 		ready, reason, err := taskPlanStepDependenciesReadyInTx(ctx, tx, fence, planStepID)
 		if err != nil {
@@ -855,6 +878,13 @@ func (s *Store) CheckCloudDSHTaskPlanStepReadiness(ctx context.Context, current 
 func taskPlanStepDependenciesReadyInTx(ctx context.Context, tx pgx.Tx, fence taskPlanStepBindingFence,
 	planStepID string) (bool, string, error) {
 	for _, dependencyID := range planStepDependencies(fence.plan, planStepID) {
+		if fence.dagContractVersion == 1 {
+			ready, reason, err := taskPlanCompletedNodeReadyInTx(ctx, tx, fence, dependencyID)
+			if err != nil || !ready {
+				return ready, reason, err
+			}
+			continue
+		}
 		bindings, err := loadTaskPlanStepBindings(ctx, tx, fence, dependencyID)
 		if err != nil {
 			return false, "", err
@@ -912,7 +942,8 @@ func sameTaskPlanStepExecutionBindingIgnoringResult(a, b taskPlanStepExecutionBi
 func verifyTaskPlanStepReadSource(ctx context.Context, tx pgx.Tx, fence taskPlanStepBindingFence,
 	binding taskPlanStepExecutionBinding) (string, string, error) {
 	if binding.executionID != taskPlanReadToolExecutionID(binding.agentSessionID, binding.callID) ||
-		binding.agentSessionID != fence.agentSessionID || binding.authorizationVersion != fence.authorizationVersion {
+		binding.agentSessionID == "" || (fence.dagContractVersion != 1 && binding.agentSessionID != fence.agentSessionID) ||
+		binding.authorizationVersion != fence.authorizationVersion {
 		return "", "", taskPlanStepBindingConflict(planStepReadinessEvidenceMissing)
 	}
 	var taskRevision, sequence int64
@@ -964,7 +995,7 @@ func (s *Store) bindCloudDSHTaskPlanStepExecution(ctx context.Context, current t
 		if err := verifyTaskPlanStepExecutionSource(ctx, tx, fence, &binding); err != nil {
 			return err
 		}
-		return persistTaskPlanStepExecutionBindingInTx(ctx, tx, fence, planStepID, binding)
+		return persistTaskPlanStepExecutionBindingInTx(ctx, tx, fence, planStepID, binding, false)
 	})
 }
 
@@ -1022,8 +1053,12 @@ func admitCloudDSHTaskPlanStepOperationDispatchInTx(ctx context.Context, tx pgx.
 	if blocked != "" {
 		return taskPlanStepBindingConflict(blocked)
 	}
+	actor, err := taskPlanOperationActorInTx(ctx, tx, fence, operation.Key)
+	if err != nil {
+		return err
+	}
 	binding := taskPlanStepExecutionBinding{kind: planStepExecutionOperation, executionID: operation.ID,
-		agentSessionID: toolCall.AgentSessionID, callID: toolCall.CallKey, toolName: toolCall.ToolName,
+		agentSessionID: actor, callID: toolCall.CallKey, toolName: toolCall.ToolName,
 		requestDigest: toolCall.RequestDigest, authorizationVersion: toolCall.AuthorizationVersion}
 	if err := verifyTaskPlanStepExecutionSource(ctx, tx, fence, &binding); err != nil {
 		return err
@@ -1036,7 +1071,7 @@ func admitCloudDSHTaskPlanStepOperationDispatchInTx(ctx context.Context, tx pgx.
 		if !ready {
 			return taskPlanStepBindingConflict(reason)
 		}
-		return persistTaskPlanStepExecutionBindingInTx(ctx, tx, fence, planStepID, binding)
+		return persistTaskPlanStepExecutionBindingInTx(ctx, tx, fence, planStepID, binding, true)
 	}
 	// Idempotent dispatch retries must find the exact binding committed with
 	// the original dispatch. Never create a late binding for an already
@@ -1108,7 +1143,7 @@ func admitCloudDSHTaskPlanStepHubOperationDispatchInTx(ctx context.Context, tx p
 		if !ready {
 			return taskPlanStepBindingConflict(reason)
 		}
-		return persistTaskPlanStepExecutionBindingInTx(ctx, tx, fence, operation.PlanStepID, binding)
+		return persistTaskPlanStepExecutionBindingInTx(ctx, tx, fence, operation.PlanStepID, binding, true)
 	}
 	return requireExistingTaskPlanStepOperationBindingInTx(ctx, tx, fence, operation.PlanStepID, binding)
 }
@@ -1251,31 +1286,51 @@ FROM task_plan_step_execution_bindings WHERE owner_id=$1 AND task_id=$2 AND task
 }
 
 func persistTaskPlanStepExecutionBindingInTx(ctx context.Context, tx pgx.Tx, fence taskPlanStepBindingFence,
-	planStepID string, binding taskPlanStepExecutionBinding) error {
-	_, err := tx.Exec(ctx, `INSERT INTO task_plan_step_execution_bindings
+	planStepID string, binding taskPlanStepExecutionBinding, dispatched bool) error {
+	attemptID, err := claimTaskPlanNodeAttemptInTx(ctx, tx, fence, planStepID, binding, dispatched)
+	if err != nil {
+		return err
+	}
+	var attemptValue any
+	if attemptID != "" {
+		attemptValue = attemptID
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO task_plan_step_execution_bindings
 (owner_id,task_id,task_revision,plan_revision,plan_step_id,execution_kind,execution_id,agent_session_id,call_id,
- tool_name,connector_id,child_step_id,parent_step_id,request_digest,authorization_version)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT DO NOTHING`,
+ tool_name,connector_id,child_step_id,parent_step_id,request_digest,authorization_version,attempt_id)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT DO NOTHING`,
 		fence.ownerID, fence.taskID, fence.taskRevision, fence.planRevision, fence.planStepID,
 		binding.kind, binding.executionID, binding.agentSessionID, binding.callID, binding.toolName,
-		binding.connectorID, binding.childStepID, binding.parentStepID, binding.requestDigest, binding.authorizationVersion)
+		binding.connectorID, binding.childStepID, binding.parentStepID, binding.requestDigest, binding.authorizationVersion, attemptValue)
 	if err != nil {
 		return fmt.Errorf("persist task plan step execution binding: %w", err)
 	}
 	var stored taskPlanStepBindingRow
+	var storedAttemptID *string
 	err = tx.QueryRow(ctx, `SELECT plan_step_id,execution_kind,execution_id,agent_session_id,call_id,tool_name,
-connector_id,child_step_id,parent_step_id,request_digest,authorization_version,result_digest,task_step_id
+connector_id,child_step_id,parent_step_id,request_digest,authorization_version,result_digest,task_step_id,attempt_id
 FROM task_plan_step_execution_bindings WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND plan_revision=$4
  AND execution_kind=$5 AND execution_id=$6`, fence.ownerID, fence.taskID, fence.taskRevision, fence.planRevision,
 		binding.kind, binding.executionID).Scan(&stored.planStepID, &stored.binding.kind, &stored.binding.executionID,
 		&stored.binding.agentSessionID, &stored.binding.callID, &stored.binding.toolName, &stored.binding.connectorID,
 		&stored.binding.childStepID, &stored.binding.parentStepID, &stored.binding.requestDigest,
-		&stored.binding.authorizationVersion, &stored.binding.resultDigest, &stored.binding.taskStepID)
+		&stored.binding.authorizationVersion, &stored.binding.resultDigest, &stored.binding.taskStepID, &storedAttemptID)
 	if err != nil {
 		return fmt.Errorf("read persisted task plan step execution binding: %w", err)
 	}
 	if stored.planStepID != planStepID || !sameTaskPlanStepExecutionBinding(stored.binding, binding) {
 		return domain.NewError(domain.CodeIdempotencyConflict, "task plan step execution was bound differently")
+	}
+	if storedAttemptID != nil && *storedAttemptID != attemptID {
+		return domain.NewError(domain.CodeIdempotencyConflict, "task plan execution was bound to a different attempt")
+	}
+	if storedAttemptID == nil && attemptID != "" {
+		if _, err := tx.Exec(ctx, `UPDATE task_plan_step_execution_bindings SET attempt_id=$7
+WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND plan_revision=$4 AND execution_kind=$5
+ AND execution_id=$6 AND attempt_id IS NULL`, fence.ownerID, fence.taskID, fence.taskRevision, fence.planRevision,
+			binding.kind, binding.executionID, attemptID); err != nil {
+			return fmt.Errorf("bind historical task plan execution to attempt: %w", err)
+		}
 	}
 	return nil
 }
@@ -1318,6 +1373,18 @@ func taskPlanStepBindingFenceInTx(ctx context.Context, tx pgx.Tx, current task.T
 	if row.AuthVersion != authorizationVersion || current.Authorization.Version != authorizationVersion {
 		return taskPlanStepBindingFence{}, planStepReadinessAuthorization, nil
 	}
+	var dagVersion int16
+	if err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT version FROM task_plan_dag_contracts
+WHERE task_id=$1 AND owner_id=$2),0)`, current.ID, current.OwnerID).Scan(&dagVersion); err != nil {
+		return taskPlanStepBindingFence{}, "", fmt.Errorf("read task plan DAG contract: %w", err)
+	}
+	if dagVersion != 0 && dagVersion != 1 {
+		return taskPlanStepBindingFence{}, "", domain.NewError(domain.CodeUnsupported, "task plan DAG contract version is unsupported")
+	}
+	if dagVersion == 1 && (row.AgentSessionID != current.AgentSessionID || row.AgentInstanceID != current.AgentInstanceID ||
+		row.AgentGeneration != current.AgentGeneration || row.AgentInstanceID == "" || row.AgentGeneration < 1) {
+		return taskPlanStepBindingFence{}, planStepReadinessTaskRevisionStale, nil
+	}
 	if err := requireCurrentLease(ctx, tx, row, current.Lease.Owner, current.Lease.Version); err != nil {
 		return taskPlanStepBindingFence{}, planStepReadinessTaskNotRunning, nil
 	}
@@ -1344,8 +1411,9 @@ func taskPlanStepBindingFenceInTx(ctx context.Context, tx pgx.Tx, current task.T
 	}
 	return taskPlanStepBindingFence{ownerID: current.OwnerID, taskID: current.ID,
 		taskRevision: row.CurrentRevision, planRevision: planRevision, authorizationVersion: authorizationVersion,
-		agentSessionID: current.AgentSessionID,
-		planStepID:     planStepID, plan: plan, planTaskStepSequence: planTaskStepSequence}, "", nil
+		agentSessionID: current.AgentSessionID, agentInstanceID: row.AgentInstanceID, agentGeneration: row.AgentGeneration,
+		leaseOwner: row.LeaseOwner, leaseVersion: row.LeaseVersion, dagContractVersion: dagVersion,
+		planStepID: planStepID, plan: plan, planTaskStepSequence: planTaskStepSequence}, "", nil
 }
 
 func currentCloudDSHTaskPlanForStep(ctx context.Context, tx pgx.Tx, taskID, ownerID string, taskRevision, planRevision int64,
@@ -1576,11 +1644,16 @@ func sameTaskPlanStepExecutionBinding(a, b taskPlanStepExecutionBinding) bool {
 
 func loadTaskPlanStepBindings(ctx context.Context, tx pgx.Tx, fence taskPlanStepBindingFence,
 	planStepID string) ([]taskPlanStepExecutionBinding, error) {
+	return loadTaskPlanStepAttemptBindings(ctx, tx, fence, planStepID, "")
+}
+
+func loadTaskPlanStepAttemptBindings(ctx context.Context, tx pgx.Tx, fence taskPlanStepBindingFence,
+	planStepID, attemptID string) ([]taskPlanStepExecutionBinding, error) {
 	rows, err := tx.Query(ctx, `SELECT plan_step_id,execution_kind,execution_id,agent_session_id,call_id,tool_name,connector_id,
 child_step_id,parent_step_id,request_digest,authorization_version,result_digest,task_step_id
 FROM task_plan_step_execution_bindings WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND plan_revision=$4
- AND plan_step_id=$5 ORDER BY execution_kind,execution_id`, fence.ownerID, fence.taskID, fence.taskRevision,
-		fence.planRevision, planStepID)
+ AND plan_step_id=$5 AND ($6='' OR attempt_id=$6) ORDER BY execution_kind,execution_id`, fence.ownerID, fence.taskID, fence.taskRevision,
+		fence.planRevision, planStepID, attemptID)
 	if err != nil {
 		return nil, fmt.Errorf("load task plan step execution bindings: %w", err)
 	}
@@ -1690,20 +1763,27 @@ WHERE op.id=$1 AND op.task_id=$4 AND op.owner_id=$2`, binding.executionID, fence
 		}
 		return taskPlanOperationSettlementReason(operationStatus, stepStatus), nil
 	case planStepExecutionChild:
-		var taskRevision, stepSequence int64
+		var taskRevision, stepSequence, resultBytes, checkpointThrough int64
+		var resultDigestBytes, checkpointDigestBytes int
 		var parentSessionID, spawnKey, childStepID, parentStepID, stepStatus string
 		var requestDigest []byte
-		var cancellationPending bool
+		var cancellationPending, checkpointAvailable bool
 		err := tx.QueryRow(ctx, `SELECT child.task_revision,child.parent_session_id,child.spawn_key,child.step_id,
-COALESCE(parent.step_id,''),child.request_hash,step.sequence,step.status,child.cancel_requested_at IS NOT NULL
+COALESCE(parent.step_id,''),child.request_hash,step.sequence,step.status,child.cancel_requested_at IS NOT NULL,
+COALESCE(child.result_bytes,0),COALESCE(octet_length(child.result_sha256),0),child.checkpoint_through_seq,
+COALESCE(octet_length(child.checkpoint_digest),0),EXISTS (SELECT 1 FROM task_agent_checkpoints checkpoint
+ WHERE checkpoint.task_id=child.task_id AND checkpoint.owner_id=child.owner_id
+ AND checkpoint.agent_session_id=child.session_id AND checkpoint.agent_root_session_id=$6
+ AND checkpoint.through_seq=child.checkpoint_through_seq AND checkpoint.digest=child.checkpoint_digest)
 FROM task_agent_sessions child JOIN tasks task ON task.id=child.task_id AND task.owner_id=child.owner_id
 JOIN task_agent_sessions parent ON parent.task_id=child.task_id AND parent.owner_id=child.owner_id
  AND parent.session_id=child.parent_session_id
 JOIN task_steps step ON step.task_id=child.task_id AND step.id=child.step_id
 WHERE child.task_id=$1 AND child.owner_id=$2 AND child.session_id=$3 AND child.parent_session_id=$4
  AND child.spawn_key=$5`, fence.taskID, fence.ownerID, binding.executionID, binding.agentSessionID,
-			binding.callID).Scan(&taskRevision, &parentSessionID, &spawnKey, &childStepID, &parentStepID,
-			&requestDigest, &stepSequence, &stepStatus, &cancellationPending)
+			binding.callID, fence.agentSessionID).Scan(&taskRevision, &parentSessionID, &spawnKey, &childStepID, &parentStepID,
+			&requestDigest, &stepSequence, &stepStatus, &cancellationPending, &resultBytes, &resultDigestBytes,
+			&checkpointThrough, &checkpointDigestBytes, &checkpointAvailable)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return planStepReadinessEvidenceMissing, nil
 		}
@@ -1718,6 +1798,11 @@ WHERE child.task_id=$1 AND child.owner_id=$2 AND child.session_id=$3 AND child.p
 		}
 		if cancellationPending {
 			return planStepReadinessCancelled, nil
+		}
+		if fence.dagContractVersion == 1 && stepStatus == string(task.StepSucceeded) &&
+			(resultBytes < 1 || resultBytes > 1<<20 || resultDigestBytes != 32 || checkpointThrough < 0 ||
+				checkpointDigestBytes != 32 || !checkpointAvailable) {
+			return planStepReadinessEvidenceMissing, nil
 		}
 		return taskPlanChildSettlementReason(stepStatus), nil
 	case planStepExecutionReadTool:

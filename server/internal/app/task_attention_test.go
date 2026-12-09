@@ -350,4 +350,57 @@ func attentionTask(revision int64, status task.Status, waitingReason string) tas
 		Status: status, WaitingReason: waitingReason, EventSequence: 19, CurrentRevision: &currentRevision}
 }
 
+type taskStepWaitIssueTestStore struct {
+	*taskStoreStub
+	reason string
+}
+
+func (store *taskStepWaitIssueTestStore) ReadTaskPlanStepWaitIssue(_ context.Context, taskID, ownerID string,
+	revision, authVersion, eventSequence int64) (string, error) {
+	value := store.details.Task
+	if taskID != value.ID || ownerID != value.OwnerID || value.CurrentRevision == nil || revision != *value.CurrentRevision ||
+		authVersion != value.Authorization.Version || eventSequence != value.EventSequence {
+		return "", nil
+	}
+	return store.reason, nil
+}
+
+func TestTaskStepWaitAttentionIsFactualAndHasNoInventedAction(t *testing.T) {
+	for _, reason := range []string{"step_wait_source_changed", "step_wait_authorization_changed", "step_wait_deadline_reached"} {
+		t.Run(reason, func(t *testing.T) {
+			value := attentionTask(4, task.StatusQueued, task.WaitingReasonPlanStepWaits)
+			value.DesiredRevision = value.CurrentRevision
+			value.Authorization.Version = 2
+			store := &taskStepWaitIssueTestStore{taskStoreStub: &taskStoreStub{details: TaskDetails{Task: value}}, reason: reason}
+			service := &TaskService{store: store}
+			attention := service.taskAttention(context.Background(), identity.Principal{UserID: value.OwnerID}, TaskDetails{Task: value})
+			if attention == nil || attention.Kind != TaskAttentionNeedsUserAction || attention.Reason != reason || attention.Action != nil ||
+				!ValidTaskAttention(attention, value.EventSequence) {
+				t.Fatalf("invalid wait issue attention: %+v", attention)
+			}
+			stale := value
+			next := int64(5)
+			stale.DesiredRevision = &next
+			if got := service.taskAttention(context.Background(), identity.Principal{UserID: value.OwnerID}, TaskDetails{Task: stale}); got != nil {
+				t.Fatalf("stale revision exposed wait issue: %+v", got)
+			}
+		})
+	}
+}
+
+func TestTaskStepWaitAttentionDoesNotHideCurrentApproval(t *testing.T) {
+	value := attentionTask(4, task.StatusWaitingUser, "approval_required")
+	value.DesiredRevision = value.CurrentRevision
+	value.Authorization.Version = 2
+	request := &task.PendingRequest{ID: "r1234567", TaskID: value.ID, TaskRevision: value.CurrentRevision,
+		Version: 1, Kind: "approval", Status: task.PendingRequestPending}
+	details := TaskDetails{Task: value, PendingRequest: request}
+	store := &taskStepWaitIssueTestStore{taskStoreStub: &taskStoreStub{details: details}, reason: "step_wait_source_changed"}
+	service := &TaskService{store: store, executionAuthorizer: &taskApprovalScopeAuthorizer{denyControlHost: "h9999999"}}
+	attention := service.taskAttention(context.Background(), taskTestPrincipal(), details)
+	if attention == nil || attention.Reason != "approval_required" || attention.Action == nil || *attention.Action != TaskAttentionActionApprove {
+		t.Fatalf("source issue hid an existing approval: %+v", attention)
+	}
+}
+
 func actionPointer(value TaskAttentionAction) *TaskAttentionAction { return &value }

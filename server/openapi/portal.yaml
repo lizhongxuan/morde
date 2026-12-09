@@ -14445,7 +14445,7 @@ components:
         client_message_id: { type: string, pattern: '^[A-Za-z0-9._~-]{8,128}$' }
         response_mode: { type: string, enum: [short, long_form], description: Requested direct-reply mode for this user message; legacy messages may omit it. }
         routing_status: { type: string, enum: [pending, processing, cancel_requested, routed, waiting_user, waiting_adjustment, partial, cancelled, failed] }
-        routing_failure_reason: { type: string, enum: [model_unavailable, runtime_unavailable, routing_context_unavailable, routing_action_unavailable, message_too_long] }
+        routing_failure_reason: { type: string, enum: [model_unavailable, runtime_unavailable, routing_context_unavailable, routing_action_unavailable, message_too_long, partial_reply_interrupted, privacy_context_reset_required] }
         agent_acknowledged: { type: boolean, description: True only after the Main Agent chose to acknowledge this message and its associated background Task actually started. Clients cannot set this field. }
         tool_activity: { $ref: '#/components/schemas/ConversationToolActivity' }
         output_status: { type: string, enum: [streaming, interrupted, completed], description: Status of a persisted streamed assistant message. }
@@ -14552,7 +14552,7 @@ components:
         retry_eligible: { type: boolean, description: Whether the saved source message currently passes the server retry gate. }
         retry_reason:
           type: string
-          enum: [retry_available, route_not_failed, task_already_created, message_too_long, reconciliation_required, route_processing, result_review_not_retryable, result_review_outcome_unknown, retry_limit_reached]
+          enum: [retry_available, route_not_failed, task_already_created, message_too_long, partial_reply_interrupted, privacy_context_reset_required, reconciliation_required, route_processing, result_review_not_retryable, result_review_outcome_unknown, retry_limit_reached]
         retry_warning:
           type: string
           enum: [previous_personal_model_call_outcome_unknown]
@@ -14847,6 +14847,7 @@ components:
         objective: { type: string }
         display_title: { type: string, maxLength: 80, description: Optional model-authored display label. Never used as the execution objective. }
         status: { $ref: '#/components/schemas/TaskStatus' }
+        conversation_delivery_blocked_reason: { type: [string, 'null'], enum: [privacy_context_blocked, null], description: The Task result cannot be delivered to its original conversation because its privacy context was interrupted. This is independent of Task status; use a new empty conversation and do not display the old result in that conversation. }
         waiting_reason: { type: [string, 'null'], description: Safe Task wait/pause reason used for status presentation; clients should not infer a user action from the reason alone. }
         queue_priority: { $ref: '#/components/schemas/TaskQueuePriority', description: User priority for queued work; tasks waiting for 15 minutes or longer are promoted into an age-ordered fairness band. }
         current_step: { type: [string, 'null'] }
@@ -14986,7 +14987,7 @@ components:
         revision: { type: integer, format: int64, minimum: 1 }
         goal: { type: string, minLength: 1, maxLength: 2048 }
         cost_estimate_state: { type: string, const: unknown, description: Cost is unknown unless an independently verified estimate is later provided. }
-        steps: { type: array, minItems: 1, maxItems: 32, items: { $ref: '#/components/schemas/TaskPlanStep' } }
+        steps: { type: array, minItems: 1, maxItems: 64, items: { $ref: '#/components/schemas/TaskPlanStep' } }
         requirement_manifest: { $ref: '#/components/schemas/TaskPlanRequirementManifest' }
         requirement_rebase: { $ref: '#/components/schemas/TaskPlanRequirementRebase' }
         created_at: { type: string, format: date-time }
@@ -15768,7 +15769,7 @@ components:
       required: [kind, reason, action, event_sequence]
       properties:
         kind: { type: string, enum: [needs_user_action, recovering, paused_retryable, interrupted, result_unverified] }
-        reason: { type: string, enum: [approval_required, clarification_required, recovery_scheduled, retry_available, execution_failed, outcome_unknown, unknown], description: Safe category only; never a provider error, tool name, or credential. }
+        reason: { type: string, enum: [approval_required, clarification_required, recovery_scheduled, retry_available, execution_failed, outcome_unknown, step_wait_source_changed, step_wait_authorization_changed, step_wait_deadline_reached, unknown], description: Safe category only; never a provider error, tool name, or credential. }
         action: { type: [string, 'null'], enum: [approve, clarify, retry, view_details, null], description: Null when no current authorized action exists. }
         event_sequence: { type: integer, format: int64, minimum: 0, description: Must match the event_sequence of the Task snapshot. }
     TaskPage:

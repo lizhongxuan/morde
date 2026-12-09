@@ -805,6 +805,9 @@ func writeError(c *gin.Context, err error) {
 	if reason, ok := appError.Details["reason"].(string); ok && validSafeErrorReason(reason) {
 		safe.Details["reason"] = reason
 	}
+	if appError.Code == domain.CodeForbidden && appError.Details["reason"] == "privacy_context_blocked" {
+		safe.Message = "conversation was interrupted; continue in a new conversation"
+	}
 	if appError.Code == domain.CodeConflict {
 		switch appError.Details["reason"] {
 		case "personal_object_revision_changed":
@@ -836,7 +839,7 @@ func writeError(c *gin.Context, err error) {
 
 func validSafeErrorReason(reason string) bool {
 	switch reason {
-	case "authentication_rejected", "access_rejected", "rate_limited", "quota_exhausted", "invalid_request", "unavailable", "timeout", "transport", "invalid_response", "client_login_state_changed":
+	case "authentication_rejected", "access_rejected", "rate_limited", "quota_exhausted", "invalid_request", "unavailable", "timeout", "transport", "invalid_response", "client_login_state_changed", "privacy_context_blocked":
 		return true
 	default:
 		return false

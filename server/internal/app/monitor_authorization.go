@@ -28,6 +28,12 @@ type monitorWorkspaceReader interface {
 	GetWorkspace(context.Context, identity.Principal, string) (workspace.Workspace, error)
 }
 
+// The optional capability resolves a step wait from the server's persisted
+// Task/plan/Attempt identity and revalidates its authorization.
+type monitorStepWaitTargetReader interface {
+	ValidateMonitorStepWaitTarget(context.Context, string, string, monitor.Action) (bool, error)
+}
+
 // MonitorAuthorizationService revalidates a monitor's owner-bound targets
 // before creation, control and every observation commit.
 type MonitorAuthorizationService struct {
@@ -142,7 +148,17 @@ func (service *MonitorAuthorizationService) AuthorizeMonitor(ctx context.Context
 			(wait.State != task.WaitStateActive && wait.State != task.WaitStateReady) ||
 			wait.TaskRevision != value.Action.TaskRevision || wait.WaitSequence != value.Action.WaitSequence ||
 			!monitorWaitAllowsEvent(wait, value.Action.EventType) {
-			return 0, domain.NewError(domain.CodeConflict, "monitor external wait target is no longer current")
+			reader, ok := service.tasks.(monitorStepWaitTargetReader)
+			if !ok {
+				return 0, domain.NewError(domain.CodeConflict, "monitor external wait target is no longer current")
+			}
+			current, err := reader.ValidateMonitorStepWaitTarget(ctx, ownerID, value.ConversationID, value.Action)
+			if err != nil {
+				return 0, err
+			}
+			if !current {
+				return 0, domain.NewError(domain.CodeConflict, "monitor step wait target is no longer current")
+			}
 		}
 	}
 	return version, nil

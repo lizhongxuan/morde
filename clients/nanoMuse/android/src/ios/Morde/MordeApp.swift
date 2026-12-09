@@ -6018,6 +6018,7 @@ struct MordeTask: Decodable, Identifiable {
     let plan_event_sequence: Int64?
     let current_revision: Int64?; let desired_revision: Int64?; let current_revision_started: Bool?
     let result: String?; let result_message_pending: Bool?; let result_message_published: Bool?
+    let conversation_delivery_blocked_reason: String?
     let outcome: MordeTaskOutcomeProjection?
     let current_step: String?; let waiting_reason: String?; let stop_request: StopRequest?
     let external_wait: ExternalWait?
@@ -6031,6 +6032,10 @@ struct MordeTask: Decodable, Identifiable {
     let requirement_rebase_review: RequirementRebaseReview?
     let steps: [Step]?; let agents: [MordeTaskAgentExecution]?; let artifacts: [Artifact]?; let updated_at: String
     let assistant_message: MordeClientMessage?
+
+    var isConversationDeliveryBlocked: Bool {
+        MordeTaskPrivacyFence.isBlocked(conversation_delivery_blocked_reason)
+    }
 
     func actionablePersonalClarification(actorID: String?, conversationID: String?) -> Clarification? {
         guard let actorID, let conversationID, initiator_id == actorID, conversation_id == conversationID,
@@ -6072,12 +6077,20 @@ struct MordeTask: Decodable, Identifiable {
     }
 
     var statusLabel: String {
+        if isConversationDeliveryBlocked { return AppLocalized("Task result delivery interrupted") }
         if let currentExternalWait {
             return MordeTaskExternalWaitPresentation.statusLabel(for: currentExternalWait)
         }
         if isWaitingForRevisionStart { return AppLocalized("Waiting to start") }
+        let safeAttentionReason: String? = {
+            guard let attention, attention.kind == "needs_user_action", attention.action == nil,
+                  let event_sequence, attention.event_sequence == event_sequence,
+                  let current_revision, let desired_revision, current_revision == desired_revision else { return nil }
+            return attention.reason
+        }()
         let key = MordeTaskStatusPresentation.localizationKey(
-            status: status, waitingReason: waiting_reason, stopRequestStatus: stop_request?.status)
+            status: status, waitingReason: waiting_reason, stopRequestStatus: stop_request?.status,
+            attentionReason: safeAttentionReason)
         return NSLocalizedString(key, comment: "Task status shown in the conversation")
     }
 }
@@ -8172,6 +8185,7 @@ private struct MordeSettingsVaultMutation: Decodable {
     @Published var loadingEarlierMessages = false
     @Published var messageHistoryError: String?
     @Published var tasks: [MordeTask] = []
+    @Published private(set) var taskPrivacyFence = MordeTaskPrivacyFence()
     @Published private(set) var taskAccessFence = MordeTaskAccessFence()
     @Published private(set) var taskContentInvalidations: [String: UUID] = [:]
     private enum TaskContentAccessCheck {
@@ -8822,6 +8836,8 @@ private struct MordeSettingsVaultMutation: Decodable {
               requiredSequence.map({ (value.event_sequence ?? -1) >= $0 }) ?? true else {
             throw URLError(.cannotParseResponse)
         }
+        if taskConversationDeliveryBlocked(value) && !value.isConversationDeliveryBlocked { throw CancellationError() }
+        observeTaskPrivacy(value)
         taskPageDetails[id] = value
         taskAccessFence.confirm([id], requestToken: accessToken)
         return value
@@ -9190,7 +9206,51 @@ private struct MordeSettingsVaultMutation: Decodable {
         resourceStates = updated
     }
 
+    func taskConversationDeliveryBlocked(_ task: MordeTask) -> Bool {
+        guard let scope = currentDataScope else { return task.isConversationDeliveryBlocked }
+        return task.isConversationDeliveryBlocked || taskPrivacyFence.contains(taskID: task.id, scope: scope.storageKey)
+    }
+
+    private func observeTaskPrivacy(_ task: MordeTask) {
+        guard let scope = currentDataScope, task.isConversationDeliveryBlocked,
+              taskPrivacyFence.observe(taskID: task.id, reason: task.conversation_delivery_blocked_reason,
+                                       scope: scope.storageKey) else { return }
+        taskContentInvalidations[task.id] = UUID()
+        taskDetailLoadGenerations.removeValue(forKey: task.id)
+        taskStepDetailLoadGenerations = taskStepDetailLoadGenerations.filter { !$0.key.hasPrefix("\(task.id):") }
+        taskActivityLoadGenerations = taskActivityLoadGenerations.filter { !$0.key.hasPrefix("\(task.id):") }
+        taskActivityContentLoadGenerations = taskActivityContentLoadGenerations.filter { !$0.key.hasPrefix("\(task.id):") }
+        taskFileFetchLoadGenerations.removeValue(forKey: task.id)
+        taskFileFetches.removeValue(forKey: task.id)
+        taskTimelineEvents.removeValue(forKey: task.id)
+        taskPageDetails[task.id] = task
+        if currentTask?.id == task.id { currentTask = task }
+        if projectConversationTask?.id == task.id { projectConversationTask = task }
+        if let index = conversationTasks.firstIndex(where: { $0.id == task.id }) { conversationTasks[index] = task }
+        else if currentConversation == task.conversation_id { conversationTasks.append(task) }
+        if let index = projectConversationTasks.firstIndex(where: { $0.id == task.id }) { projectConversationTasks[index] = task }
+        else if selectedProjectConversationID == task.conversation_id { projectConversationTasks.append(task) }
+        if let index = tasks.firstIndex(where: { $0.id == task.id }) { tasks[index] = task }
+        if currentConversation == task.conversation_id {
+            conversationMessagesRefreshGeneration = UUID()
+            messageLoadMoreGeneration = UUID()
+            messageHistoryCursorState.reset()
+            messageNextCursor = nil
+            messages.removeAll { $0.conversation_id == task.conversation_id && $0.local_send_status == nil }
+        }
+        if selectedProjectConversationID == task.conversation_id {
+            projectConversationMessagesGeneration = UUID()
+            earlierProjectMessagesRequest = UUID()
+            projectMessageHistory.reset()
+            projectConversationMessages.removeAll { $0.conversation_id == task.conversation_id && $0.local_send_status == nil }
+            projectAssistantSnapshots.removeAll { $0.conversation_id == task.conversation_id }
+        }
+    }
+
     private func messagesIncludingAssistantSnapshot(_ task: MordeTask, in messages: [MordeClientMessage]) -> [MordeClientMessage] {
+        if taskConversationDeliveryBlocked(task) {
+            return MordeTaskPrivacyFence.visibleMessages(messages, blockedTaskIDs: [task.id])
+        }
         let assistantSnapshot = MordeTaskSnapshotMessageMerge.reconcilingStreamingSnapshot(
             task.assistant_message, taskStatus: task.status)
         let retained = messages.filter {
@@ -9205,6 +9265,19 @@ private struct MordeSettingsVaultMutation: Decodable {
         }
         return MordeTaskSnapshotMessageMerge.merge(retained, snapshot: assistantSnapshot,
                                                    taskID: task.id, conversationID: task.conversation_id)
+    }
+
+    private func refreshVisibleTerminalTaskPrivacy(_ messages: [MordeClientMessage], conversationID: String,
+                                                   scope: MordeClientDataScope) async {
+        let ids = Set(messages.flatMap { message in
+            [message.task_id, message.related_task_id].compactMap { $0 } + (message.sources ?? []).map(\.task_id)
+        })
+        for id in ids {
+            guard !Task.isCancelled, scope == currentDataScope else { return }
+            guard let previous = taskPageDetails[id], previous.conversation_id == conversationID,
+                  ["completed", "failed", "cancelled"].contains(previous.status) else { continue }
+            _ = try? await task(id: id, minimumEventSequence: previous.event_sequence)
+        }
     }
 
     private func applyCurrentTaskAssistantSnapshot(_ task: MordeTask) {
@@ -9794,8 +9867,9 @@ private struct MordeSettingsVaultMutation: Decodable {
                                attachment_ids: $0.attachments.compactMap(\.attachmentID), created_at: $0.createdAt,
                                client_message_id: $0.id, local_send_status: $0.state.rawValue)
         }
+        let safeMessages = MordeTaskPrivacyFence.visibleMessages(messages, blockedTaskIDs: taskPrivacyFence.blockedIDs(scope: scope.storageKey))
         let visible = MordeConversationVariantPresentation.visibleMessages(
-            orderedConversationMessages(messages),
+            orderedConversationMessages(safeMessages),
             selectedVersions: selectedVariantVersions(scope: scope, projectID: nil, conversationID: conversationID))
         return visible + pending
     }
@@ -9812,9 +9886,11 @@ private struct MordeSettingsVaultMutation: Decodable {
             return projectConversationMessages
         }
         let originals = Dictionary(uniqueKeysWithValues: projectConversationMessages.map { ($0.id, $0) })
-        var combined = projectConversationMessages.map(\.clientMessage)
+        let blocked = taskPrivacyFence.blockedIDs(scope: scope.storageKey)
+        var combined = MordeTaskPrivacyFence.visibleMessages(projectConversationMessages.map(\.clientMessage), blockedTaskIDs: blocked)
         for snapshot in projectAssistantSnapshots where snapshot.conversation_id == conversationID {
             guard let taskID = snapshot.task_id else { continue }
+            guard !blocked.contains(taskID) else { continue }
             combined = MordeTaskSnapshotMessageMerge.merge(combined, snapshot: snapshot,
                                                            taskID: taskID, conversationID: conversationID)
         }
@@ -9829,7 +9905,7 @@ private struct MordeSettingsVaultMutation: Decodable {
                 client_message_id: message.client_message_id, routing_status: message.routing_status,
                 routing_failure_reason: message.routing_failure_reason,
                 duplicate_of_message_id: message.duplicate_of_message_id, related_task_id: message.related_task_id,
-                attachment_ids: original?.attachment_ids,
+                attachment_ids: message.attachment_ids,
                 output_status: message.displayStatus, output_task_revision: message.displayTaskRevision,
                 output_result_event_sequence: message.displayResultEventSequence,
                 local_send_status: message.local_send_status, sources: message.sources,
@@ -12849,6 +12925,7 @@ private struct MordeSettingsVaultMutation: Decodable {
             guard let next = page.next_cursor else {
                 var snapshots: [MordeTask] = []
                 for summary in summaries {
+                    observeTaskPrivacy(summary)
                     let snapshot: MordeTask
                     do {
                         snapshot = try await call("/api/tasks/\(summary.id)")
@@ -12868,6 +12945,10 @@ private struct MordeSettingsVaultMutation: Decodable {
                           snapshotSequence >= max(summarySequence, taskPageDetails[summary.id]?.event_sequence ?? 0) else {
                         throw URLError(.cannotParseResponse)
                     }
+                    if taskConversationDeliveryBlocked(snapshot) && !snapshot.isConversationDeliveryBlocked {
+                        throw CancellationError()
+                    }
+                    observeTaskPrivacy(snapshot)
                     snapshots.append(snapshot)
                 }
                 guard taskAccessFence.token == accessToken else { throw CancellationError() }
@@ -12887,13 +12968,15 @@ private struct MordeSettingsVaultMutation: Decodable {
                                                conversationID: String, scope: MordeClientDataScope) async -> [MordeTask] {
         var result = tasks
         let existing = Set(tasks.map(\.id))
-        for old in previous where old.result_message_pending == true && !existing.contains(old.id) {
+        for old in previous where (old.result_message_pending == true || taskConversationDeliveryBlocked(old)) && !existing.contains(old.id) {
             do {
                 let snapshot: MordeTask = try await call("/api/tasks/\(old.id)")
                 guard scope == currentDataScope, snapshot.id == old.id, snapshot.conversation_id == conversationID,
                       (snapshot.event_sequence ?? -1) >= max(old.event_sequence ?? -1,
                                                                taskPageDetails[old.id]?.event_sequence ?? -1) else { continue }
-                if snapshot.result_message_pending == true || snapshot.result_message_published == true { result.append(snapshot) }
+                if taskConversationDeliveryBlocked(snapshot) && !snapshot.isConversationDeliveryBlocked { continue }
+                observeTaskPrivacy(snapshot)
+                if snapshot.isConversationDeliveryBlocked || snapshot.result_message_pending == true || snapshot.result_message_published == true { result.append(snapshot) }
             } catch {
                 let failure = error as NSError
                 if scope == currentDataScope && failure.domain == "Morde" && [403, 404].contains(failure.code) {
@@ -13313,6 +13396,10 @@ private struct MordeSettingsVaultMutation: Decodable {
             $0.conversation_id == conversationID && $0.task_id.map(activeIDs.contains) == true
         }
         for task in tasks where task.conversation_id == conversationID {
+            if taskConversationDeliveryBlocked(task) {
+                snapshots = MordeTaskPrivacyFence.visibleMessages(snapshots, blockedTaskIDs: [task.id])
+                continue
+            }
             let assistantSnapshot = MordeTaskSnapshotMessageMerge.reconcilingStreamingSnapshot(
                 task.assistant_message, taskStatus: task.status)
             snapshots.removeAll {
@@ -13341,6 +13428,8 @@ private struct MordeSettingsVaultMutation: Decodable {
             try? await Task.sleep(nanoseconds: delay)
             if Task.isCancelled { return }
             await loadProjectConversationMessages(projectID: projectID, conversationID: conversationID)
+            await refreshVisibleTerminalTaskPrivacy(projectConversationMessages.map(\.clientMessage) + projectAssistantSnapshots,
+                                                    conversationID: conversationID, scope: scope)
         }
     }
 
@@ -15308,7 +15397,10 @@ private struct MordeSettingsVaultMutation: Decodable {
             await loadResource(.tasks, generation: generation, fetch: {
                 let page: MordePage<MordeTask> = try await self.call("/api/tasks?limit=100")
                 return page.items
-            }, apply: { self.tasks = $0 }, clear: { self.tasks = [] })
+            }, apply: { values in
+                for task in values { self.observeTaskPrivacy(task) }
+                self.tasks = values.filter { !self.taskConversationDeliveryBlocked($0) || $0.isConversationDeliveryBlocked }
+            }, clear: { self.tasks = [] })
             var notificationsCursor: String?
             await loadResource(.notifications, generation: generation, fetch: {
                 let page: MordePage<MordeNotification> = try await self.call("/api/notifications?limit=100")
@@ -16298,6 +16390,8 @@ private struct MordeSettingsVaultMutation: Decodable {
 
     @discardableResult private func upsertConversationTask(_ task: MordeTask) -> Bool {
         guard task.conversation_id == currentConversation else { return false }
+        if taskConversationDeliveryBlocked(task) && !task.isConversationDeliveryBlocked { return false }
+        observeTaskPrivacy(task)
         if let index = conversationTasks.firstIndex(where: { $0.id == task.id }) {
             guard (task.event_sequence ?? -1) >= (conversationTasks[index].event_sequence ?? -1) else { return false }
             conversationTasks[index] = task
@@ -16395,6 +16489,7 @@ private struct MordeSettingsVaultMutation: Decodable {
             } catch {
                 // Task status is optional for reading conversation messages.
             }
+            await refreshVisibleTerminalTaskPrivacy(messages, conversationID: conversationID, scope: scope)
             let delay: UInt64 = conversationTasks.contains(where: {
                 $0.result_message_pending == true || $0.result_message_published == true
             })
@@ -21566,7 +21661,7 @@ private struct MordeRoot: View {
                             }
                         }
                         ForEach(client.conversationTasks.filter { $0.conversation_id == client.currentConversation }) { task in
-                            if let scopeKey = client.taskPageScopeKey,
+                            if !client.taskConversationDeliveryBlocked(task), let scopeKey = client.taskPageScopeKey,
                                let request = task.actionablePersonalClarification(
                                 actorID: client.user?.id, conversationID: client.currentConversation) {
                                 MordeChatClarificationCard(task: task, request: request, busy: client.busy,
@@ -21816,21 +21911,27 @@ private struct MordeRoot: View {
     }
 
     private func conversationTaskCard(_ task: MordeTask) -> some View {
-        let showDetailedReason = task.status == "waiting_user" &&
+        let blocked = client.taskConversationDeliveryBlocked(task)
+        let showDetailedReason = !blocked && task.status == "waiting_user" &&
             ["model_context_limit", "computer_target_changed", "workspace_target_changed", "project_recovery_unavailable"].contains(task.waiting_reason ?? "")
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label(AppLocalized("Task"), systemImage: "checklist")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(showDetailedReason ? AppLocalized("Waiting for you") : task.statusLabel)
+                Text(blocked ? AppLocalized("Task result delivery interrupted") : showDetailedReason ? AppLocalized("Waiting for you") : task.statusLabel)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(NanoMuseTones.secondaryText)
             }
-            if showDetailedReason {
+            if blocked {
+                Text(AppLocalized("Task result delivery was interrupted because privacy settings changed. Start a new empty conversation and describe your request again."))
+                    .font(.footnote).foregroundStyle(NanoMuseTones.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if showDetailedReason {
                 Text(task.statusLabel).font(.footnote).foregroundStyle(NanoMuseTones.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if !blocked {
             let validationState = MIFTaskValidationPresentation.state(for: task.validation)
             Text(MIFTaskValidationPresentation.label(for: task.validation))
                 .font(.caption.weight(.semibold))
@@ -21845,6 +21946,7 @@ private struct MordeRoot: View {
                 .fixedSize(horizontal: false, vertical: true)
             if let externalWait = task.currentExternalWait {
                 MordeTaskExternalWaitCard(display: externalWait)
+            }
             }
             NavigationLink(value: MordeDesignRoute.task(task.id)) {
                 Label(AppLocalized("Open task details and activity"),
@@ -26129,7 +26231,8 @@ private struct MIFMordeMessageBubble: View {
                         // user messages or 3pt for assistant messages.
                         .padding(.top, isUser ? 2 : 5)
                     }
-                    if isUser, let pending {
+                    if isUser, let pending, message.routing_failure_reason != "partial_reply_interrupted",
+                       message.routing_failure_reason != "privacy_context_reset_required" {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {
                                 Text(verbatim: NSLocalizedString(serviceNeedsUpdate && pending.state == .pending
@@ -27698,9 +27801,14 @@ private struct MordeProjectsRoom: View {
     }
 
     private func projectConversationTaskStatus(_ task: MordeTask) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(task.displayTitle).font(.footnote.weight(.semibold))
-            Text("Task：\(task.statusLabel)").font(.footnote)
+        let blocked = client.taskConversationDeliveryBlocked(task)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(blocked ? AppLocalized("Task result delivery interrupted") : task.displayTitle).font(.footnote.weight(.semibold))
+            Text("Task：\(blocked ? AppLocalized("Task result delivery interrupted") : task.statusLabel)").font(.footnote)
+            if blocked {
+                Text(AppLocalized("Task result delivery was interrupted because privacy settings changed. Start a new empty conversation and describe your request again."))
+                    .font(.footnote).foregroundStyle(NanoMuseTones.warning)
+            } else {
             if let step = task.displayedCurrentStep, !step.isEmpty, step != task.statusLabel {
                 Text(step).font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
             }
@@ -27725,6 +27833,7 @@ private struct MordeProjectsRoom: View {
             } else {
                 Text("仅共享会话创建者可以刷新 Task 状态和处理审批。")
                     .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+            }
             }
         }
     }

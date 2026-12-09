@@ -15,6 +15,7 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/monitor"
+	"morde/server/internal/domain/task"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -84,6 +85,7 @@ func (s *Store) CreateMonitor(ctx context.Context, value monitor.Record, idempot
 	var result monitor.Record
 	var replayed bool
 	err = s.WithTx(ctx, func(tx pgx.Tx) error {
+		var stepWaitTarget bool
 		stored, replay, err := reserveIdempotency(ctx, tx, idempotency, value.ID, "")
 		if err != nil {
 			return err
@@ -106,6 +108,22 @@ func (s *Store) CreateMonitor(ctx context.Context, value monitor.Record, idempot
 		if !conversationExists {
 			return domain.NewError(domain.CodeForbidden, "monitor conversation is unavailable")
 		}
+		if value.Action.Kind == monitor.ActionResume {
+			stepWaitTarget, err = validateMonitorStepWaitTargetInTx(ctx, tx, value.OwnerID, value.ConversationID, value.Action, true)
+			if err != nil {
+				return err
+			}
+			if stepWaitTarget {
+				var authorizationVersion int64
+				if err := tx.QueryRow(ctx, `SELECT auth_version FROM tasks WHERE id=$1 AND owner_id=$2`,
+					value.Action.TaskID, value.OwnerID).Scan(&authorizationVersion); err != nil {
+					return err
+				}
+				if authorizationVersion != value.AuthorizationVersion {
+					return domain.NewError(domain.CodeConflict, "monitor Task authorization changed before binding")
+				}
+			}
+		}
 		result, err = scanMonitor(tx.QueryRow(ctx, `INSERT INTO monitors (
 id,owner_id,conversation_id,status,condition_json,policy_json,action_json,expires_at,
 version,authorization_version,generation,next_check_at,created_at,updated_at)
@@ -121,6 +139,15 @@ RETURNING `+monitorColumns, value.ID, value.OwnerID, value.ConversationID, strin
 (owner_id,source_kind,source_id,authorization_version,enabled) VALUES ($1,'monitor',$2,$3,true)`,
 				value.OwnerID, value.ID, value.Generation); err != nil {
 				return fmt.Errorf("register monitor Task wait authorization: %w", err)
+			}
+			if stepWaitTarget {
+				binding := app.TaskPlanStepWaitSourceBinding{TaskID: value.Action.TaskID, OwnerID: value.OwnerID,
+					TaskRevision: value.Action.TaskRevision, WaitSequence: value.Action.WaitSequence,
+					SourceKind: task.TaskWaitEventSourceMonitor, SourceID: value.ID, SourceAuthorizationVersion: value.Generation,
+					EventType: value.Action.EventType}
+				if err := bindTaskPlanStepWaitSourceInTx(ctx, tx, binding); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -246,6 +273,11 @@ WHERE monitor_id=$1 AND owner_id=$2 AND status='pending' AND generation<>$3
     AND event.owner_id=monitor_action_outbox.owner_id AND event.task_id=monitor_action_outbox.target_task_id
     AND event.task_revision=monitor_action_outbox.target_task_revision AND event.wait_seq=monitor_action_outbox.target_wait_sequence
     AND event.event_type=monitor_action_outbox.target_event_type AND event.source_kind='monitor'
+    AND event.source_id=monitor_action_outbox.monitor_id AND event.source_authorization_version=monitor_action_outbox.generation)
+  AND NOT EXISTS (SELECT 1 FROM task_plan_step_wait_events event WHERE event.event_id=monitor_action_outbox.id
+    AND event.owner_id=monitor_action_outbox.owner_id AND event.task_id=monitor_action_outbox.target_task_id
+    AND event.task_revision=monitor_action_outbox.target_task_revision AND event.wait_seq=monitor_action_outbox.target_wait_sequence
+    AND event.event_type=monitor_action_outbox.target_event_type AND event.source_kind='monitor'
     AND event.source_id=monitor_action_outbox.monitor_id AND event.source_authorization_version=monitor_action_outbox.generation)`,
 			id, ownerID, updated.Generation); err != nil {
 			return fmt.Errorf("cancel stale monitor actions after control: %w", err)
@@ -271,6 +303,10 @@ func (s *Store) ClaimDueMonitors(ctx context.Context, limit int32, workerID stri
      (status='satisfied' AND EXISTS (SELECT 1 FROM monitor_action_outbox pending
        WHERE pending.monitor_id=monitors.id AND pending.owner_id=monitors.owner_id AND pending.status='pending')))
    AND expires_at<=clock_timestamp()
+   AND NOT EXISTS (SELECT 1 FROM task_plan_step_wait_events event JOIN task_plan_step_waits wait
+     ON wait.task_id=event.task_id AND wait.task_revision=event.task_revision AND wait.wait_seq=event.wait_seq
+     WHERE event.owner_id=monitors.owner_id AND event.source_kind='monitor' AND event.source_id=monitors.id
+       AND event.source_authorization_version=monitors.generation AND wait.state IN ('prepared','active','ready'))
    AND version<9223372036854775807 AND generation<9223372036854775807
  RETURNING id,owner_id,generation
 )
@@ -283,6 +319,11 @@ last_error_code='monitor_expired',claim_owner=NULL,claim_expires_at=NULL
 FROM monitors current WHERE current.id=outbox.monitor_id AND current.owner_id=outbox.owner_id
   AND outbox.status='pending' AND (current.status='expired' OR current.generation<>outbox.generation)
   AND NOT EXISTS (SELECT 1 FROM task_external_wait_events event WHERE event.event_id=outbox.id
+    AND event.owner_id=outbox.owner_id AND event.task_id=outbox.target_task_id
+    AND event.task_revision=outbox.target_task_revision AND event.wait_seq=outbox.target_wait_sequence
+    AND event.event_type=outbox.target_event_type AND event.source_kind='monitor'
+    AND event.source_id=outbox.monitor_id AND event.source_authorization_version=outbox.generation)
+  AND NOT EXISTS (SELECT 1 FROM task_plan_step_wait_events event WHERE event.event_id=outbox.id
     AND event.owner_id=outbox.owner_id AND event.task_id=outbox.target_task_id
     AND event.task_revision=outbox.target_task_revision AND event.wait_seq=outbox.target_wait_sequence
     AND event.event_type=outbox.target_event_type AND event.source_kind='monitor'
@@ -484,6 +525,15 @@ func (s *Store) HasAcceptedMonitorWaitEvent(ctx context.Context, claim app.Monit
    AND event.wait_seq=action.target_wait_sequence AND event.event_type=action.target_event_type
    AND event.source_kind='monitor' AND event.source_id=action.monitor_id
    AND event.source_authorization_version=action.generation
+) OR EXISTS (
+ SELECT 1 FROM monitor_action_outbox action
+ JOIN task_plan_step_wait_events event ON event.event_id=action.id
+ WHERE action.id=$1 AND action.owner_id=$2 AND action.monitor_id=$3
+   AND action.action_kind='resume_wait' AND event.owner_id=action.owner_id
+   AND event.task_id=action.target_task_id AND event.task_revision=action.target_task_revision
+   AND event.wait_seq=action.target_wait_sequence AND event.event_type=action.target_event_type
+   AND event.source_kind='monitor' AND event.source_id=action.monitor_id
+   AND event.source_authorization_version=action.generation
 )`, claim.ID, claim.OwnerID, claim.MonitorID).Scan(&accepted)
 	if err != nil {
 		return false, fmt.Errorf("check stable monitor wait event receipt: %w", err)
@@ -556,10 +606,21 @@ func (s *Store) CompleteMonitorAction(ctx context.Context, claim app.MonitorActi
 			return err
 		}
 		if current.Policy.Mode == monitor.ModeOnce && current.Generation == claim.Generation && current.Status == monitor.StatusSatisfied {
-			if _, err := tx.Exec(ctx, `UPDATE task_wait_event_sources SET enabled=false,updated_at=clock_timestamp()
+			var stepEvent bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_plan_step_wait_events event
+WHERE event.event_id=$1 AND event.owner_id=$2 AND event.task_id=$3 AND event.task_revision=$4 AND event.wait_seq=$5
+ AND event.source_kind='monitor' AND event.source_id=$6 AND event.source_authorization_version=$7 AND event.event_type=$8)`,
+				claim.ID, claim.OwnerID, claim.TaskID, claim.TaskRevision, claim.WaitSequence, claim.MonitorID, claim.Generation, claim.EventType).Scan(&stepEvent); err != nil {
+				return err
+			}
+			// Step waits still need to consume the already authorized event. A
+			// later explicit revoke changes the source version or Task authority.
+			if !stepEvent {
+				if _, err := tx.Exec(ctx, `UPDATE task_wait_event_sources SET enabled=false,updated_at=clock_timestamp()
 WHERE owner_id=$1 AND source_kind='monitor' AND source_id=$2 AND authorization_version=$3`,
-				claim.OwnerID, claim.MonitorID, claim.Generation); err != nil {
-				return fmt.Errorf("disable completed one-time monitor Task wait grant: %w", err)
+					claim.OwnerID, claim.MonitorID, claim.Generation); err != nil {
+					return fmt.Errorf("disable completed one-time monitor Task wait grant: %w", err)
+				}
 			}
 		}
 		return nil
@@ -588,6 +649,12 @@ FROM monitor_action_outbox WHERE id=$1 AND owner_id=$2 AND monitor_id=$3 FOR UPD
 		var accepted bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (
  SELECT 1 FROM task_external_wait_events event JOIN monitor_action_outbox action ON action.id=$1
+ WHERE event.event_id=action.id AND event.owner_id=action.owner_id AND event.task_id=action.target_task_id
+   AND event.task_revision=action.target_task_revision AND event.wait_seq=action.target_wait_sequence
+   AND event.event_type=action.target_event_type AND event.source_kind='monitor'
+   AND event.source_id=action.monitor_id AND event.source_authorization_version=action.generation
+) OR EXISTS (
+ SELECT 1 FROM task_plan_step_wait_events event JOIN monitor_action_outbox action ON action.id=$1
  WHERE event.event_id=action.id AND event.owner_id=action.owner_id AND event.task_id=action.target_task_id
    AND event.task_revision=action.target_task_revision AND event.wait_seq=action.target_wait_sequence
    AND event.event_type=action.target_event_type AND event.source_kind='monitor'

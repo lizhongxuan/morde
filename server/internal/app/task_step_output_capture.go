@@ -442,6 +442,9 @@ func (s *TaskService) GetStepOutputCapturePage(ctx context.Context, principal id
 	if err != nil {
 		return TaskStepOutputCapturePage{}, err
 	}
+	if details.ConversationDeliveryBlockedReason != "" {
+		return TaskStepOutputCapturePage{}, TaskConversationContentUnavailable()
+	}
 	current := details.Task
 	if current.ID != taskID || current.OwnerID == "" || current.Authorization.Version < 1 || current.CurrentRevision == nil ||
 		current.DesiredRevision == nil || *current.CurrentRevision != *current.DesiredRevision || current.WorkspaceID == "" ||

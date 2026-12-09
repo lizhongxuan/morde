@@ -62,7 +62,7 @@ type RoutingFailureReason string
 
 func (r RoutingFailureReason) Valid() bool {
 	switch r {
-	case "model_unavailable", "runtime_unavailable", "routing_context_unavailable", "routing_action_unavailable", "message_too_long":
+	case "model_unavailable", "runtime_unavailable", "routing_context_unavailable", "routing_action_unavailable", "message_too_long", "partial_reply_interrupted", "privacy_context_reset_required":
 		return true
 	default:
 		return false

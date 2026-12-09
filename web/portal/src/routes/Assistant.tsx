@@ -17,7 +17,7 @@ import type { MessageVariantOutboxEntry } from '../app/use-message-variant-outbo
 import { buildMessageVariantTimeline, createMessageVariant, messageVariantActionLabel } from '../app/message-variants';
 import type { VersionableMessage } from '../app/message-variants';
 import { clearProcessingRetryKey, processingRetryKey, retryEligibilityNeedsRefresh } from '../app/message-processing-retry';
-import { routingFailureText, userVisibleRoutingStatusText } from '../app/message-status';
+import { routingFailureText, taskConversationPrivacyBlocked, taskConversationPrivacyBlockedText, userVisibleRoutingStatusText } from '../app/message-status';
 import { maxMessageBytes, needsMessageUpload, uploadMessage } from '../app/message-upload';
 import { conversationTitleFromText, firstOutboxConversationMessage, messageOutbox, outboxReceiptRequest } from '../app/message-outbox';
 import type { PendingConversationMessage, PendingMessageAttachment } from '../app/message-outbox';
@@ -61,6 +61,7 @@ type AssistantTaskAttention = {
 };
 type AssistantTaskStatusInput = {
   status: string;
+  conversation_delivery_blocked_reason?: string | null;
   event_sequence?: number;
   current_step?: string | null;
   current_revision?: number | null;
@@ -342,6 +343,8 @@ function retryEligibilityReasonText(reason: string): string {
     case 'result_review_not_retryable': return '这条结果复核不支持从原消息重试。';
     case 'result_review_outcome_unknown': return '结果复核调用状态仍未知；核对完成前不会重试。';
     case 'retry_limit_reached': return '这条消息已达到重试次数上限。';
+    case 'partial_reply_interrupted': return '回复已中断，请新建空白会话并重新描述你的请求。';
+    case 'privacy_context_reset_required': return '当前会话无法继续，请新建空白会话并重新描述你的请求。';
     default: return '服务端暂时无法确认这条消息是否可以重试；原消息仍已保留。';
   }
 }
@@ -358,6 +361,7 @@ function routingFailureNextStep(message: RoutingFailureMessage, actorMatches: bo
     data?: { retry_eligible: boolean; retry_reason: string; retry_warning?: string };
   }): string {
   if (message.routing_failure_reason === 'message_too_long') return '原文已保留；请缩短后重新发送，不能重试这条原文。';
+  if (message.routing_failure_reason === 'partial_reply_interrupted' || message.routing_failure_reason === 'privacy_context_reset_required') return '';
   if (!actorMatches) return '只有发送这条消息的账号可以重新处理。';
   if (capability === 'unknown') return '服务身份或消息处理能力尚未确认；请检查服务状态后再试。';
   if (capability === 'unsupported') return '当前服务未开放安全重试；消息已保留，请稍后检查服务功能。';
@@ -511,6 +515,18 @@ function taskAttentionPresentation(task: AssistantTaskStatusInput, actorID?: str
     if (sequenceMatches) {
       switch (attention.kind) {
         case 'needs_user_action':
+          if (attention.action === null && ['queued', 'running', 'waiting_user', 'paused'].includes(task.status) &&
+              Number.isSafeInteger(task.current_revision) && task.current_revision === task.desired_revision) {
+            if (attention.reason === 'step_wait_source_changed') {
+              return { kind: attention.kind, label: '等待来源需要处理', detail: '等待来源的权限或配置发生变化，请在对话中确认是否重新授权或更换来源。', action: null };
+            }
+            if (attention.reason === 'step_wait_authorization_changed') {
+              return { kind: attention.kind, label: '任务授权需要处理', detail: '任务原有授权已不可用，请在对话中重新确认后续处理方式。', action: null };
+            }
+            if (attention.reason === 'step_wait_deadline_reached') {
+              return { kind: attention.kind, label: '等待期限已到', detail: '步骤等待已到约定期限，请在对话中确认下一步。', action: null };
+            }
+          }
           if (attention.action && taskAttentionActionIsAvailableForCurrentUser(task, attention.action, actorID)) {
             return { kind: attention.kind, label: attention.action === 'approve' ? '请确认操作' : '请补充信息', detail: attention.action === 'approve'
               ? '你确认后，我再继续这项操作。' : '回答对话里的问题后，我会继续。', action: attention.action };
@@ -1088,7 +1104,7 @@ function isResourceNoLongerAccessible(error: unknown): boolean {
 
 const taskEventTypes = [
   'task.status', 'task.step', 'task.operation', 'task.message', 'task.batch_item',
-  'task.artifact', 'task.waiting_user', 'task.response', 'task.result', 'task.plan', 'task.priority', 'task.snapshot_required',
+  'task.artifact', 'task.waiting_user', 'task.wait', 'task.response', 'task.result', 'task.plan', 'task.priority', 'task.snapshot_required',
 ] as const;
 
 function stepTitle(step: Task['steps'][number]): string {
@@ -1824,7 +1840,8 @@ function taskAgentCurrentActivity(agent: TaskAgent): string | null {
 function latestTaskSnapshot(previous: unknown, next: unknown): unknown {
   const oldTask = previous as Task | undefined;
   const newTask = next as Task;
-  return oldTask && oldTask.id === newTask.id && oldTask.event_sequence > newTask.event_sequence ? oldTask : newTask;
+  return oldTask && oldTask.id === newTask.id && (oldTask.event_sequence > newTask.event_sequence ||
+    (taskConversationPrivacyBlocked(oldTask) && !taskConversationPrivacyBlocked(newTask))) ? oldTask : newTask;
 }
 
 // These summaries indicate fields withheld by the service. They contain no tool input or result.
@@ -2213,7 +2230,7 @@ function TaskReplySources({ task, message, afterSequence }: {
 }) {
   const outcome = task.outcome;
   const evidence = task.validation_detail;
-  if (!outcome || task.conversation_id !== message.conversation_id || taskHasPendingRevision(task) ||
+  if (taskConversationPrivacyBlocked(task) || !outcome || task.conversation_id !== message.conversation_id || taskHasPendingRevision(task) ||
       task.current_revision !== task.desired_revision || outcome.version !== 1 || outcome.state !== 'published' ||
       outcome.task_revision !== task.current_revision || outcome.message_id !== message.id ||
       (message.snapshotStatus !== undefined && message.snapshotStatus !== 'completed') ||
@@ -2232,7 +2249,7 @@ function taskReplyHasCurrentOutcome(task: Task, message: AssistantDisplayMessage
   const revision = task.current_revision;
   const sources = message.sources ?? [];
   return Boolean(
-    ownerID && task.owner_id === ownerID && task.conversation_id === message.conversation_id &&
+    !taskConversationPrivacyBlocked(task) && ownerID && task.owner_id === ownerID && task.conversation_id === message.conversation_id &&
     Number.isSafeInteger(revision) && (revision ?? -1) >= 0 && revision === task.desired_revision &&
     task.outcome?.version === 1 && task.outcome.state === 'published' &&
     task.outcome.task_revision === revision && task.outcome.message_id === message.id &&
@@ -2245,7 +2262,7 @@ function isPublishedFinalTaskResultMessage(task: Task | undefined, message: Assi
   conversationID: string | null | undefined, actorID: string | undefined): task is Task {
   const outcome = task?.outcome;
   const revision = task?.current_revision;
-  return Boolean(task && actorID && conversationID && task.initiator_id === actorID &&
+  return Boolean(task && !taskConversationPrivacyBlocked(task) && actorID && conversationID && task.initiator_id === actorID &&
     task.conversation_id === conversationID && message.conversation_id === conversationID &&
     message.role === 'assistant' && message.delivery_status === 'applied' &&
     message.snapshotStatus !== 'streaming' && message.snapshotStatus !== 'interrupted' &&
@@ -2493,6 +2510,7 @@ function completedTaskPresentation(task: AssistantTaskStatusInput): { label: str
 }
 
 function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): string {
+  if (taskConversationPrivacyBlocked(task)) return '对话交付已中断';
   if (unfixedCandidateAttention(task)) {
     if (task.result_review?.state === 'failed') return '未能回复；交付版本未固定';
     if (task.validation?.state === 'FAIL') return '检查未通过；交付版本未固定';
@@ -2500,7 +2518,7 @@ function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): strin
   const attention = taskAttentionPresentation(task, actorID);
   if (attention) return attention.label;
   switch (task.status) {
-    case 'queued': return '排队中';
+    case 'queued': return task.waiting_reason === 'plan_step_waits' ? '等待步骤条件' : '排队中';
     case 'running': return task.current_revision_started === false ? '启动中' : '执行中';
     case 'waiting_user': return '已中断';
     case 'pausing': return '正在暂停';
@@ -2891,9 +2909,10 @@ function TaskEventStream({ tasks, onState, conversationID, conversationChangesEn
         // Coalesce consecutive task events; don't cancel a snapshot already in flight.
         queueSnapshotRefresh(id, type !== 'task.message');
         const conversationID = tasksByIDRef.current.get(id)?.conversation_id;
-        if (type === 'task.status' || type === 'task.waiting_user') {
+        if (type === 'task.status' || type === 'task.waiting_user' || type === 'task.wait') {
           void client.invalidateQueries({ queryKey: ['assistant-account-tasks'] });
           if (conversationID) void client.invalidateQueries({ queryKey: ['conversation-tasks', conversationID] });
+          if (type === 'task.status' && conversationID) queueConversationMessageRefresh(conversationID, 150, true);
         }
         const revisionStarted = type === 'task.step' && 'payload' in value && value.payload !== null &&
           typeof value.payload === 'object' && 'phase' in value.payload && value.payload.phase === 'started';
@@ -3847,7 +3866,9 @@ export function Assistant() {
       const activeMessages = query.state.data?.pages.flatMap((page) => page.items).filter((item) =>
         item.routing_status === 'pending' || item.routing_status === 'processing' || item.routing_status === 'cancel_requested' || item.routing_status === 'waiting_adjustment' ||
         ['queued', 'running', 'waiting_user'].includes(conversationToolActivity(item)?.status ?? '')) ?? [];
-      if (!activeMessages.length) return false;
+      if (!activeMessages.length) {
+        return query.state.data?.pages.some((page) => page.items.some((item) => item.role === 'assistant')) ? 5_000 : false;
+      }
       const needsPolling = activeMessages.some((item) => {
         const taskID = item.task_id ?? item.related_task_id;
         return !taskID || taskEventFeeds[taskID] !== 'connected';
@@ -3894,7 +3915,9 @@ export function Assistant() {
     || capabilities.isFetching || !capabilities.data?.service_instance_id ? 'unknown'
       : routingRetryCapabilityConfirmed ? 'confirmed' : 'unsupported';
   const routingRetryCandidateMessages = conversationMessageItems.filter((item) =>
-    isUnlinkedRoutingFailure(item) && Boolean(user?.id) && conversationMessageActorID(item) === user?.id);
+    isUnlinkedRoutingFailure(item) && item.routing_failure_reason !== 'partial_reply_interrupted' &&
+      item.routing_failure_reason !== 'privacy_context_reset_required' &&
+      Boolean(user?.id) && conversationMessageActorID(item) === user?.id);
   const routingRetryEligibilityQueries = useQueries({ queries: routingRetryCandidateMessages.map((item) => {
     const actorID = user!.id;
     const serviceInstanceID = capabilities.data?.service_instance_id ?? '';
@@ -3929,6 +3952,7 @@ export function Assistant() {
       const actorID = user?.id;
       const serviceInstanceID = capabilities.data?.service_instance_id;
       if (!target || !isUnlinkedRoutingFailure(target) || target.routing_failure_reason === 'message_too_long'
+        || target.routing_failure_reason === 'partial_reply_interrupted' || target.routing_failure_reason === 'privacy_context_reset_required'
         || !actorID || conversationMessageActorID(target) !== actorID
         || !capabilities.isSuccess || capabilities.isError || capabilities.isFetching || !serviceInstanceID
         || !capabilities.data.supported_features.includes('conversation_auto_routing_v1')) {
@@ -4044,6 +4068,8 @@ export function Assistant() {
   });
   const conversationTaskItems = conversationContentAccessRevoked ? [] : conversationTasks.data?.items ?? [];
   const recentConversationTaskItems = conversationContentAccessRevoked ? [] : recentConversationTasks.data?.items ?? [];
+  const taskPrivacyBlockedIDs = new Set([...(accountTasks.data?.items ?? []), ...(waitingAccountTasks.data?.items ?? []),
+    ...conversationTaskItems, ...recentConversationTaskItems].filter(taskConversationPrivacyBlocked).map((item) => item.id));
   const taskPanelItemsByID = new Map<string, TaskSummary>();
   for (const item of accountTasks.data?.items ?? []) taskPanelItemsByID.set(item.id, item);
   for (const item of waitingAccountTasks.data?.items ?? []) taskPanelItemsByID.set(item.id, item);
@@ -4078,9 +4104,12 @@ export function Assistant() {
     queryKey: ['task', id], queryFn: () => portalApi.task(id),
     enabled: currentConversationTaskIDs.has(id) || taskPanelPreviewTaskIDs.has(id) || taskDetailTaskID === id,
     structuralSharing: latestTaskSnapshot,
-    refetchInterval: (query: { state: { data: Task | undefined; error: unknown } }) => assistantTaskDetailInterval(
-      query.state.data, isResourceNoLongerAccessible(query.state.error), taskEventFeeds[id] === 'connected',
-      conversationID, taskDetailTaskID === id),
+    refetchInterval: (query: { state: { data: Task | undefined; error: unknown } }) => {
+      if (query.state.data && terminalTaskStatuses.has(query.state.data.status) && currentConversationTaskIDs.has(id) &&
+          !isResourceNoLongerAccessible(query.state.error)) return 5_000;
+      return assistantTaskDetailInterval(query.state.data, isResourceNoLongerAccessible(query.state.error),
+        taskEventFeeds[id] === 'connected', conversationID, taskDetailTaskID === id);
+    },
   })) });
   const allTasks = taskQueries.flatMap((query) => query.data && !isResourceNoLongerAccessible(query.error) ? [query.data] : []);
   const tasks = allTasks.filter((task) => task.conversation_id === conversationID);
@@ -4136,7 +4165,43 @@ export function Assistant() {
       }
     }
   }, [capabilities.data?.service_instance_id, messages.data, user?.id]);
-  for (const item of allTasks) taskPanelItemsByID.set(item.id, item);
+  for (const item of allTasks) {
+    if (taskConversationPrivacyBlocked(item)) taskPrivacyBlockedIDs.add(item.id);
+    taskPanelItemsByID.set(item.id, item);
+  }
+  const [privacyTaskEvidence, setPrivacyTaskEvidence] = useState({ scope: '', ids: [] as string[] });
+  const retainedPrivacyIDs = privacyTaskEvidence.scope === messageReadScope ? privacyTaskEvidence.ids : [];
+  for (const id of retainedPrivacyIDs) taskPrivacyBlockedIDs.add(id);
+  const privacyTaskIDs = [...new Set([...retainedPrivacyIDs, ...[...taskPrivacyBlockedIDs].filter((id) =>
+    taskPanelItemsByID.get(id)?.conversation_id === conversationID)])].sort().join(',');
+  if (privacyTaskEvidence.scope !== messageReadScope || privacyTaskEvidence.ids.join(',') !== privacyTaskIDs) {
+    setPrivacyTaskEvidence({ scope: messageReadScope, ids: privacyTaskIDs ? privacyTaskIDs.split(',') : [] });
+  }
+  const privacyMessageGuardKey = privacyTaskIDs ? JSON.stringify([messageReadScope, privacyTaskIDs]) : '';
+  const [privacyMessageCheckedKey, setPrivacyMessageCheckedKey] = useState('');
+  const privacyMessageRefreshPending = Boolean(privacyMessageGuardKey && privacyMessageCheckedKey !== privacyMessageGuardKey);
+  const refetchPrivacyMessages = messages.refetch;
+  useEffect(() => {
+    if (!privacyMessageGuardKey || !conversationID) return;
+    let active = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const queryKey = ['conversation-messages', conversationID] as const;
+    const refresh = () => {
+      void client.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false })
+        .then(() => refetchPrivacyMessages({ cancelRefetch: true }))
+        .then((result) => {
+          if (!active) return;
+          if (result.isSuccess) setPrivacyMessageCheckedKey(privacyMessageGuardKey);
+          else retry = setTimeout(refresh, 5_000);
+        })
+        .catch(() => { if (active) retry = setTimeout(refresh, 5_000); });
+    };
+    refresh();
+    return () => { active = false; if (retry) clearTimeout(retry); };
+  }, [client, conversationID, refetchPrivacyMessages, privacyMessageGuardKey]);
+  const conversationRequiresPrivacyReset = conversationMessageItems.some((item) =>
+    item.routing_failure_reason === 'partial_reply_interrupted' || item.routing_failure_reason === 'privacy_context_reset_required') ||
+    [...taskPanelItemsByID.values()].some((item) => item.conversation_id === conversationID && taskPrivacyBlockedIDs.has(item.id));
   const taskPanelTasks = [...taskPanelItemsByID.values()].sort((left, right) => {
     const leftTask = allTasksByID.get(left.id);
     const rightTask = allTasksByID.get(right.id);
@@ -4164,12 +4229,13 @@ export function Assistant() {
       kind: 'attachment' as const, key: `attachment:${item.id}:${attachmentID}`, attachmentID,
       messageID: item.id, index: index + 1, createdAt: item.created_at,
     }))),
-    ...tasks.flatMap((item) => item.artifacts.filter(hasCompleteVerifiedArtifactProof).map((artifact) => ({ kind: 'artifact' as const,
+    ...tasks.filter((item) => !taskPrivacyBlockedIDs.has(item.id)).flatMap((item) => item.artifacts.filter(hasCompleteVerifiedArtifactProof).map((artifact) => ({ kind: 'artifact' as const,
       key: `artifact:${item.id}:${artifact.id}`, taskID: item.id, taskTitle: item.objective || '未命名任务',
       revisionLabel: taskArtifactRevisionLabel(item, artifact), artifact }))),
   ];
   const localFinalDeliveries: FinalConversationDelivery[] = [];
   const tasksAwaitingConversationReply = tasks.filter((task) => {
+    if (taskPrivacyBlockedIDs.has(task.id)) return false;
     // A newly requested revision owns the next result even while the previous
     // revision is still current on the worker. Its late reply stays in history.
     if (taskHasPendingRevision(task)) return true;
@@ -4568,7 +4634,7 @@ export function Assistant() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localDeliveryScope, localDeliveryObserver, localFinalDeliveryKey, displayMessages]);
 
-  const messageVariantOperationGroups = [...variantTimeline.groups.values()].flatMap((group) => {
+  const messageVariantOperationGroups = (conversationRequiresPrivacyReset ? [] : [...variantTimeline.groups.values()]).flatMap((group) => {
     const groupMessages = [...group.versions.values()].flatMap((version) => version.messages);
     const interruptedMessages = groupMessages.filter((item) => item.role === 'assistant' && item.output_status === 'interrupted');
     const operations = variantOutbox.entries.filter((entry) => entry.operation.input.conversationID === conversationID &&
@@ -4790,6 +4856,10 @@ export function Assistant() {
   const startVariantOperation = async (groupID: string, messageID: string) => {
     const group = variantTimeline.groups.get(groupID);
     const serviceInstanceID = capabilities.data?.service_instance_id;
+    if (conversationRequiresPrivacyReset) {
+      notify('请新建空白会话并重新描述请求。', 'error');
+      return false;
+    }
     if (!group || !user?.id || !serviceInstanceID) {
       notify('账号、服务或消息版本尚未确认，无法执行此操作。', 'error');
       return false;
@@ -5513,6 +5583,10 @@ export function Assistant() {
   const submitConversationFork = async () => {
     const target = conversationForkConfirmation;
     if (!target) return;
+    if (conversationRequiresPrivacyReset) {
+      setConversationForkError('请新建空白会话并重新描述请求。');
+      return;
+    }
     const scope = conversationForkActionScope(target);
     if (conversationForksInFlight.current.has(scope)) return;
     if (user?.id !== target.actorID || capabilities.data?.service_instance_id !== target.serviceInstanceID) {
@@ -6105,6 +6179,7 @@ export function Assistant() {
   };
 
   const taskPanelTitle = (task: TaskSummary) => {
+    if (taskConversationPrivacyBlocked(task)) return '任务结果未投递';
     const title = taskActivityTitle(task.objective, task.display_title);
     if (!['后台任务', '未命名任务'].includes(title)) return title;
     const request = conversationMessageItems.find(message => message.conversation_id === task.conversation_id &&
@@ -6113,6 +6188,9 @@ export function Assistant() {
   };
   const renderTaskWork = (summary: TaskSummary) => {
     const task = allTasksByID.get(summary.id);
+    if (taskPrivacyBlockedIDs.has(summary.id)) {
+      return <p role="status">{taskConversationPrivacyBlockedText}</p>;
+    }
     const taskQuery = taskQueries[taskIDs.indexOf(summary.id)];
     if (!task) return isResourceNoLongerAccessible(taskQuery?.error)
       ? <p className="muted" role="status">任务不可访问或已删除。</p>
@@ -6204,7 +6282,8 @@ export function Assistant() {
             eventConnected={taskEventFeeds[task.id] === 'connected'}
             onOpenRecord={openActivityRecord} renderStep={renderActivityStep} />;
         })}
-        <p className="muted task-work-empty" role="status">{task.status === 'queued' ? '任务已收到，等待开始处理。'
+        <p className="muted task-work-empty" role="status">{task.status === 'queued' ? task.waiting_reason === 'plan_step_waits'
+          ? '任务中的步骤正在等待条件。' : '任务已收到，等待开始处理。'
           : taskActivityIsExecuting(task.status) ? task.current_revision_started === false ? '正在启动，暂时还没有工作记录。'
             : '暂时还没有工作记录，任务状态会在这里更新。' : '暂时没有可展示的工作记录。'}</p>
       </section>
@@ -6213,9 +6292,10 @@ export function Assistant() {
 
   const renderTaskSummary = (summary: TaskSummary) => {
     const task = allTasksByID.get(summary.id);
-    const title = taskPanelTitle(task ?? summary);
+    const blocked = taskPrivacyBlockedIDs.has(summary.id);
+    const title = blocked ? '任务结果未投递' : taskPanelTitle(task ?? summary);
     const current = task ?? summary;
-    const statusText = taskStatusText(current, user?.id);
+    const statusText = blocked ? '对话交付已中断' : taskStatusText(current, user?.id);
     const updatedAt = current.updated_at;
     return <article className="task-activity-card" data-task-id={summary.id} key={summary.id}>
       <button ref={(button) => { if (button) taskCardButtons.current.set(summary.id, button); else taskCardButtons.current.delete(summary.id); }}
@@ -6227,7 +6307,8 @@ export function Assistant() {
           setTaskDetailActivityRecord(null);
           setTaskDetailTaskID(summary.id);
         }}>
-        <TaskRunIndicator status={current.status} hint={statusText} />
+        {blocked ? <span className="task-run-indicator is-stopped" role="img" aria-label={statusText}><MordeIcon name="info" /></span>
+          : <TaskRunIndicator status={current.status} hint={statusText} />}
         <span className="task-activity-card-copy"><strong>{title}</strong>
           <time dateTime={updatedAt}>{formatDate(updatedAt)}</time></span>
         <span className="task-work-arrow"><MordeIcon name="chevronRight" /></span>
@@ -6561,6 +6642,9 @@ export function Assistant() {
                   const longReplyIsCancelled = message.role === 'user' && messageResponseMode === 'long_form' && messageRoutingStatus === 'cancelled';
                   const cancellingThisLongReply = cancelLongReply.isPending && cancelLongReply.variables?.messageID === message.id;
                   const messageTaskAttentionSource = messageTask ?? taskPanelItemsByID.get(messageTaskID) ?? null;
+                  const blockedTask = taskPrivacyBlockedIDs.has(messageTaskID);
+                  const blockedTaskMessage = message.role === 'assistant' && (privacyMessageRefreshPending || taskPrivacyBlockedIDs.has(messageTaskID) ||
+                    (message.sources ?? []).some((source) => taskPrivacyBlockedIDs.has(source.task_id)));
                   const messageTaskSourceSequence = messageTaskID ? latestUserMessageSequenceByTaskID.get(messageTaskID) ?? -1 : -1;
                   const messageActorID = conversationMessageActorID(message);
                   const acknowledgedByServer = message.role === 'user' && message.agent_acknowledged === true &&
@@ -6568,16 +6652,16 @@ export function Assistant() {
                     Boolean(messageTaskID) && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&
                     acknowledgedUserMessageByTaskID.get(messageTaskID) === message.id &&
                     (!messageTask || messageTask.initiator_id === messageActorID);
-                  const taskAttention = messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
+                  const taskAttention = !blockedTask && messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
                     ? taskAttentionPresentation(messageTaskAttentionSource, user?.id) : null;
-                  const taskExternalWait = messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
+                  const taskExternalWait = !blockedTask && messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
                     ? taskExternalWaitPresentation(messageTaskAttentionSource) : null;
                   const taskHasTerminalReply = Boolean(messageTaskID && !taskHasPendingRevision(messageTask) && displayMessages.some((item) =>
                     isAppliedTaskReplyMessage(item, messageTaskID, message.sequence, messageTask?.assistant_message,
                       messageTask?.current_revision, messageTask?.outcome)));
                   const showTaskAttention = Boolean(message.role === 'user' && messageTaskAttentionSource && taskAttention &&
                     !taskExternalWait &&
-                    taskAttention.kind !== 'needs_user_action' && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&
+                    (taskAttention.kind !== 'needs_user_action' || taskAttention.action === null) && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&
                     (!taskHasTerminalReply || unfixedCandidateAttention(messageTaskAttentionSource) !== null) &&
                     (acknowledgedUserMessageByTaskID.get(messageTaskID) ?? latestUserMessageByTaskID.get(messageTaskID)) === message.id);
                   const showTaskExternalWait = Boolean(message.role === 'user' && messageTaskAttentionSource && taskExternalWait &&
@@ -6619,7 +6703,7 @@ export function Assistant() {
                     ? selectedMessageVariantVersions[forkGroupID] ?? forkGroup?.latestVersion : undefined;
                   const forkVersion = forkGroup?.versions.get(requestedForkVersion ?? -1) ?? forkGroup?.versions.get(1) ??
                     (forkGroup ? [...forkGroup.versions.values()].sort((left, right) => left.version - right.version)[0] : undefined);
-                  const forkableMessage = Boolean(conversationID && user?.id && capabilities.data?.service_instance_id &&
+                  const forkableMessage = Boolean(!blockedTaskMessage && !conversationRequiresPrivacyReset && conversationID && user?.id && capabilities.data?.service_instance_id &&
                     message.conversation_id === conversationID && message.delivery_status === 'applied' &&
                     !isTaskProgressMessage(message) && message.snapshotStatus !== 'streaming' && message.snapshotStatus !== 'interrupted' &&
                     message.output_status !== 'streaming' && message.output_status !== 'interrupted' && forkGroupID &&
@@ -6651,25 +6735,25 @@ export function Assistant() {
                       aria-label={message.role === 'assistant' ? isTaskProgressMessage(message) ? 'Morde 的任务进展' : 'Morde 的回复' : '你的消息'} tabIndex={0}>
                       {message.role === 'assistant' ? <>
                         {isTaskProgressMessage(message) && <span className="chat-message-kind-label">进展</span>}
-                        <ChatMarkdown content={message.content} />
+                        {blockedTaskMessage ? <p role="status">{taskConversationPrivacyBlockedText}</p> : <ChatMarkdown content={message.content} />}
                       </>
                         : <><UserMessageContent content={message.content} attachmentIDs={message.attachment_ids ?? []} />
                           {acknowledgedByServer && <span className="chat-message-agent-acknowledged" role="img" aria-label="已接下后台任务" title="已接下后台任务">👌🏻</span>}
                         </>}
                     </article>
-                    {message.role === 'assistant' && !isTaskProgressMessage(message) && messageTask && <TaskReplySources task={messageTask} message={message}
+                    {message.role === 'assistant' && !blockedTaskMessage && !isTaskProgressMessage(message) && messageTask && <TaskReplySources task={messageTask} message={message}
                       afterSequence={messageTaskSourceSequence} />}
                     {visibleRoutingStatus && <p className="chat-message-status" role="status" aria-live="polite">{visibleRoutingStatus}</p>}
-                    {message.role === 'assistant' && message.task_id && message.delivery_status === 'applied'
+                    {message.role === 'assistant' && !blockedTaskMessage && message.task_id && message.delivery_status === 'applied'
                       && message.output_status === 'completed' && typeof message.output_task_revision === 'number'
                       && Number.isSafeInteger(message.output_task_revision) && typeof message.output_result_event_sequence === 'number'
                       && <PCDeliveryVisibilityObservation taskID={message.task_id} messageID={message.id} taskRevision={message.output_task_revision} />}
-                    {isPublishedFinalTaskResultMessage(messageTask, message, conversationID, user?.id) &&
+                    {!blockedTaskMessage && isPublishedFinalTaskResultMessage(messageTask, message, conversationID, user?.id) &&
                       <PCResultReadVisibilityObservation conversationID={conversationID!} taskID={messageTask.id}
                         taskRevision={messageTask.current_revision!} messageID={message.id} />}
-                    {capabilities.data?.supported_features.includes('conversation_result_confirmations_v1') &&
+                    {!blockedTaskMessage && capabilities.data?.supported_features.includes('conversation_result_confirmations_v1') &&
                       <TaskResultConfirmationActions tasks={allTasks.filter((candidate) =>
-                        isPublishedFinalTaskResultMessage(candidate, message, conversationID, user?.id))} />}
+                        !taskPrivacyBlockedIDs.has(candidate.id) && isPublishedFinalTaskResultMessage(candidate, message, conversationID, user?.id))} />}
                     {showTaskExternalWait && taskExternalWait && <section className="chat-message-task-wait" role="status"
                       aria-label={`任务状态：${taskExternalWait.label}`}>
                       <strong>{taskExternalWait.label}</strong>
@@ -6685,10 +6769,10 @@ export function Assistant() {
                     <div className="chat-message-meta">
                       <time className="chat-message-time" dateTime={message.created_at}
                         aria-label={`${message.role === 'assistant' ? '回复' : '消息'}时间：${formatDate(message.created_at)}`}>{formatDate(message.created_at)}</time>
-                      <button type="button" className="chat-message-copy"
+                      {!blockedTaskMessage && <button type="button" className="chat-message-copy"
                         aria-label={message.role === 'assistant' ? '复制 Morde 回复' : '复制你的消息'}
                         title={message.role === 'assistant' ? '复制回复' : '复制消息'}
-                        onClick={() => void copyConversationMessage(message.content, message.role)}><MordeIcon name="copy" /></button>
+                        onClick={() => void copyConversationMessage(message.content, message.role)}><MordeIcon name="copy" /></button>}
                       {forkTarget && <button type="button" className="chat-message-copy" aria-label="从此处创建分支"
                         title={hasPendingForkRequest ? '上次创建结果待核对；将复用原请求编号。' : `基于消息版本 ${forkTarget.variantVersion} 创建分支；附件和未完成工作不会复制。`}
                         aria-haspopup="dialog" disabled={Boolean(conversationForkInFlightScope)}
@@ -6740,10 +6824,13 @@ export function Assistant() {
                       <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
                       <div className="chat-message-body">
                         <div className="chat-message-processing-status" role="status" aria-live="polite">
-                          <strong className="chat-message-processing-title">刚才没能处理你的消息</strong>
+                          <strong className="chat-message-processing-title">{message.routing_failure_reason === 'partial_reply_interrupted'
+                            ? '回复已中断' : message.routing_failure_reason === 'privacy_context_reset_required' ? '需要新建会话' : '刚才没能处理你的消息'}</strong>
                           <p>{message.routing_failure_reason === 'message_too_long'
                             ? '消息内容或上下文超过当前处理上限，原消息已保留。'
-                            : `${routingFailureText(message.routing_failure_reason)}，原消息已保留。`}</p>
+                            : message.routing_failure_reason === 'partial_reply_interrupted' || message.routing_failure_reason === 'privacy_context_reset_required'
+                              ? routingFailureText(message.routing_failure_reason)
+                              : `${routingFailureText(message.routing_failure_reason)}，原消息已保留。`}</p>
                           {routingFailureNextStepText && <p className="chat-message-processing-hint">{routingFailureNextStepText}</p>}
                           {canRetryRoutingFailure && <button type="button" className="button button-secondary chat-message-processing-retry"
                             aria-label="重新处理这条消息" disabled={retryingRoutingFailure}
@@ -6752,7 +6839,8 @@ export function Assistant() {
                               retryConversationMessageProcessing.mutate({ messageID: message.id });
                             }}><MordeIcon name="refresh" />{retryingRoutingFailure ? '正在重试…' : retryEligibilityQuery?.data.retry_warning
                               ? '核对后重试' : '再试一次'}</button>}
-                          {routingRetryActorMatches && message.routing_failure_reason !== 'message_too_long'
+                          {routingRetryActorMatches && message.routing_failure_reason !== 'message_too_long' && message.routing_failure_reason !== 'partial_reply_interrupted'
+                            && message.routing_failure_reason !== 'privacy_context_reset_required'
                             && ((routingRetryCapabilityState === 'unknown' && !capabilities.isFetching)
                               || (routingRetryCapabilityConfirmed && retryEligibilityQuery?.isError && !retryEligibilityQuery.isFetching))
                             && <button type="button" className="button button-secondary chat-message-processing-retry"
@@ -6763,9 +6851,11 @@ export function Assistant() {
                         </div>
                       </div>
                     </div>}
-                    {message.role === 'user' && latestUserMessageByTaskID.get(messageTaskID) === message.id &&
+                    {message.role === 'user' && blockedTask && latestUserMessageByTaskID.get(messageTaskID) === message.id &&
+                      <div className="chat-message-processing-status" role="status">{taskConversationPrivacyBlockedText}</div>}
+                    {message.role === 'user' && !blockedTask && latestUserMessageByTaskID.get(messageTaskID) === message.id &&
                       renderRequirementChangeDecision(messageTask)}
-                    {message.role === 'user' && messageTaskID && latestUserMessageByTaskID.get(messageTaskID) === message.id &&
+                    {message.role === 'user' && !blockedTask && messageTaskID && latestUserMessageByTaskID.get(messageTaskID) === message.id &&
                       messageTask?.pending_request &&
                       (messageTask.pending_request.status !== 'pending' || canHandleApproval) &&
                       messageTask.conversation_id === conversationID &&
@@ -6781,8 +6871,8 @@ export function Assistant() {
                       </div>}
                   </Fragment>;
                 })}
-                {tasks.filter((task) => !latestUserMessageByTaskID.has(task.id)).map(renderRequirementChangeDecision)}
-                {[...liveClarifications].map(([taskID, task]) => <Fragment key={`clarification:${taskID}`}>
+                {tasks.filter((task) => !taskPrivacyBlockedIDs.has(task.id) && !latestUserMessageByTaskID.has(task.id)).map(renderRequirementChangeDecision)}
+                {[...liveClarifications].filter(([taskID]) => !taskPrivacyBlockedIDs.has(taskID)).map(([taskID, task]) => <Fragment key={`clarification:${taskID}`}>
                   {renderClarificationCard(taskID, task)}
                 </Fragment>)}
               </div>}

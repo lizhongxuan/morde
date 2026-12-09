@@ -69,7 +69,7 @@ func (s *Store) ClaimConversationRoute(ctx context.Context, workerID string, dur
 		err := tx.QueryRow(ctx, `SELECT m.id,m.conversation_id,m.owner_id,m.actor_id,m.role,m.content,
 COALESCE(m.task_id,''),m.model_id,m.sequence,m.delivery_status,m.created_at,
 m.source_kind,r.service_instance_id::text,r.client_message_id,r.request_metadata,r.authorization_snapshot,
-r.execution_version,r.route_attempt,
+r.execution_version,r.main_agent_tools_enabled,r.progress_contract_version,r.route_attempt,
 r.aggregation_started_at,r.aggregation_deadline,r.aggregation_state
 FROM conversation_message_routes r
 JOIN service_identity i ON i.instance_id=r.service_instance_id AND i.singleton=true
@@ -112,7 +112,7 @@ ORDER BY r.created_at,r.message_id FOR UPDATE OF r SKIP LOCKED LIMIT 1`,
 			&claim.Message.ID, &claim.Message.ConversationID, &claim.Message.OwnerID, &claim.Message.ActorID, &role,
 			&claim.Message.Content, &claim.Message.TaskID, &claim.Message.ModelID, &claim.Message.Sequence,
 			&delivery, &claim.Message.CreatedAt, &sourceKind, &claim.ServiceInstanceID, &claim.Message.ClientMessageID, &metadata, &authorization,
-			&claim.ExecutionVersion, &claim.RouteAttempt, &claim.AggregationStartedAt, &claim.AggregationDeadline, &claim.AggregationState)
+			&claim.ExecutionVersion, &claim.MainAgentToolsEnabled, &claim.ProgressContractVersion, &claim.RouteAttempt, &claim.AggregationStartedAt, &claim.AggregationDeadline, &claim.AggregationState)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -124,6 +124,68 @@ ORDER BY r.created_at,r.message_id FOR UPDATE OF r SKIP LOCKED LIMIT 1`,
 		}
 		if err := json.Unmarshal(authorization, &claim.Authorization); err != nil {
 			return fmt.Errorf("decode conversation routing authorization: %w", err)
+		}
+		blocked, err := conversationPrivacyContextBlockedInTx(ctx, tx, claim)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			// Selection already holds the route row. NOWAIT avoids reversing the
+			// normal project/conversation-to-route lock order under contention.
+			if claim.Input.ProjectID != "" {
+				var projectID string
+				if err := tx.QueryRow(ctx, `SELECT id FROM projects WHERE id=$1 FOR SHARE NOWAIT`, claim.Input.ProjectID).Scan(&projectID); err != nil {
+					return fmt.Errorf("lock interrupted conversation project: %w", err)
+				}
+			}
+			var conversationID string
+			if err := tx.QueryRow(ctx, `SELECT id FROM conversations WHERE id=$1 AND owner_id=$2 FOR UPDATE NOWAIT`,
+				claim.Message.ConversationID, claim.Message.OwnerID).Scan(&conversationID); err != nil {
+				return fmt.Errorf("lock interrupted conversation: %w", err)
+			}
+			stageBlocked, err := materializeMainAgentTurnPrivacyRevocationInTx(ctx, tx, claim)
+			if err != nil {
+				return err
+			}
+			failureReason := "privacy_context_reset_required"
+			if stageBlocked {
+				failureReason = "partial_reply_interrupted"
+			}
+			result, err := tx.Exec(ctx, `UPDATE conversation_message_routes SET state='failed',
+failure_reason=$6,lease_owner='',lease_expires_at=NULL,updated_at=clock_timestamp()
+WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3 AND actor_id=$4 AND conversation_id=$5
+ AND (state='pending' OR (state='processing' AND lease_expires_at<=clock_timestamp()))`, claim.ServiceInstanceID,
+				claim.Message.ID, claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID, failureReason)
+			if err != nil || result.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeConflict, "interrupted conversation route changed")
+			}
+			if _, err := tx.Exec(ctx, `UPDATE conversation_main_agent_session_leases SET active_message_id=NULL,
+lease_owner='',lease_expires_at=NULL,updated_at=clock_timestamp() WHERE service_instance_id=$1::uuid
+ AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND active_message_id=$5
+ AND lease_expires_at<=clock_timestamp()`, claim.ServiceInstanceID, claim.Message.OwnerID,
+				claim.Message.ActorID, claim.Message.ConversationID, claim.Message.ID); err != nil {
+				return fmt.Errorf("release interrupted conversation session lease: %w", err)
+			}
+			if claim.Input.ResultReviewID != "" {
+				if _, err := tx.Exec(ctx, `UPDATE conversation_result_batches SET state='failed',updated_at=clock_timestamp()
+WHERE message_id=$1 AND trigger_message_id=$2 AND state='processing'`, claim.Input.ResultReviewID, claim.Message.ID); err != nil {
+					return fmt.Errorf("fail interrupted result review: %w", err)
+				}
+				if _, err := tx.Exec(ctx, `UPDATE conversation_messages SET delivery_status='applied' WHERE id=$1`, claim.Message.ID); err != nil {
+					return fmt.Errorf("close interrupted result review trigger: %w", err)
+				}
+			}
+			if claim.Input.VariantOperationID != "" {
+				if _, err := tx.Exec(ctx, `UPDATE conversation_message_variants SET state='failed',updated_at=clock_timestamp()
+WHERE operation_id=$1 AND actor_id=$2 AND state IN ('accepted','running')`, claim.Input.VariantOperationID, claim.Message.ActorID); err != nil {
+					return fmt.Errorf("fail interrupted conversation variant: %w", err)
+				}
+			}
+			if err := syncConversationDuplicateMessages(ctx, tx, claim.Message.ID); err != nil {
+				return err
+			}
+			return recordAccountObjectChanges(ctx, tx, accountObjectChange{OwnerID: claim.Message.OwnerID,
+				ObjectType: "message", ObjectID: claim.Message.ID, Operation: "upsert", MutationID: claim.Message.ClientMessageID})
 		}
 		leaseSeconds := int64(duration / time.Second)
 		if claim.Input.ResponseMode == app.ConversationResponseLongForm && leaseSeconds < int64((app.ConversationLongReplyTimeout+time.Minute)/time.Second) {
@@ -139,13 +201,18 @@ VALUES ($1::uuid,$2,$3,$4) ON CONFLICT DO NOTHING`, claim.ServiceInstanceID, cla
 			}
 			var activeMessageID string
 			var activeLease bool
-			if err := tx.QueryRow(ctx, `SELECT COALESCE(active_message_id,''),COALESCE(lease_expires_at>clock_timestamp(),false)
+			var sessionGeneration int64
+			if err := tx.QueryRow(ctx, `SELECT COALESCE(active_message_id,''),COALESCE(lease_expires_at>clock_timestamp(),false),session_generation
 FROM conversation_main_agent_session_leases
 WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4
 FOR UPDATE`, claim.ServiceInstanceID, claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID).
-				Scan(&activeMessageID, &activeLease); err != nil {
+				Scan(&activeMessageID, &activeLease, &sessionGeneration); err != nil {
 				return fmt.Errorf("lock main Agent session lease: %w", err)
 			}
+			if sessionGeneration < 1 {
+				return domain.NewError(domain.CodeInvalidState, "main Agent session generation is invalid")
+			}
+			claim.MainAgentSessionGeneration = sessionGeneration
 			if activeMessageID != "" && activeLease {
 				return nil
 			}

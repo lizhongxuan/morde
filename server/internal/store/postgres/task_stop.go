@@ -25,189 +25,204 @@ const (
 // user's pause, resume, or cancel request. Pause and cancel remain transitional
 // until a stop worker has settled every runtime operation and safe_after passes.
 func (s *Store) RequestTaskAction(ctx context.Context, record app.IdempotencyRecord, taskID string, action task.Action, expectedStatus task.Status, revisionFence *app.TaskActionRevisionFence, requestID string) (app.TaskActionResult, error) {
-	if !domain.ValidTaskID(taskID) || !domain.ValidTaskActionID(requestID) || !validRequestedAction(action, expectedStatus) {
-		return app.TaskActionResult{}, domain.InvalidArgument("action", "task action fields are invalid")
-	}
-	if revisionFence != nil && (revisionFence.CurrentRevision < 0 || revisionFence.DesiredRevision < 0) {
-		return app.TaskActionResult{}, domain.InvalidArgument("revision", "expected task revisions must be non-negative")
-	}
-	if err := validateIdempotency(record); err != nil {
+	if err := validateTaskActionRequest(record, taskID, action, expectedStatus, revisionFence, requestID); err != nil {
 		return app.TaskActionResult{}, err
 	}
-	if record.Operation != "task.action."+string(action) || record.ResourceID != requestID || record.RelatedID != taskID {
-		return app.TaskActionResult{}, domain.InvalidArgument("idempotency", "task action idempotency identity is invalid")
-	}
-	if record.OwnerID == "" {
-		return app.TaskActionResult{}, domain.InvalidArgument("idempotency", "task action owner is required")
-	}
-
 	var result app.TaskActionResult
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		var executionGate executionGate
-		var resumeReplayed bool
-		if action == task.ActionResume {
-			_, replayed, err := findIdempotency(ctx, tx, record)
+		return s.requestTaskActionInTx(ctx, tx, record, taskID, action, expectedStatus, revisionFence, requestID, &result)
+	})
+	return result, err
+}
+
+func validateTaskActionRequest(record app.IdempotencyRecord, taskID string, action task.Action, expectedStatus task.Status, revisionFence *app.TaskActionRevisionFence, requestID string) error {
+	if !domain.ValidTaskID(taskID) || !domain.ValidTaskActionID(requestID) || !validRequestedAction(action, expectedStatus) {
+		return domain.InvalidArgument("action", "task action fields are invalid")
+	}
+	if revisionFence != nil && (revisionFence.CurrentRevision < 0 || revisionFence.DesiredRevision < 0) {
+		return domain.InvalidArgument("revision", "expected task revisions must be non-negative")
+	}
+	if err := validateIdempotency(record); err != nil {
+		return err
+	}
+	if record.Operation != "task.action."+string(action) || record.ResourceID != requestID || record.RelatedID != taskID {
+		return domain.InvalidArgument("idempotency", "task action idempotency identity is invalid")
+	}
+	if record.OwnerID == "" {
+		return domain.InvalidArgument("idempotency", "task action owner is required")
+	}
+
+	return nil
+}
+
+// requestTaskActionInTx applies the same fenced Task action inside an existing transaction.
+func (s *Store) requestTaskActionInTx(ctx context.Context, tx pgx.Tx, record app.IdempotencyRecord, taskID string, action task.Action, expectedStatus task.Status, revisionFence *app.TaskActionRevisionFence, requestID string, result *app.TaskActionResult) error {
+	if err := validateTaskActionRequest(record, taskID, action, expectedStatus, revisionFence, requestID); err != nil {
+		return err
+	}
+	var executionGate executionGate
+	var resumeReplayed bool
+	if action == task.ActionResume {
+		_, replayed, err := findIdempotency(ctx, tx, record)
+		if err != nil {
+			return err
+		}
+		resumeReplayed = replayed
+		if !replayed {
+			executionGate, err = requireOwnerExecutionEnabled(ctx, tx, record.OwnerID, nil)
 			if err != nil {
 				return err
 			}
-			resumeReplayed = replayed
-			if !replayed {
-				executionGate, err = requireOwnerExecutionEnabled(ctx, tx, record.OwnerID, nil)
-				if err != nil {
+		}
+	}
+	var status, workspaceID, waitingReason, initiatorID string
+	var leaseVersion, workspaceCheckpointRevision, currentRevision, desiredRevision int64
+	var taskEpoch int64
+	var workspaceFence projectTaskWorkspaceFence
+	if action == task.ActionResume && !resumeReplayed {
+		if _, err := taskOwnerIDForActor(ctx, tx, taskID, record.OwnerID, true, false); err != nil {
+			return err
+		}
+		var err error
+		workspaceFence, err = lockProjectTaskWorkspaceFence(ctx, tx, taskID, false)
+		if err != nil {
+			return err
+		}
+		if workspaceFence.actorID != record.OwnerID {
+			return missingTaskError()
+		}
+	}
+	taskOwnerID, err := taskOwnerIDForActor(ctx, tx, taskID, record.OwnerID, true, true)
+	if err != nil {
+		return err
+	}
+	err = tx.QueryRow(ctx, `SELECT status, lease_version, execution_epoch, COALESCE(workspace_id,''),
+COALESCE(workspace_checkpoint_revision,-1), waiting_reason, initiator_id,current_revision,desired_revision
+FROM tasks WHERE id=$1 AND owner_id=$2`, taskID, taskOwnerID).
+		Scan(&status, &leaseVersion, &taskEpoch, &workspaceID, &workspaceCheckpointRevision, &waitingReason, &initiatorID, &currentRevision, &desiredRevision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return missingTaskError()
+	}
+	if err != nil {
+		return fmt.Errorf("lock task for action: %w", err)
+	}
+	if action == task.ActionResume && !resumeReplayed {
+		if err := verifyProjectTaskWorkspaceFence(ctx, tx, taskID, workspaceFence); err != nil {
+			return err
+		}
+	}
+	if action == task.ActionResume && executionGate.epoch > 0 && taskEpoch != executionGate.epoch {
+		return ownerExecutionDisabledError(executionGate)
+	}
+
+	stored, replayed, err := findIdempotency(ctx, tx, record)
+	if err != nil {
+		return err
+	}
+	requestIDToUse := requestID
+	if replayed {
+		if stored.RelatedID != taskID || !domain.ValidTaskActionID(stored.ResourceID) {
+			return idempotencyConflict()
+		}
+		requestIDToUse = stored.ResourceID
+	} else {
+		// The task row is locked by taskOwnerIDForActor above. Compare both
+		// observed revisions before reserving idempotency or writing any action
+		// state so stale clients receive a side-effect-free conflict.
+		if revisionFence != nil &&
+			(currentRevision != revisionFence.CurrentRevision || desiredRevision != revisionFence.DesiredRevision) {
+			return domain.NewError(domain.CodeConflict, "task revision does not match expected revisions")
+		}
+		if action == task.ActionResume && currentRevision != desiredRevision {
+			return domain.NewError(domain.CodeConflict, "task has an unapplied revision")
+		}
+		if action == task.ActionResume && workspaceID != "" {
+			workspaceOwnerID := initiatorID
+			if workspaceFence.projectID != "" {
+				workspaceOwnerID = workspaceFence.workspaceOwnerID
+			} else {
+				if err := lockTaskWorkspaceForExecution(ctx, tx, workspaceID, initiatorID); err != nil {
 					return err
 				}
 			}
-		}
-		var status, workspaceID, waitingReason, initiatorID string
-		var leaseVersion, workspaceCheckpointRevision, currentRevision, desiredRevision int64
-		var taskEpoch int64
-		var workspaceFence projectTaskWorkspaceFence
-		if action == task.ActionResume && !resumeReplayed {
-			if _, err := taskOwnerIDForActor(ctx, tx, taskID, record.OwnerID, true, false); err != nil {
-				return err
+			var currentRevision int64
+			var workspaceState string
+			err := tx.QueryRow(ctx, `SELECT revision, state FROM workspaces WHERE id=$1 AND owner_id=$2`, workspaceID, workspaceOwnerID).
+				Scan(&currentRevision, &workspaceState)
+			if errors.Is(err, pgx.ErrNoRows) || (err == nil && (workspaceState != "ready" || currentRevision != workspaceCheckpointRevision || waitingReason == "workspace_input_changed")) {
+				return domain.NewError(domain.CodeWorkspaceConflict, "Workspace input changed; submit a new task with the current files")
 			}
-			var err error
-			workspaceFence, err = lockProjectTaskWorkspaceFence(ctx, tx, taskID, false)
 			if err != nil {
-				return err
-			}
-			if workspaceFence.actorID != record.OwnerID {
-				return missingTaskError()
+				return fmt.Errorf("check Workspace input before task resume: %w", err)
 			}
 		}
-		taskOwnerID, err := taskOwnerIDForActor(ctx, tx, taskID, record.OwnerID, true, true)
+		if status != string(expectedStatus) {
+			conflict := domain.NewError(domain.CodeConflict, "task status does not match expected_status")
+			conflict.Details["status"] = status
+			return conflict
+		}
+		if !actionAllowedFrom(action, task.Status(status)) {
+			conflict := domain.NewError(domain.CodeConflict, "task action is not allowed in its current status")
+			conflict.Details["status"] = status
+			return conflict
+		}
+		stored, replayed, err = reserveIdempotency(ctx, tx, record, requestID, taskID)
 		if err != nil {
 			return err
 		}
-		err = tx.QueryRow(ctx, `SELECT status, lease_version, execution_epoch, COALESCE(workspace_id,''),
-COALESCE(workspace_checkpoint_revision,-1), waiting_reason, initiator_id,current_revision,desired_revision
-FROM tasks WHERE id=$1 AND owner_id=$2`, taskID, taskOwnerID).
-			Scan(&status, &leaseVersion, &taskEpoch, &workspaceID, &workspaceCheckpointRevision, &waitingReason, &initiatorID, &currentRevision, &desiredRevision)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return missingTaskError()
-		}
-		if err != nil {
-			return fmt.Errorf("lock task for action: %w", err)
-		}
-		if action == task.ActionResume && !resumeReplayed {
-			if err := verifyProjectTaskWorkspaceFence(ctx, tx, taskID, workspaceFence); err != nil {
-				return err
-			}
-		}
-		if action == task.ActionResume && executionGate.epoch > 0 && taskEpoch != executionGate.epoch {
-			return ownerExecutionDisabledError(executionGate)
-		}
-
-		stored, replayed, err := findIdempotency(ctx, tx, record)
-		if err != nil {
-			return err
-		}
-		requestIDToUse := requestID
 		if replayed {
 			if stored.RelatedID != taskID || !domain.ValidTaskActionID(stored.ResourceID) {
 				return idempotencyConflict()
 			}
 			requestIDToUse = stored.ResourceID
-		} else {
-			// The task row is locked by taskOwnerIDForActor above. Compare both
-			// observed revisions before reserving idempotency or writing any action
-			// state so stale clients receive a side-effect-free conflict.
-			if revisionFence != nil &&
-				(currentRevision != revisionFence.CurrentRevision || desiredRevision != revisionFence.DesiredRevision) {
-				return domain.NewError(domain.CodeConflict, "task revision does not match expected revisions")
-			}
-			if action == task.ActionResume && currentRevision != desiredRevision {
-				return domain.NewError(domain.CodeConflict, "task has an unapplied revision")
-			}
-			if action == task.ActionResume && workspaceID != "" {
-				workspaceOwnerID := initiatorID
-				if workspaceFence.projectID != "" {
-					workspaceOwnerID = workspaceFence.workspaceOwnerID
-				} else {
-					if err := lockTaskWorkspaceForExecution(ctx, tx, workspaceID, initiatorID); err != nil {
-						return err
-					}
-				}
-				var currentRevision int64
-				var workspaceState string
-				err := tx.QueryRow(ctx, `SELECT revision, state FROM workspaces WHERE id=$1 AND owner_id=$2`, workspaceID, workspaceOwnerID).
-					Scan(&currentRevision, &workspaceState)
-				if errors.Is(err, pgx.ErrNoRows) || (err == nil && (workspaceState != "ready" || currentRevision != workspaceCheckpointRevision || waitingReason == "workspace_input_changed")) {
-					return domain.NewError(domain.CodeWorkspaceConflict, "Workspace input changed; submit a new task with the current files")
-				}
-				if err != nil {
-					return fmt.Errorf("check Workspace input before task resume: %w", err)
-				}
-			}
-			if status != string(expectedStatus) {
-				conflict := domain.NewError(domain.CodeConflict, "task status does not match expected_status")
-				conflict.Details["status"] = status
-				return conflict
-			}
-			if !actionAllowedFrom(action, task.Status(status)) {
-				conflict := domain.NewError(domain.CodeConflict, "task action is not allowed in its current status")
-				conflict.Details["status"] = status
-				return conflict
-			}
-			stored, replayed, err = reserveIdempotency(ctx, tx, record, requestID, taskID)
-			if err != nil {
+		}
+	}
+
+	if !replayed {
+		if leaseVersion == math.MaxInt64 {
+			return domain.NewError(domain.CodeInvalidState, "task lease version is exhausted")
+		}
+		switch action {
+		case task.ActionPause, task.ActionCancel:
+			if err := queueTaskStopInTx(ctx, tx, taskID, taskOwnerID, action, task.Status(status), requestIDToUse); err != nil {
 				return err
 			}
-			if replayed {
-				if stored.RelatedID != taskID || !domain.ValidTaskActionID(stored.ResourceID) {
-					return idempotencyConflict()
-				}
-				requestIDToUse = stored.ResourceID
+		case task.ActionResume:
+			if err := closeTaskActiveTimeIntervalInTx(ctx, tx, taskID, nil); err != nil {
+				return err
 			}
-		}
-
-		if !replayed {
-			if leaseVersion == math.MaxInt64 {
-				return domain.NewError(domain.CodeInvalidState, "task lease version is exhausted")
-			}
-			switch action {
-			case task.ActionPause, task.ActionCancel:
-				if err := queueTaskStopInTx(ctx, tx, taskID, taskOwnerID, action, task.Status(status), requestIDToUse); err != nil {
-					return err
-				}
-			case task.ActionResume:
-				if err := closeTaskActiveTimeIntervalInTx(ctx, tx, taskID, nil); err != nil {
-					return err
-				}
-				var sequence int64
-				err := tx.QueryRow(ctx, `UPDATE tasks SET status='queued', lease_version=lease_version+1, lease_owner='', lease_expires_at=NULL,
+			var sequence int64
+			err := tx.QueryRow(ctx, `UPDATE tasks SET status='queued', lease_version=lease_version+1, lease_owner='', lease_expires_at=NULL,
 waiting_reason='', finished_at=NULL, event_seq=event_seq+1, updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 AND status='paused' RETURNING event_seq`, taskID, taskOwnerID).Scan(&sequence)
-				if errors.Is(err, pgx.ErrNoRows) {
-					return domain.NewError(domain.CodeConflict, "task state changed while resuming")
-				}
-				if err != nil {
-					return fmt.Errorf("resume paused task: %w", err)
-				}
-				if err := insertTaskStatusEvent(ctx, tx, taskID, sequence, task.StatusQueued, action, requestIDToUse); err != nil {
-					return err
-				}
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.NewError(domain.CodeConflict, "task state changed while resuming")
 			}
-		}
-
-		taskRow, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: taskID, OwnerID: taskOwnerID})
-		if err != nil {
-			return fmt.Errorf("read task after action: %w", err)
-		}
-		var unsettled []string
-		if taskRow.Status == string(task.StatusPausing) || taskRow.Status == string(task.StatusCancelling) {
-			stop, operationIDs, err := loadTaskStopState(ctx, tx, taskID)
 			if err != nil {
+				return fmt.Errorf("resume paused task: %w", err)
+			}
+			if err := insertTaskStatusEvent(ctx, tx, taskID, sequence, task.StatusQueued, action, requestIDToUse); err != nil {
 				return err
 			}
-			if stop != nil && stop.ID == requestIDToUse && stop.Status == task.StopRequestPending {
-				unsettled = operationIDs
-			}
 		}
-		result = app.TaskActionResult{Task: rowTaskDomain(taskRow), Action: action, UnsettledOperationIDs: unsettled}
-		return nil
-	})
-	return result, err
+	}
+
+	taskRow, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: taskID, OwnerID: taskOwnerID})
+	if err != nil {
+		return fmt.Errorf("read task after action: %w", err)
+	}
+	var unsettled []string
+	if taskRow.Status == string(task.StatusPausing) || taskRow.Status == string(task.StatusCancelling) {
+		stop, operationIDs, err := loadTaskStopState(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		if stop != nil && stop.ID == requestIDToUse && stop.Status == task.StopRequestPending {
+			unsettled = operationIDs
+		}
+	}
+	*result = app.TaskActionResult{Task: rowTaskDomain(taskRow), Action: action, UnsettledOperationIDs: unsettled}
+	return nil
 }
 
 // queueTaskStopInTx publishes the ordinary Task stop request after the caller

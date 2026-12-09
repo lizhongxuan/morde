@@ -4946,6 +4946,146 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByRole('button', { name: '重新处理这条消息' })).not.toBeInTheDocument();
   });
 
+  it.each([
+    ['partial_reply_interrupted', '回复已中断', '已显示的内容可能不完整'],
+    ['privacy_context_reset_required', '需要新建会话', '当前会话无法继续处理新消息'],
+  ])('explains %s without retrying the old message or forking its history', async (reason, title, detail) => {
+    const failed = failedConversationMessage({ routing_failure_reason: reason });
+    const visiblePart = { ...reply, id: 'm3333333', sequence: 3, task_id: undefined,
+      content: '已展示的部分内容', output_status: 'interrupted' } as ConversationMessage;
+    mockCommon({ conversations: [conversation], messages: [failed, visiblePart], tasks: [] });
+    const retry = vi.spyOn(portalApi, 'retryConversationMessageProcessing');
+    renderPage();
+
+    const row = await screen.findByRole('group', { name: 'Morde 的消息处理状态' });
+    expect(row).toHaveTextContent(title);
+    expect(row).toHaveTextContent(detail);
+    expect(row).toHaveTextContent('新建');
+    expect(within(row).queryByRole('button', { name: /重试|重新处理|重新检查/u })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '继续生成' })).not.toBeInTheDocument();
+    expect(await screen.findByText('已展示的部分内容')).toBeInTheDocument();
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('shows a blocked Task delivery without exposing its result or approval actions', async () => {
+    const privateReply = { ...reply, content: '不应显示的任务结果' };
+    const blockedSummary: TaskSummary = { ...task, conversation_delivery_blocked_reason: 'privacy_context_blocked' };
+    mockCommon({ conversations: [conversation], messages: [message, privateReply], tasks: [blockedSummary] });
+    // A stale detail cache must not override the newer blocked list projection.
+    vi.spyOn(portalApi, 'task').mockResolvedValue({ ...task, result: '不应显示的任务结果' });
+    renderPage();
+
+    expect((await screen.findAllByText(/会话因隐私设置变化而中断/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText('不应显示的任务结果')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '复制 Morde 回复' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+
+    const detail = await findTaskActivity(task.id);
+    expect(within(detail).getByRole('status')).toHaveTextContent('任务结果未投递到聊天');
+    expect(within(detail).getByRole('status')).toHaveTextContent('新建空白会话');
+    expect(within(detail).queryByText('不应显示的任务结果')).not.toBeInTheDocument();
+    expect(within(detail).queryByRole('button', { name: /允许|拒绝/u })).not.toBeInTheDocument();
+  });
+
+  it('refreshes an unlinked conversation result when a Task status event arrives', async () => {
+    const running = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 3 };
+    const unlinkedReply = { ...reply, task_id: undefined, related_task_id: undefined, content: '旧的敏感汇总' };
+    mockCommon({ conversations: [conversation], messages: [message, unlinkedReply] });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [running], next_cursor: null, pending_count: 0 });
+    vi.mocked(portalApi.task).mockResolvedValue(running);
+    renderPage();
+    expect(await screen.findByText('旧的敏感汇总')).toBeInTheDocument();
+    await waitFor(() => expect(taskEventStreams.some((stream) => taskEventStreamIDs(stream).includes(task.id))).toBe(true));
+
+    const blocked = { ...running, event_sequence: 4, conversation_delivery_blocked_reason: 'privacy_context_blocked' as const };
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [blocked], next_cursor: null, pending_count: 0 });
+    vi.mocked(portalApi.conversationMessages).mockResolvedValue({
+      items: [message, { ...unlinkedReply, content: '部分任务内容暂不可查看。请新建空白会话。' }], next_cursor: null,
+    });
+    const stream = taskEventStreams.find((item) => taskEventStreamIDs(item).includes(task.id));
+    await act(async () => { stream?.send('task.status', { task_id: task.id, sequence: 4, payload: {} }); });
+
+    await waitFor(() => expect(screen.queryByText('旧的敏感汇总')).not.toBeInTheDocument(), { timeout: 3_000 });
+    expect(await screen.findByText('部分任务内容暂不可查看。请新建空白会话。')).toBeInTheDocument();
+  });
+
+  it('keeps old replies hidden while a blocked Task waits for a safe conversation read', async () => {
+    const running = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 3 };
+    const oldReply = { ...reply, task_id: undefined, related_task_id: undefined, content: '延迟返回的敏感汇总' };
+    mockCommon({ conversations: [conversation], messages: [message, oldReply] });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [running], next_cursor: null, pending_count: 0 });
+    vi.mocked(portalApi.task).mockResolvedValue(running);
+    renderPage();
+    expect(await screen.findByText('延迟返回的敏感汇总')).toBeInTheDocument();
+    await waitFor(() => expect(taskEventStreams.some((stream) => taskEventStreamIDs(stream).includes(task.id))).toBe(true));
+
+    let releaseOld!: (page: Awaited<ReturnType<typeof portalApi.conversationMessages>>) => void;
+    const oldRead = new Promise<Awaited<ReturnType<typeof portalApi.conversationMessages>>>((resolve) => { releaseOld = resolve; });
+    const safeReply = { ...oldReply, content: '安全快照已更新' };
+    vi.mocked(portalApi.conversationMessages).mockImplementationOnce(() => oldRead)
+      .mockResolvedValue({ items: [message, safeReply], next_cursor: null });
+    const blocked = { ...running, event_sequence: 4, conversation_delivery_blocked_reason: 'privacy_context_blocked' as const };
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [blocked], next_cursor: null, pending_count: 0 });
+    await act(async () => { taskEventStreams.find((item) => taskEventStreamIDs(item).includes(task.id))?.send(
+      'task.status', { task_id: task.id, sequence: 4, payload: {} }); });
+    await waitFor(() => expect(screen.queryByText('延迟返回的敏感汇总')).not.toBeInTheDocument());
+    expect(screen.getAllByText(message.content).length).toBeGreaterThan(0);
+    await act(async () => { releaseOld({ items: [message, oldReply], next_cursor: null }); });
+    expect(screen.queryByText('延迟返回的敏感汇总')).not.toBeInTheDocument();
+    expect(await screen.findByText('安全快照已更新')).toBeInTheDocument();
+  });
+
+  it('keeps old replies hidden when the blocked conversation refresh fails', async () => {
+    const blocked = { ...task, status: 'running' as const, finished_at: null, event_sequence: 4,
+      conversation_delivery_blocked_reason: 'privacy_context_blocked' as const };
+    const oldReply = { ...reply, task_id: undefined, related_task_id: undefined, content: '不可重新显示的敏感汇总' };
+    mockCommon({ conversations: [conversation], messages: [message, oldReply], tasks: [blocked] });
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [blocked], next_cursor: null, pending_count: 0 });
+    vi.mocked(portalApi.conversationMessages).mockResolvedValueOnce({ items: [message, oldReply], next_cursor: null })
+      .mockRejectedValue(new Error('synthetic offline'));
+    renderPage();
+    expect((await screen.findAllByText(/会话因隐私设置变化而中断/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText('不可重新显示的敏感汇总')).not.toBeInTheDocument();
+    expect(screen.getAllByText(message.content).length).toBeGreaterThan(0);
+  });
+
+  it('keeps a known privacy block when an older Task snapshot arrives later', async () => {
+    const running = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 3 };
+    const blocked = { ...running, event_sequence: 4, conversation_delivery_blocked_reason: 'privacy_context_blocked' as const };
+    const privateReply = { ...reply, content: '旧任务内容不可恢复显示' };
+    mockCommon({ conversations: [conversation], messages: [message, privateReply], tasks: [blocked] });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [blocked], next_cursor: null, pending_count: 0 });
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    renderPage();
+    expect((await screen.findAllByText(/会话因隐私设置变化而中断/)).length).toBeGreaterThan(0);
+    await waitFor(() => expect(taskEventStreams.some((stream) => taskEventStreamIDs(stream).includes(task.id))).toBe(true));
+    vi.mocked(portalApi.task).mockResolvedValue({ ...running, event_sequence: 5 });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [running], next_cursor: null, pending_count: 0 });
+    await act(async () => { taskEventStreams.find((stream) => taskEventStreamIDs(stream).includes(task.id))?.send(
+      'task.status', { task_id: task.id, sequence: 5, payload: {} }); });
+    await waitFor(() => expect(portalApi.task).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText('旧任务内容不可恢复显示')).not.toBeInTheDocument();
+    expect((await screen.findAllByText(/会话因隐私设置变化而中断/)).length).toBeGreaterThan(0);
+  });
+
+  it('refreshes a completed Task and its conversation while the page stays open', async () => {
+    const completed = { ...task, event_sequence: 3 };
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
+    vi.mocked(portalApi.task).mockResolvedValue(completed);
+    renderPage();
+    expect(await screen.findByText(reply.content)).toBeInTheDocument();
+    vi.mocked(portalApi.task).mockResolvedValue({ ...completed, event_sequence: 4,
+      conversation_delivery_blocked_reason: 'privacy_context_blocked' });
+    vi.mocked(portalApi.conversationMessages).mockResolvedValue({ items: [message,
+      { ...reply, content: '已更新的安全回复' }], next_cursor: null });
+    await waitFor(() => expect(screen.queryByText(reply.content)).not.toBeInTheDocument(), { timeout: 8_000 });
+    expect((await screen.findAllByText(/会话因隐私设置变化而中断/)).length).toBeGreaterThan(0);
+  }, 10_000);
+
   it('deduplicates a snapshot against the same committed conversation message', () => {
     const merged = mergeTaskAssistantMessage([reply], asLegacyTask({
       ...task, status: 'running', result: null, finished_at: null,
@@ -9002,6 +9142,60 @@ describe('Assistant durable tasks', () => {
       });
     });
     await waitFor(() => expect(screen.queryByRole('status', { name: '任务状态：等待外部条件' })).not.toBeInTheDocument());
+  });
+
+  it('shows a queued step wait without claiming that the task has not started', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const waitingTask = {
+      ...task, status: 'queued' as const, result: null, finished_at: null,
+      current_revision: 4, desired_revision: 4, waiting_reason: 'plan_step_waits', steps: [],
+    } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [waitingTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(waitingTask);
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    expect(activity.querySelector('.task-activity-status')).toHaveTextContent('等待步骤条件');
+    expect(activity).toHaveTextContent('任务中的步骤正在等待条件。');
+    expect(activity).not.toHaveTextContent(/plan_step_waits|等待开始处理/u);
+  });
+
+  it.each([
+    ['step_wait_source_changed', '等待来源需要处理', '重新授权或更换来源'],
+    ['step_wait_authorization_changed', '任务授权需要处理', '任务原有授权已不可用'],
+    ['step_wait_deadline_reached', '等待期限已到', '已到约定期限'],
+  ])('shows a factual step wait issue without inventing an action: %s', async (reason, label, detail) => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const waitingTask = {
+      ...task, status: 'queued' as const, result: null, finished_at: null, event_sequence: 8,
+      current_revision: 4, desired_revision: 4, waiting_reason: 'plan_step_waits',
+      attention: { kind: 'needs_user_action', reason, action: null, event_sequence: 8 },
+    } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [waitingTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(waitingTask);
+    renderPage();
+
+    const status = await screen.findByRole('status', { name: `任务状态：${label}` });
+    expect(status).toHaveTextContent(detail);
+    expect(within(status).queryByRole('button', { name: /审批|确认|补充|重试/u })).not.toBeInTheDocument();
+  });
+
+  it('refreshes step wait attention when its durable wait event arrives', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const waitingTask = {
+      ...task, status: 'queued' as const, result: null, finished_at: null, event_sequence: 8,
+      current_revision: 4, desired_revision: 4, waiting_reason: 'plan_step_waits', attention: null,
+    } as unknown as Task;
+    let current = waitingTask;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [waitingTask] });
+    vi.spyOn(portalApi, 'task').mockImplementation(async () => current);
+    renderPage();
+    await findTaskActivity(task.id);
+    await waitFor(() => expect(taskEventStreams.length).toBeGreaterThan(0));
+    current = { ...waitingTask, event_sequence: 9,
+      attention: { kind: 'needs_user_action', reason: 'step_wait_source_changed', action: null, event_sequence: 9 } } as unknown as Task;
+    await act(async () => { taskEventStreams[0]!.send('task.wait', { task_id: task.id, sequence: 9 }); });
+    expect(await screen.findByRole('status', { name: '任务状态：等待来源需要处理' })).toHaveTextContent('重新授权或更换来源');
   });
 
   it.each([

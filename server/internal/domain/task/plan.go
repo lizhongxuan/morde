@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	MaxPlanSteps                     = 32
+	MaxPlanSteps                     = 64
 	MaxPlanListItems                 = 8
 	MaxPlanVerificationObligations   = 32
 	MaxPlanRequirementRefBytes       = 40

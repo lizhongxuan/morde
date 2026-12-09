@@ -198,6 +198,9 @@ func (s *TaskService) GetTaskActivityPage(ctx context.Context, principal identit
 	if err != nil {
 		return TaskActivityPage{}, err
 	}
+	if details.ConversationDeliveryBlockedReason != "" {
+		return TaskActivityPage{}, TaskConversationContentUnavailable()
+	}
 	scope, agent, err := taskActivityScope(details, request.AgentID, request.Scope)
 	if err != nil {
 		return TaskActivityPage{}, err
@@ -209,10 +212,25 @@ func (s *TaskService) GetTaskActivityPage(ctx context.Context, principal identit
 	if s.agentActivityHistory == nil || s.agentActivityHistory.sealer == nil {
 		return TaskActivityPage{}, domain.NewError(domain.CodeUnsupported, "task Agent activity history is unavailable")
 	}
+	var page TaskActivityPage
 	if scope == "unassigned" {
-		return s.getUnassignedTaskActivityPage(ctx, principal, details, request)
+		page, err = s.getUnassignedTaskActivityPage(ctx, principal, details, request)
+	} else {
+		page, err = s.getAgentTaskActivityPage(ctx, principal, details, agent, request)
 	}
-	return s.getAgentTaskActivityPage(ctx, principal, details, agent, request)
+	if err != nil {
+		return TaskActivityPage{}, err
+	}
+	// Activity titles and previews can contain result text. If the Task was
+	// blocked while its checkpoint was read, do not return any projection.
+	latest, err := s.Get(ctx, principal, taskID)
+	if err != nil {
+		return TaskActivityPage{}, err
+	}
+	if latest.ConversationDeliveryBlockedReason != "" {
+		return TaskActivityPage{}, TaskConversationContentUnavailable()
+	}
+	return page, nil
 }
 
 func (s *TaskService) GetTaskActivityContentPage(ctx context.Context, principal identity.Principal, taskID, recordID,
@@ -220,6 +238,9 @@ func (s *TaskService) GetTaskActivityContentPage(ctx context.Context, principal 
 	details, err := s.taskActivityAuthorizedDetails(ctx, principal, taskID)
 	if err != nil {
 		return TaskActivityContentPage{}, err
+	}
+	if details.ConversationDeliveryBlockedReason != "" {
+		return TaskActivityContentPage{}, TaskConversationContentUnavailable()
 	}
 	if len(recordID) == 0 || len(recordID) > 2048 || len(cursor) > taskActivityMaxCursorSize {
 		return TaskActivityContentPage{}, domain.InvalidArgument("record_id", "activity record identity is invalid")
@@ -257,14 +278,26 @@ func (s *TaskService) GetTaskActivityContentPage(ctx context.Context, principal 
 	} else if err != nil {
 		return unavailableTaskActivityContent(recordID, "agent_checkpoint"), nil
 	}
+	parsed := taskActivityCursor{}
 	if cursor != "" {
-		parsed, decodeErr := s.openTaskActivityCursor(cursor, principal.UserID, taskID, scope, identityValue.AgentID)
+		var decodeErr error
+		parsed, decodeErr = s.openTaskActivityCursor(cursor, principal.UserID, taskID, scope, identityValue.AgentID)
 		if decodeErr != nil || parsed.Mode != "content" || parsed.RecordID != recordID || parsed.ContentOffset < 0 {
 			return TaskActivityContentPage{}, domain.InvalidArgument("cursor", "activity content cursor is invalid")
 		}
-		return s.readTaskActivityContent(ctx, principal, details, identityValue, agent, parsed.ContentOffset, parsed)
 	}
-	return s.readTaskActivityContent(ctx, principal, details, identityValue, agent, 0, taskActivityCursor{})
+	page, err := s.readTaskActivityContent(ctx, principal, details, identityValue, agent, parsed.ContentOffset, parsed)
+	if err != nil {
+		return TaskActivityContentPage{}, err
+	}
+	latest, err := s.Get(ctx, principal, taskID)
+	if err != nil {
+		return TaskActivityContentPage{}, err
+	}
+	if latest.ConversationDeliveryBlockedReason != "" {
+		return TaskActivityContentPage{}, TaskConversationContentUnavailable()
+	}
+	return page, nil
 }
 
 func (s *TaskService) taskActivityAuthorizedDetails(ctx context.Context, principal identity.Principal, taskID string) (TaskDetails, error) {

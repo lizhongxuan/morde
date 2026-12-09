@@ -53,9 +53,14 @@ type cloudDSHMainConversationFrame struct {
 	Payload              string          `json:"payload,omitempty"`
 	SHA256               string          `json:"sha256,omitempty"`
 	Request              json.RawMessage `json:"request,omitempty"`
+	CallID               string          `json:"call_id,omitempty"`
+	Name                 string          `json:"name,omitempty"`
+	Arguments            json.RawMessage `json:"arguments,omitempty"`
 	Purpose              string          `json:"purpose,omitempty"`
 	State                string          `json:"state,omitempty"`
 	Result               string          `json:"result,omitempty"`
+	ResultBytes          *int64          `json:"result_bytes,omitempty"`
+	ResultSHA256         string          `json:"result_sha256,omitempty"`
 	Code                 string          `json:"code,omitempty"`
 	Reason               string          `json:"reason,omitempty"`
 	ProcessExited        bool            `json:"process_exited,omitempty"`
@@ -260,8 +265,14 @@ func decodeCloudDSHMainConversationFrame(raw []byte) (cloudDSHMainConversationFr
 		}
 	case "model_cancel":
 		expected = append(append([]string(nil), base...), "id")
+	case "tool_call":
+		expected = append(append([]string(nil), base...), "id", "through_seq", "call_id", "name", "arguments")
 	case "main_conversation_settled":
-		expected = append(append([]string(nil), turn...), "through_seq", "result")
+		if _, described := keys["result_bytes"]; described {
+			expected = append(append([]string(nil), turn...), "through_seq", "result_bytes", "result_sha256")
+		} else {
+			expected = append(append([]string(nil), turn...), "through_seq", "result")
+		}
 	case "main_conversation_failed":
 		expected = append(append([]string(nil), turn...), "code")
 		if !cloudDSHExactFrameKeys(keys, expected) {
@@ -289,9 +300,17 @@ func decodeCloudDSHMainConversationFrame(raw []byte) (cloudDSHMainConversationFr
 		}
 	}
 	switch frame.Type {
+	case "tool_call":
+		if !validCloudDSHMainConversationToolFrame(frame.ID, frame.CallID, frame.Name, frame.Through, frame.Arguments) {
+			return cloudDSHMainConversationFrame{}, errors.New("DSH main conversation tool call is invalid")
+		}
 	case "main_conversation_settled":
-		if frame.Through == nil || *frame.Through < 0 || *frame.Through > 1<<53-1 || frame.State != "" ||
-			!app.ValidConversationRouteModelOutput(frame.Result) || frame.Result == "" {
+		_, digestValid := cloudDSHDigestBytes(frame.ResultSHA256)
+		inline := frame.ResultBytes == nil && frame.ResultSHA256 == "" &&
+			app.ValidConversationRouteModelOutput(frame.Result) && frame.Result != ""
+		described := frame.Result == "" && frame.ResultBytes != nil &&
+			*frame.ResultBytes > app.MaxConversationRouteModelOutputBytes && *frame.ResultBytes <= 1<<53-1 && digestValid
+		if frame.Through == nil || *frame.Through < 0 || *frame.Through > 1<<53-1 || frame.State != "" || !inline && !described {
 			return cloudDSHMainConversationFrame{}, errors.New("DSH main conversation settlement is invalid")
 		}
 	case "main_conversation_failed":
@@ -304,6 +323,14 @@ func decodeCloudDSHMainConversationFrame(raw []byte) (cloudDSHMainConversationFr
 		}
 	}
 	return frame, nil
+}
+
+func validCloudDSHMainConversationToolFrame(id, callID, name string, through *int64, arguments json.RawMessage) bool {
+	if !app.ValidDSHModelToolCallID(id) || through == nil || *through < 0 || *through > 1<<53-1 {
+		return false
+	}
+	_, err := app.MainConversationToolRequestDigest(app.ModelToolCall{CallID: callID, Name: name, Arguments: string(arguments)})
+	return err == nil
 }
 
 func stringsHasTurnFields(keys map[string]json.RawMessage) bool {
@@ -539,12 +566,18 @@ func validCloudDSHMainConversationRuntimeFrame(kind string, frame map[string]jso
 		}
 	case "model_cancel":
 		expected = append(append([]string(nil), base...), "id")
+	case "tool_call":
+		expected = append(append([]string(nil), base...), "id", "through_seq", "call_id", "name", "arguments")
 	case "main_conversation_process_ready":
 		expected = append(append([]string(nil), turn...), "container_pid")
 	case "main_conversation_started":
 		expected = append([]string(nil), turn...)
 	case "main_conversation_settled":
-		expected = append(append([]string(nil), turn...), "through_seq", "result")
+		if _, described := frame["result_bytes"]; described {
+			expected = append(append([]string(nil), turn...), "through_seq", "result_bytes", "result_sha256")
+		} else {
+			expected = append(append([]string(nil), turn...), "through_seq", "result")
+		}
 	case "main_conversation_failed":
 		expected = append(append([]string(nil), turn...), "code")
 		if !cloudDSHExactFrameKeys(frame, expected) {
@@ -593,6 +626,14 @@ func validCloudDSHMainConversationRuntimeFrame(kind string, frame map[string]jso
 		}
 	}
 	switch kind {
+	case "tool_call":
+		var id, callID, name string
+		var through int64
+		if json.Unmarshal(frame["id"], &id) != nil || json.Unmarshal(frame["call_id"], &callID) != nil ||
+			json.Unmarshal(frame["name"], &name) != nil || json.Unmarshal(frame["through_seq"], &through) != nil ||
+			!validCloudDSHMainConversationToolFrame(id, callID, name, &through, frame["arguments"]) {
+			return false
+		}
 	case "main_conversation_process_ready":
 		var pid int
 		if json.Unmarshal(frame["container_pid"], &pid) != nil || pid < 1 {
@@ -600,10 +641,24 @@ func validCloudDSHMainConversationRuntimeFrame(kind string, frame map[string]jso
 		}
 	case "main_conversation_settled":
 		var through int64
-		var result string
-		if json.Unmarshal(frame["through_seq"], &through) != nil || through < 0 || through > 1<<53-1 ||
-			json.Unmarshal(frame["result"], &result) != nil || !app.ValidConversationRouteModelOutput(result) || result == "" {
+		if json.Unmarshal(frame["through_seq"], &through) != nil || through < 0 || through > 1<<53-1 {
 			return false
+		}
+		if _, described := frame["result_bytes"]; described {
+			var size int64
+			var digest string
+			if json.Unmarshal(frame["result_bytes"], &size) != nil || size <= app.MaxConversationRouteModelOutputBytes ||
+				size > 1<<53-1 || json.Unmarshal(frame["result_sha256"], &digest) != nil {
+				return false
+			}
+			if _, valid := cloudDSHDigestBytes(digest); !valid {
+				return false
+			}
+		} else {
+			var result string
+			if json.Unmarshal(frame["result"], &result) != nil || !app.ValidConversationRouteModelOutput(result) || result == "" {
+				return false
+			}
 		}
 	case "main_conversation_failed":
 		var code, reason string

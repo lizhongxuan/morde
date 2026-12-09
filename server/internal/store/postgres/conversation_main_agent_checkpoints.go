@@ -60,6 +60,9 @@ WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversat
 			identity.SessionID, checkpoint.From).Scan(&existingThrough, &existingDigest)
 		if err == nil {
 			if existingThrough == checkpoint.Through && bytes.Equal(existingDigest, checkpoint.Digest) {
+				if err := recordMainAgentCheckpointToolResults(ctx, tx, checkpoint); err != nil {
+					return err
+				}
 				replayed = true
 				return nil
 			}
@@ -89,9 +92,62 @@ WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversat
 		if updated.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "main Agent checkpoint head changed")
 		}
-		return nil
+		return recordMainAgentCheckpointToolResults(ctx, tx, checkpoint)
 	})
 	return replayed, err
+}
+
+// The page and these observations commit together. An observation is not an
+// authorization to dispatch: consumers must compare its rendered digest with
+// a settled call. A call may settle either before or after its checkpoint.
+func recordMainAgentCheckpointToolResults(ctx context.Context, tx pgx.Tx, checkpoint app.StoredConversationMainAgentCheckpoint) error {
+	identity := checkpoint.Identity
+	for _, observation := range checkpoint.ToolResults {
+		if !app.ValidDSHModelToolCallID(observation.CallID) || observation.EventSequence < checkpoint.From ||
+			observation.EventSequence > checkpoint.Through || len(observation.ResultDigest) != 32 {
+			return domain.InvalidArgument("main_agent_checkpoint", "tool result observation is invalid")
+		}
+		var messageID, state string
+		var through int64
+		var settledDigest []byte
+		err := tx.QueryRow(ctx, `SELECT message_id,state,checkpoint_through_sequence,rendered_result_digest
+FROM conversation_main_agent_tool_calls
+WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND session_id=$5 AND call_id=$6
+FOR UPDATE`, identity.ServiceInstanceID, identity.OwnerID, identity.ActorID, identity.ConversationID, identity.SessionID,
+			observation.CallID).Scan(&messageID, &state, &through, &settledDigest)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Guard denials and legacy events need not have a dispatch receipt.
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("lock main Agent checkpoint tool call: %w", err)
+		}
+		if state == "prepared" || observation.EventSequence <= through {
+			continue
+		}
+		if state == "settled" && !bytes.Equal(settledDigest, observation.ResultDigest) {
+			return domain.NewError(domain.CodeConflict, "checkpoint tool result does not match its settlement")
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO conversation_main_agent_tool_checkpoint_results
+(message_id,session_id,call_id,result_event_sequence,checkpoint_digest,rendered_result_digest)
+VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, messageID, identity.SessionID, observation.CallID,
+			observation.EventSequence, checkpoint.Digest, observation.ResultDigest)
+		if err != nil {
+			return fmt.Errorf("record main Agent checkpoint tool result: %w", err)
+		}
+		var priorSequence int64
+		var priorPageDigest, priorResultDigest []byte
+		if err := tx.QueryRow(ctx, `SELECT result_event_sequence,checkpoint_digest,rendered_result_digest
+FROM conversation_main_agent_tool_checkpoint_results WHERE message_id=$1 AND session_id=$2 AND call_id=$3`,
+			messageID, identity.SessionID, observation.CallID).Scan(&priorSequence, &priorPageDigest, &priorResultDigest); err != nil {
+			return fmt.Errorf("read main Agent checkpoint tool result: %w", err)
+		}
+		if priorSequence != observation.EventSequence || !bytes.Equal(priorPageDigest, checkpoint.Digest) ||
+			!bytes.Equal(priorResultDigest, observation.ResultDigest) {
+			return domain.NewError(domain.CodeIdempotencyConflict, "checkpoint tool result was recorded differently")
+		}
+	}
+	return nil
 }
 
 func (s *Store) ReadConversationMainAgentCheckpointHead(ctx context.Context, claim app.ConversationRouteClaim,
@@ -193,22 +249,38 @@ WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversat
 // lockMainAgentCheckpointClaim binds checkpoint access to both the accepted
 // message's route lease and the currently active conversation-session lease.
 func lockMainAgentCheckpointClaim(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim) error {
-	if err := lockConversationRouteClaim(ctx, tx, claim); err != nil {
+	if err := lockMainAgentCheckpointClaimWithoutPrivacyFence(ctx, tx, claim); err != nil {
 		return err
 	}
-	var executionVersion int16
-	err := tx.QueryRow(ctx, `SELECT execution_version FROM conversation_message_routes
+	return lockMainAgentTurnPrivacyFenceInTx(ctx, tx, claim)
+}
+
+func lockMainAgentCheckpointClaimWithoutPrivacyFence(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim) error {
+	if err := lockConversationRouteClaim(ctx, tx, claim); err != nil {
+		if domain.CodeOf(err) == domain.CodeUnauthenticated || domain.CodeOf(err) == domain.CodeForbidden {
+			return errors.Join(app.ErrMainAgentReplyAuthorizationChanged, err)
+		}
+		return err
+	}
+	// Checkpoint access is independently bound to the route's privacy epoch,
+	// even when this Turn has no personal-preference privacy fence.
+	if err := lockMainAgentSessionGenerationInTx(ctx, tx, claim); err != nil {
+		return err
+	}
+	var executionVersion, progressContractVersion int16
+	err := tx.QueryRow(ctx, `SELECT execution_version,progress_contract_version FROM conversation_message_routes
 WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND message_id=$5
   AND state='processing' AND lease_owner=$6 AND lease_version=$7 AND lease_expires_at>clock_timestamp()`,
 		claim.ServiceInstanceID, claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID,
-		claim.Message.ID, claim.LeaseOwner, claim.LeaseVersion).Scan(&executionVersion)
+		claim.Message.ID, claim.LeaseOwner, claim.LeaseVersion).Scan(&executionVersion, &progressContractVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.NewError(domain.CodeConflict, "conversation route execution version is no longer current")
 	}
 	if err != nil {
 		return fmt.Errorf("read conversation route execution version: %w", err)
 	}
-	if executionVersion != app.ConversationRouteExecutionVersionMainAgent || executionVersion != claim.ExecutionVersion {
+	if executionVersion != app.ConversationRouteExecutionVersionMainAgent || executionVersion != claim.ExecutionVersion ||
+		progressContractVersion != claim.ProgressContractVersion || progressContractVersion < 0 || progressContractVersion > 1 {
 		return domain.NewError(domain.CodeConflict, "conversation route execution version changed")
 	}
 

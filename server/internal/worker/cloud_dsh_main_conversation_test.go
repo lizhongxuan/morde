@@ -14,9 +14,19 @@ import (
 )
 
 type mainConversationCheckpointStoreStub struct {
-	head  app.ConversationMainAgentCheckpointHead
-	page  app.StoredConversationMainAgentCheckpoint
-	claim app.ConversationRouteClaim
+	head      app.ConversationMainAgentCheckpointHead
+	page      app.StoredConversationMainAgentCheckpoint
+	claim     app.ConversationRouteClaim
+	turnInput *app.StoredConversationMainAgentTurnInput
+}
+
+func (s *mainConversationCheckpointStoreStub) BindConversationMainAgentTurnInput(_ context.Context,
+	_ app.ConversationRouteClaim, candidate app.StoredConversationMainAgentTurnInput) (app.StoredConversationMainAgentTurnInput, error) {
+	if s.turnInput == nil {
+		stored := candidate
+		s.turnInput = &stored
+	}
+	return *s.turnInput, nil
 }
 
 func (s *mainConversationCheckpointStoreStub) SaveConversationMainAgentCheckpoint(_ context.Context,
@@ -83,6 +93,7 @@ type mainConversationRuntimeStub struct {
 	start      map[string]any
 	identity   app.ConversationMainAgentIdentity
 	writeCalls int
+	writes     []map[string]any
 	stopCalls  int
 	throughSeq int64
 }
@@ -94,8 +105,9 @@ func (r *mainConversationRuntimeStub) StartMainConversation(_ context.Context, _
 }
 
 func (r *mainConversationRuntimeStub) WriteMainConversationFrame(_ context.Context, _ app.ConversationMainAgentIdentity,
-	_ int64, _ map[string]any) error {
+	_ int64, frame map[string]any) error {
 	r.writeCalls++
+	r.writes = append(r.writes, frame)
 	return nil
 }
 

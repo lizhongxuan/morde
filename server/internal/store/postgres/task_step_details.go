@@ -28,8 +28,21 @@ func (s *Store) ConfirmTaskStepDetailRead(ctx context.Context, principal identit
 	}
 	confirmed := false
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		ownerID, err := taskOwnerIDForActor(ctx, tx, taskID, principal.UserID, false, true)
+		ownerID, err := taskOwnerIDForActor(ctx, tx, taskID, principal.UserID, false, false)
 		if err != nil {
+			return err
+		}
+		if err := lockTaskConversationContentPrivacyInTx(ctx, tx, taskID, ownerID); err != nil {
+			return err
+		}
+		lockedOwner, err := taskOwnerIDForActor(ctx, tx, taskID, principal.UserID, false, true)
+		if err != nil {
+			return err
+		}
+		if lockedOwner != ownerID {
+			return domain.NewError(domain.CodeConflict, "task owner changed during content read")
+		}
+		if err := requireTaskConversationContentReadableInTx(ctx, tx, taskID, ownerID); err != nil {
 			return err
 		}
 		var state string
@@ -85,6 +98,9 @@ func (s *Store) GetTaskStepDetail(ctx context.Context, actorID, taskID, stepID s
 		if err != nil {
 			return err
 		}
+		if err := requireTaskConversationContentReadableInTx(ctx, tx, taskID, ownerID); err != nil {
+			return err
+		}
 		var callID, toolName, phase string
 		err = tx.QueryRow(ctx, `SELECT t.id,t.owner_id,st.id,t.event_seq,d.task_revision,d.payload_ciphertext,d.payload_sha256,
 d.content_evidence_sha256,d.payload_size_bytes,d.truncated,COALESCE(st.tool_call_key,''),COALESCE(st.tool_name,''),
@@ -112,6 +128,35 @@ WHERE t.id=$1 AND t.owner_id=$2`, taskID, ownerID, stepID).Scan(
 		return err
 	})
 	return result, err
+}
+
+// Callers first establish the Task's actor/owner authorization. A read that
+// discloses plaintext must additionally recheck this fact while holding the
+// Task row lock, so a concurrent blocker cannot be ignored at confirmation.
+func requireTaskConversationContentReadableInTx(ctx context.Context, tx pgx.Tx, taskID, ownerID string) error {
+	reason, err := taskConversationDeliveryBlockedReason(ctx, tx, taskID, ownerID)
+	if err != nil {
+		return err
+	}
+	if reason != "" {
+		return app.TaskConversationContentUnavailable()
+	}
+	return nil
+}
+
+// Content confirmation takes the same conversation lock as privacy revocation
+// before the Task lock. A concurrent revocation either retries after this read
+// or wins first and makes the read fail closed.
+func lockTaskConversationContentPrivacyInTx(ctx context.Context, tx pgx.Tx, taskID, ownerID string) error {
+	var initiatorID string
+	if err := tx.QueryRow(ctx, `SELECT initiator_id FROM tasks WHERE id=$1 AND owner_id=$2`, taskID, ownerID).Scan(&initiatorID); err != nil {
+		return fmt.Errorf("read Task conversation actor: %w", err)
+	}
+	_, err := lockTaskConversationPrivacyInTx(ctx, tx, taskID, ownerID, initiatorID)
+	if err != nil {
+		return err
+	}
+	return requireTaskConversationContentReadableInTx(ctx, tx, taskID, ownerID)
 }
 
 // Resolve the receipt in the same snapshot as the step. Its body remains in the

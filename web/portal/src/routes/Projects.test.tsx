@@ -464,6 +464,62 @@ describe('Projects API integration', () => {
     expect(within(explanation.closest<HTMLElement>('article')!).queryByRole('button', { name: '重新处理这条消息' })).not.toBeInTheDocument();
   });
 
+  it.each([
+    ['partial_reply_interrupted', '已显示的内容可能不完整'],
+    ['privacy_context_reset_required', '当前会话无法继续处理新消息'],
+  ])('explains %s in project conversations without retrying or forking', async (reason, text) => {
+    const original = { ...projectHistoryMessage, id: 'mbranch1', sequence: 1, variant_version: 1,
+      variant_group_id: 'mbranch1', variant_action: 'original' } as ProjectConversationMessage;
+    const failed = { ...projectHistoryMessage, id: 'mfail001', sequence: 2, task_id: undefined,
+      routing_status: 'failed', routing_failure_reason: reason, delivery_status: 'pending' } as ProjectConversationMessage;
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValue([original, failed]);
+    renderProjects();
+    await openProject();
+
+    expect(await screen.findByText(new RegExp(text))).toHaveTextContent('新建');
+    expect(screen.queryByRole('button', { name: '重新处理这条消息' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '继续生成' })).not.toBeInTheDocument();
+  });
+
+  it('withholds a blocked Task result in the project conversation', async () => {
+    const blocked = { ...task, id: 'qhistory1', conversation_id: projectConversation.id,
+      conversation_delivery_blocked_reason: 'privacy_context_blocked' as const };
+    const privateReply: ProjectConversationMessage = { ...projectHistoryMessage, id: 'mresult1', sequence: 2,
+      role: 'assistant', content: '不应显示的项目任务结果' };
+    vi.mocked(projectApi.tasks).mockResolvedValue([blocked]);
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValue([projectHistoryMessage, privateReply]);
+    renderProjects();
+    await openProject();
+
+    const notice = await screen.findByText(/会话因隐私设置变化而中断/);
+    expect(notice).toHaveTextContent('任务结果未投递到聊天');
+    expect(notice).toHaveTextContent('新建空白会话');
+    expect(screen.queryByText('不应显示的项目任务结果')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '朗读回复' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+  });
+
+  it('hides an unlinked project reply until the blocked Task has a fresh safe page', async () => {
+    const blocked = { ...task, id: 'qhistory1', conversation_id: projectConversation.id,
+      conversation_delivery_blocked_reason: 'privacy_context_blocked' as const };
+    const oldReply: ProjectConversationMessage = { ...projectHistoryMessage, id: 'mresult1', sequence: 2,
+      role: 'assistant', task_id: undefined, related_task_id: undefined, content: '旧的项目敏感汇总' };
+    let releaseSafe!: (messages: ProjectConversationMessage[]) => void;
+    const safeRead = new Promise<ProjectConversationMessage[]>((resolve) => { releaseSafe = resolve; });
+    vi.mocked(projectApi.tasks).mockResolvedValue([blocked]);
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValueOnce([projectHistoryMessage, oldReply])
+      .mockImplementation(() => safeRead);
+    renderProjects();
+    await openProject();
+
+    expect((await screen.findAllByText(/会话因隐私设置变化而中断/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText('旧的项目敏感汇总')).not.toBeInTheDocument();
+    expect(screen.getByText(projectHistoryMessage.content)).toBeInTheDocument();
+    await act(async () => { releaseSafe([projectHistoryMessage, { ...oldReply, content: '安全项目快照已更新' }]); });
+    expect(await screen.findByText('安全项目快照已更新')).toBeInTheDocument();
+  });
+
   it('fails closed on project eligibility errors, unsupported reasons, and unknown warnings', async () => {
     const own = { ...projectHistoryMessage, task_id: undefined, routing_status: 'failed' as const, delivery_status: 'pending' as const };
     vi.mocked(projectApi.projectConversationMessages).mockResolvedValue([own]);

@@ -85,6 +85,7 @@ func (s *Store) CreateSchedule(ctx context.Context, value schedule.Schedule, rec
 	var result schedule.Schedule
 	var replayed bool
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		var stepFollowup bool
 		stored, replay, err := reserveIdempotency(ctx, tx, record, value.ID, "")
 		if err != nil {
 			return err
@@ -139,7 +140,16 @@ func (s *Store) CreateSchedule(ctx context.Context, value schedule.Schedule, rec
 				value.Status != schedule.StatusEnabled || value.OriginConversationID != "" {
 				return domain.InvalidArgument("followup", "Schedule follow-up must bind the private source conversation and a one-time occurrence")
 			}
-			if err := validateScheduleFollowupTargetInTx(ctx, tx, value.OwnerID, value.Followup.FollowupSpec, value.NextRunAt); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_plan_step_waits
+WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND wait_seq=$4)`, value.Followup.TaskID, value.OwnerID,
+				value.Followup.TaskRevision, value.Followup.WaitSequence).Scan(&stepFollowup); err != nil {
+				return err
+			}
+			if stepFollowup {
+				if err := validateScheduleStepFollowupTargetInTx(ctx, tx, value.OwnerID, value.Followup.FollowupSpec, value.NextRunAt); err != nil {
+					return err
+				}
+			} else if err := validateScheduleFollowupTargetInTx(ctx, tx, value.OwnerID, value.Followup.FollowupSpec, value.NextRunAt); err != nil {
 				return err
 			}
 		}
@@ -193,6 +203,15 @@ owner_id,source_kind,source_id,authorization_version,enabled
 ) VALUES ($1,'schedule',$2,1,true)`, value.OwnerID, value.ID); err != nil {
 				return fmt.Errorf("register schedule Task wait event source: %w", err)
 			}
+			if stepFollowup {
+				binding := app.TaskPlanStepWaitSourceBinding{TaskID: value.Followup.TaskID, OwnerID: value.OwnerID,
+					TaskRevision: value.Followup.TaskRevision, WaitSequence: value.Followup.WaitSequence,
+					SourceKind: task.TaskWaitEventSourceSchedule, SourceID: value.ID, SourceAuthorizationVersion: 1,
+					EventType: value.Followup.EventType}
+				if err := bindTaskPlanStepWaitSourceInTx(ctx, tx, binding); err != nil {
+					return err
+				}
+			}
 		}
 		if err := recordScheduleDefinitionChange(ctx, tx, value.OwnerID, value.ID, value.Version); err != nil {
 			return err
@@ -212,6 +231,40 @@ owner_id,source_kind,source_id,authorization_version,enabled
 		return err
 	})
 	return result, replayed, err
+}
+
+func validateScheduleStepFollowupTargetInTx(ctx context.Context, tx pgx.Tx, ownerID string, followup schedule.FollowupSpec, scheduledAt *time.Time) error {
+	if err := followup.Validate(); err != nil || scheduledAt == nil || !domain.ValidUserID(ownerID) {
+		return domain.InvalidArgument("followup", "Schedule follow-up target is invalid")
+	}
+	if err := lockCurrentTaskPlanStepWait(ctx, tx, followup.TaskID, ownerID, followup.TaskRevision, followup.WaitSequence); err != nil {
+		return err
+	}
+	var conversationID, state string
+	var eventTypes []string
+	var expiresAt time.Time
+	var private bool
+	err := tx.QueryRow(ctx, `SELECT t.conversation_id,w.state,w.wake_event_types,w.expires_at,
+EXISTS(SELECT 1 FROM conversations c WHERE c.id=t.conversation_id AND c.owner_id=t.owner_id AND c.project_id IS NULL)
+FROM task_plan_step_waits w JOIN tasks t ON t.id=w.task_id AND t.owner_id=w.owner_id
+WHERE w.task_id=$1 AND w.owner_id=$2 AND w.task_revision=$3 AND w.wait_seq=$4
+ AND t.current_revision=w.task_revision AND t.desired_revision=w.task_revision
+ AND (w.business_deadline_at IS NULL OR w.business_deadline_at>clock_timestamp())`, followup.TaskID, ownerID,
+		followup.TaskRevision, followup.WaitSequence).Scan(&conversationID, &state, &eventTypes, &expiresAt, &private)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeConflict, "the selected step wait is no longer current")
+	}
+	if err != nil {
+		return fmt.Errorf("read selected step wait for Schedule follow-up: %w", err)
+	}
+	if !private || conversationID != followup.ConversationID {
+		return domain.NewError(domain.CodeForbidden, "Schedule follow-up conversation is unavailable")
+	}
+	if (state != string(task.WaitStatePrepared) && state != string(task.WaitStateActive)) ||
+		!expiresAt.After(time.Now().UTC()) || !expiresAt.After(*scheduledAt) || !containsString(eventTypes, followup.EventType) {
+		return domain.NewError(domain.CodeConflict, "the selected step wait does not match the Schedule follow-up")
+	}
+	return nil
 }
 
 func (s *Store) ListSchedules(ctx context.Context, ownerID string, hostIDs []string, status schedule.Status, page app.PageRequest) (app.SchedulePage, error) {
@@ -687,6 +740,13 @@ func (s *Store) CommitScheduleOccurrence(ctx context.Context, commit app.Schedul
 		if !due {
 			return nil
 		}
+		// An ordinary occurrence may create a conversation after authorization
+		// takes a SHARE lock on the user; take the insertion lock first.
+		if commit.Occurrence.Status == schedule.RunQueued && value.Followup == nil {
+			if err := lockConversationOwnerForInsertInTx(ctx, tx, value.OwnerID); err != nil {
+				return err
+			}
+		}
 		validAuthorization, err := validateScheduleAuthorizationInTx(ctx, tx, value.OwnerID, value.Authorization)
 		if err != nil {
 			return err
@@ -1138,7 +1198,26 @@ WHERE id=$1 AND task_id IS NULL AND status='followup_pending'`, runID, status)
 		if tag.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "Schedule follow-up run changed")
 		}
-		if err := updateScheduleFollowupAuthorizationInTx(ctx, tx, scheduleID, ownerID, false); err != nil {
+		var stepEvent bool
+		if result.Status == schedule.FollowupReceiptDispatched {
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schedule_followup_receipts receipt
+JOIN task_plan_step_wait_events event ON event.event_id=receipt.id AND event.owner_id=receipt.owner_id
+ AND event.task_id=receipt.task_id AND event.task_revision=receipt.task_revision AND event.wait_seq=receipt.wait_sequence
+ AND event.event_type=receipt.event_type AND event.source_kind='schedule' AND event.source_id=receipt.schedule_id
+ AND event.source_authorization_version=receipt.source_authorization_version
+WHERE receipt.id=$1 AND receipt.owner_id=$2 AND receipt.schedule_id=$3 AND receipt.status='dispatched')`,
+				receiptID, ownerID, scheduleID).Scan(&stepEvent); err != nil {
+				return err
+			}
+		}
+		if stepEvent {
+			// One-shot delivery is finished, but the authorized wake must remain
+			// consumable. Explicit cancellation still revokes the source version.
+			if _, err := tx.Exec(ctx, `UPDATE schedule_followups SET enabled=false,updated_at=clock_timestamp()
+WHERE schedule_id=$1 AND owner_id=$2 AND enabled`, scheduleID, ownerID); err != nil {
+				return fmt.Errorf("finish step wait Schedule follow-up: %w", err)
+			}
+		} else if err := updateScheduleFollowupAuthorizationInTx(ctx, tx, scheduleID, ownerID, false); err != nil {
 			return err
 		}
 		committed = true

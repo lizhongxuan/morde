@@ -262,8 +262,53 @@ WHERE wait.task_id=t.id AND wait.owner_id=t.owner_id AND wait.task_revision=t.cu
       AND root_session.checkpoint_digest=wait.checkpoint_digest)
 )`
 
+// A Task created by a conversation tool cannot run until the original Turn
+// has closed new dispatch, its own result is present in a persisted DSH
+// checkpoint, and every other already-dispatched operation has a receipt.
+// Ordinary queued Tasks have no handoff row and retain their existing path.
+const taskConversationHandoffClaimPredicate = `NOT EXISTS (
+  SELECT 1 FROM conversation_task_handoffs handoff
+  WHERE handoff.task_id=t.id AND handoff.owner_id=t.owner_id
+    AND NOT (
+      EXISTS (
+        SELECT 1 FROM conversation_main_agent_tool_calls call
+        JOIN conversation_message_routes route ON route.message_id=call.message_id
+          AND route.service_instance_id=call.service_instance_id
+          AND route.owner_id=call.owner_id AND route.actor_id=call.actor_id
+          AND route.conversation_id=call.conversation_id
+        JOIN conversation_main_agent_tool_checkpoint_results evidence
+          ON evidence.message_id=call.message_id AND evidence.session_id=call.session_id
+          AND evidence.call_id=call.call_id AND evidence.rendered_result_digest=call.rendered_result_digest
+        JOIN conversation_main_agent_checkpoint_pages page
+          ON page.service_instance_id=call.service_instance_id AND page.owner_id=call.owner_id
+          AND page.actor_id=call.actor_id AND page.conversation_id=call.conversation_id
+          AND page.session_id=call.session_id AND page.digest=evidence.checkpoint_digest
+          AND evidence.result_event_sequence BETWEEN page.from_sequence AND page.through_sequence
+        WHERE call.message_id=handoff.message_id AND call.session_id=handoff.session_id
+          AND call.call_id=handoff.call_id AND call.owner_id=handoff.owner_id
+          AND call.actor_id=handoff.actor_id AND call.conversation_id=handoff.conversation_id
+          AND call.tool_name='create_task' AND call.state='settled'
+          AND call.authorization_version=handoff.authorization_version
+          AND call.checkpoint_through_sequence=handoff.checkpoint_through_sequence
+          AND evidence.result_event_sequence>handoff.checkpoint_through_sequence
+          AND route.execution_version=2 AND route.main_agent_dispatch_closed AND route.state='routed'
+          AND EXISTS (SELECT 1 FROM conversation_messages source
+            WHERE source.id=handoff.message_id AND source.owner_id=handoff.owner_id
+              AND source.actor_id=handoff.actor_id AND source.conversation_id=handoff.conversation_id
+              AND source.task_id=handoff.task_id AND source.delivery_status='applied')
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM conversation_main_agent_tool_calls outstanding
+        WHERE outstanding.message_id=handoff.message_id AND outstanding.session_id=handoff.session_id
+          AND outstanding.call_id<>handoff.call_id AND outstanding.state IN ('dispatched','unknown')
+      )
+    )
+)`
+
 const taskQueuedClaimPredicate = `(t.status='queued' AND
 (t.waiting_reason<>'external_conditions' OR ` + taskExternalWaitClaimPredicate + `)
+AND (t.waiting_reason<>'plan_step_waits' OR ` + taskPlanStepWaitReadyClaimPredicate + `)
+AND ` + taskConversationHandoffClaimPredicate + `
 AND NOT EXISTS (SELECT 1 FROM task_model_recovery_schedules recovery
   WHERE recovery.task_id=t.id AND recovery.owner_id=t.owner_id AND recovery.task_revision=t.current_revision
     AND recovery.state='scheduled' AND recovery.not_before>clock_timestamp()))`
@@ -296,6 +341,70 @@ func (s *Store) withTaskSnapshot(ctx context.Context, fn func(pgx.Tx) error) err
 	return withTx(ctx, func(ctx context.Context) (pgx.Tx, error) {
 		return s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	}, fn)
+}
+
+// taskConversationPrivacyBlockedPredicate mirrors the materialized privacy
+// fences but also sees a committed revocation before a Task delivery path has
+// copied it to the Task row. A conversation match alone is not sufficient: the
+// Task must have a persisted handoff or fixed snapshot reference to that turn.
+const taskConversationPrivacyBlockedPredicate = `(
+  EXISTS (SELECT 1 FROM main_agent_reply_stages s
+    JOIN service_identity i ON i.singleton=true AND i.instance_id=s.service_instance_id
+    WHERE s.owner_id=t.owner_id AND s.actor_id=t.initiator_id AND s.conversation_id=t.conversation_id AND s.state='blocked'
+      AND (EXISTS (SELECT 1 FROM conversation_task_handoffs handoff
+          WHERE handoff.task_id=t.id AND handoff.owner_id=t.owner_id AND handoff.message_id=s.message_id)
+        OR EXISTS (SELECT 1 FROM task_events initial
+          WHERE initial.task_id=t.id AND initial.sequence=1
+            AND initial.payload#>'{conversation_context,message_ids}' @> jsonb_build_array(s.message_id))
+        OR EXISTS (SELECT 1 FROM main_agent_reply_stage_deliveries delivery
+          WHERE delivery.stage_id=s.stage_id AND EXISTS (SELECT 1 FROM task_events initial
+            WHERE initial.task_id=t.id AND initial.sequence=1
+              AND initial.payload#>'{conversation_context,message_ids}' @> jsonb_build_array(delivery.message_id)))))
+  OR EXISTS (SELECT 1 FROM main_agent_turn_privacy_fences f
+    JOIN service_identity i ON i.singleton=true AND i.instance_id=f.service_instance_id
+    WHERE f.owner_id=t.owner_id AND f.actor_id=t.initiator_id AND f.conversation_id=t.conversation_id AND f.state='blocked'
+      AND (EXISTS (SELECT 1 FROM conversation_task_handoffs handoff
+          WHERE handoff.task_id=t.id AND handoff.owner_id=t.owner_id AND handoff.message_id=f.message_id)
+        OR EXISTS (SELECT 1 FROM task_events initial
+          WHERE initial.task_id=t.id AND initial.sequence=1
+            AND initial.payload#>'{conversation_context,message_ids}' @> jsonb_build_array(f.message_id))
+        OR EXISTS (SELECT 1 FROM main_agent_reply_stages stage
+          JOIN main_agent_reply_stage_deliveries delivery ON delivery.stage_id=stage.stage_id
+          WHERE stage.message_id=f.message_id AND stage.owner_id=f.owner_id AND stage.actor_id=f.actor_id
+            AND stage.conversation_id=f.conversation_id AND EXISTS (SELECT 1 FROM task_events initial
+              WHERE initial.task_id=t.id AND initial.sequence=1
+                AND initial.payload#>'{conversation_context,message_ids}' @> jsonb_build_array(delivery.message_id)))))
+  OR EXISTS (SELECT 1 FROM main_agent_turn_privacy_revocations e
+    JOIN main_agent_turn_privacy_fences f ON f.message_id=e.message_id AND f.service_instance_id=e.service_instance_id
+      AND f.owner_id=e.owner_id AND f.actor_id=e.actor_id AND f.conversation_id=e.conversation_id
+      AND f.session_id=e.session_id AND f.authorization_version=e.authorization_version
+      AND f.authorization_digest=e.authorization_digest
+    JOIN service_identity i ON i.singleton=true AND i.instance_id=e.service_instance_id
+    WHERE e.owner_id=t.owner_id AND e.actor_id=t.initiator_id AND e.conversation_id=t.conversation_id
+      AND f.state IN ('active','blocked')
+      AND (EXISTS (SELECT 1 FROM conversation_task_handoffs handoff
+          WHERE handoff.task_id=t.id AND handoff.owner_id=t.owner_id AND handoff.message_id=e.message_id)
+        OR EXISTS (SELECT 1 FROM task_events initial
+          WHERE initial.task_id=t.id AND initial.sequence=1
+            AND initial.payload#>'{conversation_context,message_ids}' @> jsonb_build_array(e.message_id))
+        OR EXISTS (SELECT 1 FROM main_agent_reply_stages stage
+          JOIN main_agent_reply_stage_deliveries delivery ON delivery.stage_id=stage.stage_id
+          WHERE stage.message_id=e.message_id AND stage.owner_id=e.owner_id AND stage.actor_id=e.actor_id
+            AND stage.conversation_id=e.conversation_id AND EXISTS (SELECT 1 FROM task_events initial
+              WHERE initial.task_id=t.id AND initial.sequence=1
+                AND initial.payload#>'{conversation_context,message_ids}' @> jsonb_build_array(delivery.message_id)))))
+)`
+
+func taskConversationDeliveryBlockedReason(ctx context.Context, tx pgx.Tx, taskID, ownerID string) (string, error) {
+	query := `SELECT CASE WHEN t.conversation_delivery_blocked_reason IS NOT NULL
+  THEN t.conversation_delivery_blocked_reason
+  WHEN ` + taskConversationPrivacyBlockedPredicate + ` THEN 'privacy_context_blocked'
+  ELSE '' END FROM tasks t WHERE t.id=$1 AND t.owner_id=$2`
+	var reason string
+	if err := tx.QueryRow(ctx, query, taskID, ownerID).Scan(&reason); err != nil {
+		return "", err
+	}
+	return reason, nil
 }
 
 func loadTaskValidationEvidence(ctx context.Context, tx pgx.Tx, taskID string, revision int64, result string) (*app.TaskValidationEvidenceRecord, error) {
@@ -348,6 +457,22 @@ func (s *Store) GetTask(ctx context.Context, id, ownerID string) (app.TaskDetail
 		}
 		if !row.ProjectID.Valid && row.InitiatorID != row.OwnerID {
 			return domain.NewError(domain.CodeUnauthenticated, "personal task authorization is unavailable")
+		}
+		conversationDeliveryBlockedReason, err := taskConversationDeliveryBlockedReason(ctx, tx, id, taskOwnerID)
+		if err != nil {
+			return fmt.Errorf("read Task conversation delivery status: %w", err)
+		}
+		if conversationDeliveryBlockedReason != "" {
+			// The conversation's DSH checkpoint may contain privacy context that
+			// has since been revoked. Return only the safe status projection; never
+			// decrypt or expose its result, step evidence, or artifacts through the
+			// Task detail endpoint.
+			row.Result = ""
+			row.WaitingReason = "privacy_context_reset_required"
+			projected := rowTaskDomain(row)
+			projected.ConversationDeliveryBlockedReason = conversationDeliveryBlockedReason
+			result = app.TaskDetails{Task: projected, ConversationDeliveryBlockedReason: conversationDeliveryBlockedReason}
+			return nil
 		}
 		if row.Result != "" && s.operationResultSealer.Load() != nil {
 			identity := taskAssistantOutputIdentity(taskAssistantOutputKindResult, row.OwnerID, row.ID,
@@ -692,7 +817,21 @@ WHERE actor_id=$1 AND task_id=$2 AND task_revision=$3 AND message_id=$4`, ownerI
 		}
 		return nil
 	})
-	return result, err
+	if err != nil {
+		return app.TaskDetails{}, err
+	}
+	blocked, err := s.confirmTaskConversationPrivacyReads(ctx, ownerID, []string{id})
+	if err != nil {
+		return app.TaskDetails{}, err
+	}
+	if reason := blocked[id]; reason != "" {
+		projected := result.Task
+		projected.Result = ""
+		projected.WaitingReason = "privacy_context_reset_required"
+		projected.ConversationDeliveryBlockedReason = reason
+		result = app.TaskDetails{Task: projected, ConversationDeliveryBlockedReason: reason}
+	}
+	return result, nil
 }
 
 func currentTaskExternalWaitForOutcome(ctx context.Context, tx pgx.Tx, current task.Task, authorizationVersion int64) (*task.TaskWait, error) {
@@ -877,6 +1016,42 @@ func (s *Store) ListTasks(ctx context.Context, ownerID string, filter app.TaskLi
 			visibleRows = append(visibleRows, row)
 		}
 		items = mapRows(visibleRows, rowTaskDomain)
+		if len(items) > 0 {
+			ids := make([]string, 0, len(items))
+			for _, item := range items {
+				ids = append(ids, item.ID)
+			}
+			blockedQuery := `SELECT t.id,CASE WHEN t.conversation_delivery_blocked_reason IS NOT NULL
+  THEN t.conversation_delivery_blocked_reason
+  WHEN ` + taskConversationPrivacyBlockedPredicate + ` THEN 'privacy_context_blocked'
+  ELSE '' END FROM tasks t WHERE t.id=ANY($1::text[])
+AND (t.conversation_delivery_blocked_reason IS NOT NULL OR ` + taskConversationPrivacyBlockedPredicate + `)`
+			blockedRows, err := tx.Query(ctx, blockedQuery, ids)
+			if err != nil {
+				return fmt.Errorf("list blocked Task conversation delivery facts: %w", err)
+			}
+			blocked := make(map[string]string)
+			for blockedRows.Next() {
+				var taskID, reason string
+				if err := blockedRows.Scan(&taskID, &reason); err != nil {
+					blockedRows.Close()
+					return fmt.Errorf("read blocked Task conversation delivery fact: %w", err)
+				}
+				blocked[taskID] = reason
+			}
+			if err := blockedRows.Err(); err != nil {
+				blockedRows.Close()
+				return fmt.Errorf("iterate blocked Task conversation delivery facts: %w", err)
+			}
+			blockedRows.Close()
+			for index := range items {
+				if blocked[items[index].ID] != "" {
+					items[index].ConversationDeliveryBlockedReason = blocked[items[index].ID]
+					items[index].Result = ""
+					items[index].WaitingReason = "privacy_context_reset_required"
+				}
+			}
+		}
 		if err := populateTaskStepCounts(ctx, tx, items); err != nil {
 			return err
 		}
@@ -892,6 +1067,22 @@ func (s *Store) ListTasks(ctx context.Context, ownerID string, filter app.TaskLi
 	})
 	if err != nil {
 		return app.TaskPage{}, err
+	}
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.ID)
+	}
+	blocked, err := s.confirmTaskConversationPrivacyReads(ctx, ownerID, ids)
+	if err != nil {
+		return app.TaskPage{}, err
+	}
+	for index := range items {
+		if reason := blocked[items[index].ID]; reason != "" {
+			items[index].ConversationDeliveryBlockedReason = reason
+			items[index].Result = ""
+			items[index].WaitingReason = "privacy_context_reset_required"
+			delete(k2Projections, items[index].ID)
+		}
 	}
 	page := app.TaskPage{Items: items, K2Projections: k2Projections}
 	page.NextCursor = nextPageCursor(items, limit, func(value task.Task) (string, time.Time) { return value.ID, value.CreatedAt })
@@ -967,6 +1158,7 @@ func (s *Store) taskEventPage(ctx context.Context, ownerID, taskID string, after
 	err := s.withTaskSnapshot(ctx, func(tx pgx.Tx) error {
 		var current int64
 		var status string
+		var conversationDeliveryBlockedReason string
 		var taskOwnerID, initiatorID string
 		var projectID pgtype.Text
 		var err error
@@ -982,8 +1174,12 @@ func (s *Store) taskEventPage(ctx context.Context, ownerID, taskID string, after
 		if internalTool {
 			return missingTaskError()
 		}
-		err = tx.QueryRow(ctx, `SELECT COALESCE(host_id, ''), status, event_seq,project_id,initiator_id FROM tasks WHERE id=$1 AND owner_id=$2`, taskID, taskOwnerID).
-			Scan(&result.HostID, &status, &current, &projectID, &initiatorID)
+		eventStateQuery := `SELECT COALESCE(t.host_id, ''), t.status, t.event_seq,t.project_id,t.initiator_id,
+CASE WHEN t.conversation_delivery_blocked_reason IS NOT NULL THEN t.conversation_delivery_blocked_reason
+  WHEN ` + taskConversationPrivacyBlockedPredicate + ` THEN 'privacy_context_blocked' ELSE '' END
+FROM tasks t WHERE t.id=$1 AND t.owner_id=$2`
+		err = tx.QueryRow(ctx, eventStateQuery, taskID, taskOwnerID).
+			Scan(&result.HostID, &status, &current, &projectID, &initiatorID, &conversationDeliveryBlockedReason)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return missingTaskError()
 		}
@@ -995,6 +1191,7 @@ func (s *Store) taskEventPage(ctx context.Context, ownerID, taskID string, after
 		}
 		result.Status = task.Status(status)
 		result.CurrentSequence = current
+		result.ConversationDeliveryBlockedReason = conversationDeliveryBlockedReason
 		if after > current {
 			return domain.InvalidArgument("after", "event cursor is ahead of the task")
 		}
@@ -1013,7 +1210,20 @@ func (s *Store) taskEventPage(ctx context.Context, ownerID, taskID string, after
 		result.Items = mapRows(rows, taskEventDomain)
 		return nil
 	})
-	return result, err
+	if err != nil {
+		return app.TaskEventPage{}, err
+	}
+	blocked, err := s.confirmTaskConversationPrivacyReads(ctx, ownerID, []string{taskID})
+	if err != nil {
+		return app.TaskEventPage{}, err
+	}
+	if reason := blocked[taskID]; reason != "" {
+		result.ConversationDeliveryBlockedReason = reason
+		for index := range result.Items {
+			result.Items[index].Payload = []byte(`{}`)
+		}
+	}
+	return result, nil
 }
 
 func (s *Store) AppendAssistantTextDelta(ctx context.Context, delta app.AssistantTextDelta) (task.Event, error) {
@@ -1592,7 +1802,9 @@ WHERE task_id=$1 AND task_revision=$2 AND state='prepared' AND lease_version=$3)
 			return domain.NewError(domain.CodeConflict, "another Task wait is already being committed under this lease")
 		}
 		var waitSequence int64
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(wait_seq),0)+1 FROM task_external_waits WHERE task_id=$1 AND task_revision=$2`,
+		if err := tx.QueryRow(ctx, `SELECT GREATEST(
+COALESCE((SELECT MAX(wait_seq) FROM task_external_waits WHERE task_id=$1 AND task_revision=$2),0),
+COALESCE((SELECT MAX(wait_seq) FROM task_plan_step_waits WHERE task_id=$1 AND task_revision=$2),0))+1`,
 			registration.TaskID, registration.TaskRevision).Scan(&waitSequence); err != nil {
 			return fmt.Errorf("allocate Task wait generation: %w", err)
 		}
@@ -1767,6 +1979,15 @@ func (s *Store) RecordTaskWaitEvent(ctx context.Context, event task.TaskWaitEven
 	if err := event.Validate(); err != nil {
 		return false, domain.InvalidArgument("task_wait_event", "Task wait event is invalid")
 	}
+	var stepWait bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_plan_step_waits
+WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND wait_seq=$4)`,
+		event.TaskID, event.OwnerID, event.TaskRevision, event.WaitSequence).Scan(&stepWait); err != nil {
+		return false, fmt.Errorf("identify Task wait event target: %w", err)
+	}
+	if stepWait {
+		return s.RecordTaskPlanStepWaitEvent(ctx, event)
+	}
 	var accepted bool
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
 		var ownerID, status, waitingReason, conversationID string
@@ -1779,6 +2000,19 @@ FROM tasks WHERE id=$1 FOR UPDATE`, event.TaskID).Scan(&ownerID, &status, &waiti
 		}
 		if err != nil {
 			return fmt.Errorf("read Task before recording wait event: %w", err)
+		}
+		// Both wait types serialize on the Task row. Never let a concurrent
+		// step registration or the same event ID fall through to the old path.
+		var stepTarget, stepEvent bool
+		if err := tx.QueryRow(ctx, `SELECT
+EXISTS(SELECT 1 FROM task_plan_step_waits WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND wait_seq=$4),
+EXISTS(SELECT 1 FROM task_plan_step_wait_events WHERE task_id=$1 AND event_id=$5)`,
+			event.TaskID, event.OwnerID, event.TaskRevision, event.WaitSequence, event.EventID).
+			Scan(&stepTarget, &stepEvent); err != nil {
+			return fmt.Errorf("check step wait event identity: %w", err)
+		}
+		if stepTarget || stepEvent {
+			return domain.NewError(domain.CodeIdempotencyConflict, "Task wait event belongs to a step wait")
 		}
 		var priorRevision, priorSequence, priorTaskAuthorizationVersion, priorSourceAuthorizationVersion int64
 		var priorOwnerID, priorType, priorSourceKind, priorSourceID string
@@ -2312,6 +2546,9 @@ WHERE task_id=$1 AND state IN ('prepared','active','ready') AND (task_revision<>
 		if _, err := tx.Exec(ctx, `UPDATE task_operations SET lease_version=$2, updated_at=clock_timestamp() WHERE task_id=$1 AND status='unknown'`, id, newVersion); err != nil {
 			return fmt.Errorf("adopt unknown operations: %w", err)
 		}
+		if err := markTaskPlanAttemptUnknownHostOperationsInTx(ctx, tx, id); err != nil {
+			return err
+		}
 		if oldVersion > 0 {
 			if err := interruptAssistantMessageSnapshot(ctx, tx, id, "", true); err != nil {
 				return err
@@ -2381,6 +2618,9 @@ WHERE id=$1 AND current_revision=desired_revision RETURNING event_seq`, id, work
 			return fmt.Errorf("read claimed task: %w", err)
 		}
 		claimed = rowTaskDomain(row)
+		if claimed.ProgressContractVersion < 0 || claimed.ProgressContractVersion > 1 {
+			return domain.NewError(domain.CodeInvalidState, "Task progress contract is invalid")
+		}
 		if hasRecoveryIntent {
 			intentCopy := recoveryIntent
 			claimed.ModelRecovery = &intentCopy
@@ -3426,31 +3666,44 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 		if err != nil {
 			return err
 		}
+		conversationDeliveryBlocked := false
 		if message := progress.AssistantMessage; message != nil {
 			// Message acceptance locks the conversation first; use the same order so
 			// concurrent user and assistant messages cannot deadlock.
-			var locked string
-			err := tx.QueryRow(ctx, `SELECT c.id FROM conversations c JOIN tasks t
+			var locked, conversationOwnerID, conversationActorID string
+			err := tx.QueryRow(ctx, `SELECT c.id,t.owner_id,t.initiator_id FROM conversations c JOIN tasks t
 ON t.conversation_id=c.id AND t.owner_id=c.owner_id
 WHERE t.id=$1 AND c.id=$2 AND c.owner_id=$3 FOR UPDATE OF c`,
-				progress.TaskID, message.ConversationID, message.OwnerID).Scan(&locked)
+				progress.TaskID, message.ConversationID, message.OwnerID).Scan(&locked, &conversationOwnerID, &conversationActorID)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.InvalidArgument("assistant_message", "assistant message does not belong to the task")
 			}
 			if err != nil {
 				return fmt.Errorf("lock assistant message conversation: %w", err)
 			}
+			var blockedReason string
+			blockedReason, err = taskConversationDeliveryBlockedReason(ctx, tx, progress.TaskID, conversationOwnerID)
+			if err != nil {
+				return err
+			}
+			conversationDeliveryBlocked = blockedReason != ""
 		} else if progress.PublishResultMessage {
-			var locked string
-			err := tx.QueryRow(ctx, `SELECT c.id FROM conversations c JOIN tasks t
+			var locked, conversationOwnerID, conversationActorID string
+			err := tx.QueryRow(ctx, `SELECT c.id,t.owner_id,t.initiator_id FROM conversations c JOIN tasks t
 ON t.conversation_id=c.id AND t.owner_id=c.owner_id
-WHERE t.id=$1 FOR UPDATE OF c`, progress.TaskID).Scan(&locked)
+WHERE t.id=$1 FOR UPDATE OF c`, progress.TaskID).Scan(&locked, &conversationOwnerID, &conversationActorID)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.NewError(domain.CodeNotFound, "task conversation not found")
 			}
 			if err != nil {
 				return fmt.Errorf("lock completed task conversation: %w", err)
 			}
+			var blockedReason string
+			blockedReason, err = taskConversationDeliveryBlockedReason(ctx, tx, progress.TaskID, conversationOwnerID)
+			if err != nil {
+				return err
+			}
+			conversationDeliveryBlocked = blockedReason != ""
 		}
 		var current sqlcgen.Task
 		var activeTimeNow time.Time
@@ -3459,7 +3712,7 @@ budget_active_seconds, budget_tool_calls, budget_model_tokens, usage_active_seco
 lease_version, lease_expires_at, event_seq, current_step, result, waiting_reason, created_at, updated_at, finished_at, application_id,
 execution_location, agent_session_id, auth_version, auth_expires_at, workspace_id, input_revision, workspace_checkpoint_revision,
 agent_instance_id,agent_generation,checkpoint_through_seq,checkpoint_digest,
-workspace_owner_id,workspace_project_resource_version,active_time_accounted_until,active_time_attempt_started_at,clock_timestamp()
+workspace_owner_id,workspace_project_resource_version,active_time_accounted_until,active_time_attempt_started_at,progress_contract_version,clock_timestamp()
 FROM tasks WHERE id=$1 FOR UPDATE`, progress.TaskID).Scan(
 			&current.ID, &current.OwnerID, &current.ConversationID, &current.ProjectID, &current.InitiatorID, &current.HostID, &current.ModelID, &current.Objective, &current.Status,
 			&current.AuthKind, &current.AuthTokenID, &current.AuthScopes, &current.AuthClientInstallationID, &current.BudgetActiveSeconds, &current.BudgetToolCalls,
@@ -3469,7 +3722,7 @@ FROM tasks WHERE id=$1 FOR UPDATE`, progress.TaskID).Scan(
 			&current.ExecutionLocation, &current.AgentSessionID, &current.AuthVersion, &current.AuthExpiresAt, &current.WorkspaceID, &current.InputRevision, &current.WorkspaceCheckpointRevision,
 			&current.AgentInstanceID, &current.AgentGeneration, &current.CheckpointThroughSeq, &current.CheckpointDigest,
 			&current.WorkspaceOwnerID, &current.WorkspaceProjectResourceVersion, &current.ActiveTimeAccountedUntil,
-			&current.ActiveTimeAttemptStartedAt, &activeTimeNow)
+			&current.ActiveTimeAttemptStartedAt, &current.ProgressContractVersion, &activeTimeNow)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return missingTaskError()
 		}
@@ -3586,6 +3839,10 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, progress.TaskID, current
 			return toolCallUsageBudgetExceeded(progress.Usage.ToolCalls, int64(current.BudgetToolCalls))
 		}
 		currentTask := rowTaskDomain(current)
+		// The locked progress query reads revisions separately for the lease
+		// fence; use that value instead of the unscanned sqlc row defaults.
+		currentTask.CurrentRevision = &currentRevision
+		currentTask.DesiredRevision = &currentRevision
 		activeSeconds := current.UsageActiveSeconds
 		activeSecondsSettled := int64(0)
 		var nextActiveTimeAccountedUntil *time.Time
@@ -3987,6 +4244,11 @@ WHERE host_id=$1 AND workspace_id=$2 FOR SHARE`, current.HostID.String, current.
 		}
 		if progress.Status == task.StatusCompleted && progress.Event.Type == "task.result" && completionCandidate != nil {
 			if err := verifyTaskCompletionWorkspaceCandidate(ctx, tx, current, currentRevision, progress.CurrentStep, *completionCandidate); err != nil {
+				return err
+			}
+		}
+		if progress.Status == task.StatusCompleted {
+			if err := requireTaskPlanDAGCompletionInTx(ctx, tx, currentTask); err != nil {
 				return err
 			}
 		}
@@ -4474,48 +4736,54 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending')`, clarific
 			}
 			storedMessage := *message
 			storedMessage.Content = messageRecord.Projection
-			if err := insertMessage(ctx, tx, storedMessage); err != nil {
-				return err
-			}
-			snapshotCompleted, err := s.completeAssistantMessageSnapshot(ctx, tx, progress.TaskID, progress.CurrentStep,
-				currentRevision, storedMessage, message.Content)
-			if err != nil {
-				return err
-			}
-			if snapshotCompleted {
-				snapshotIdentity := taskAssistantOutputIdentity("assistant_snapshot", current.OwnerID, current.ID,
-					current.ConversationID, message.ID, progress.CurrentStep, currentRevision)
-				snapshotRecord, err := s.sealTaskAssistantOutput(snapshotIdentity, message.Content)
+			if conversationDeliveryBlocked {
+				if err := interruptAssistantMessageSnapshot(ctx, tx, progress.TaskID, progress.CurrentStep, false); err != nil {
+					return err
+				}
+			} else {
+				if err := insertMessage(ctx, tx, storedMessage); err != nil {
+					return err
+				}
+				snapshotCompleted, err := s.completeAssistantMessageSnapshot(ctx, tx, progress.TaskID, progress.CurrentStep,
+					currentRevision, storedMessage, message.Content)
 				if err != nil {
 					return err
 				}
-				if err := s.saveTaskAssistantOutput(ctx, tx, snapshotIdentity, snapshotRecord); err != nil {
+				if snapshotCompleted {
+					snapshotIdentity := taskAssistantOutputIdentity("assistant_snapshot", current.OwnerID, current.ID,
+						current.ConversationID, message.ID, progress.CurrentStep, currentRevision)
+					snapshotRecord, err := s.sealTaskAssistantOutput(snapshotIdentity, message.Content)
+					if err != nil {
+						return err
+					}
+					if err := s.saveTaskAssistantOutput(ctx, tx, snapshotIdentity, snapshotRecord); err != nil {
+						return err
+					}
+				}
+				messagePayload, err := json.Marshal(map[string]any{
+					"role": "assistant", "message_id": message.ID, "turn_id": progress.CurrentStep,
+					"task_revision": currentRevision, "done": true,
+				})
+				if err != nil {
+					return fmt.Errorf("encode completed assistant message event: %w", err)
+				}
+				var messageSequence int64
+				err = tx.QueryRow(ctx, `UPDATE tasks SET event_seq=event_seq+1, updated_at=clock_timestamp()
+WHERE id=$1 AND owner_id=$2 AND status='running' AND lease_owner=$3 AND lease_version=$4
+AND lease_expires_at > clock_timestamp() RETURNING event_seq`,
+					progress.TaskID, current.OwnerID, progress.LeaseOwner, progress.LeaseVersion).Scan(&messageSequence)
+				if err != nil {
+					return fmt.Errorf("advance task event sequence for assistant message: %w", err)
+				}
+				if err := insertTaskEvent(ctx, tx, task.Event{
+					TaskID: progress.TaskID, Sequence: messageSequence, Type: "task.message", Payload: messagePayload,
+				}); err != nil {
 					return err
 				}
 			}
-			messagePayload, err := json.Marshal(map[string]any{
-				"role": "assistant", "message_id": message.ID, "turn_id": progress.CurrentStep,
-				"task_revision": currentRevision, "done": true,
-			})
-			if err != nil {
-				return fmt.Errorf("encode completed assistant message event: %w", err)
-			}
-			var messageSequence int64
-			err = tx.QueryRow(ctx, `UPDATE tasks SET event_seq=event_seq+1, updated_at=clock_timestamp()
-WHERE id=$1 AND owner_id=$2 AND status='running' AND lease_owner=$3 AND lease_version=$4
-AND lease_expires_at > clock_timestamp() RETURNING event_seq`,
-				progress.TaskID, current.OwnerID, progress.LeaseOwner, progress.LeaseVersion).Scan(&messageSequence)
-			if err != nil {
-				return fmt.Errorf("advance task event sequence for assistant message: %w", err)
-			}
-			if err := insertTaskEvent(ctx, tx, task.Event{
-				TaskID: progress.TaskID, Sequence: messageSequence, Type: "task.message", Payload: messagePayload,
-			}); err != nil {
-				return err
-			}
 		}
 		variantAssistantMessageID := ""
-		reviewableResult := !internalTool && progress.Status == task.StatusCompleted && progress.Event.Type == "task.result" &&
+		reviewableResult := !conversationDeliveryBlocked && !internalTool && progress.Status == task.StatusCompleted && progress.Event.Type == "task.result" &&
 			strings.TrimSpace(progress.Result) != "" && len(progress.Result) <= app.MaxAssistantMessageBytes &&
 			utf8.ValidString(progress.Result) && !strings.ContainsRune(progress.Result, '\x00')
 		if reviewableResult {
@@ -4530,7 +4798,7 @@ WHERE task_id=$1 AND sequence=$2 AND event_type='task.result'`, progress.TaskID,
 				return err
 			}
 		}
-		if progress.PublishResultMessage && progress.Status == task.StatusCompleted {
+		if progress.PublishResultMessage && progress.Status == task.StatusCompleted && !conversationDeliveryBlocked {
 			if current.ExecutionLocation != "server" {
 				return domain.NewError(domain.CodeInvalidState, "completed assistant result requires server execution")
 			}
@@ -4713,11 +4981,19 @@ WHERE task_id=$1 AND message_id=$4 AND status='completed'`, progress.TaskID, tas
 		if err := tx.QueryRow(ctx, `SELECT created_at FROM task_events WHERE task_id=$1 AND sequence=$2`, progress.TaskID, sequence).Scan(&createdAt); err != nil {
 			return fmt.Errorf("read committed task event time: %w", err)
 		}
-		if message := progress.AssistantMessage; message != nil {
+		if message := progress.AssistantMessage; message != nil && !conversationDeliveryBlocked {
 			if err := recordAccountObjectChanges(ctx, tx,
 				accountObjectChange{OwnerID: current.OwnerID, ObjectType: "conversation", ObjectID: current.ConversationID, Operation: "upsert"},
 				accountObjectChange{OwnerID: current.OwnerID, ObjectType: "message", ObjectID: message.ID, Operation: "upsert"},
 			); err != nil {
+				return err
+			}
+		}
+		if conversationDeliveryBlocked {
+			// Add the safe privacy status event after this progress transaction's
+			// own event(s), so its sequence follows the committed work result while
+			// the helper atomically records the marker and cross-device change.
+			if _, err := markTaskConversationDeliveryBlockedInTx(ctx, tx, current.ID, current.OwnerID); err != nil {
 				return err
 			}
 		}
@@ -5760,6 +6036,11 @@ WHERE id=$1 AND task_id=$2 AND lease_version=$6`, operation.ID, update.TaskID, s
 		}
 		if err != nil {
 			return fmt.Errorf("update task operation: %w", err)
+		}
+		if update.Status == task.OperationUnknown {
+			if err := markTaskPlanAttemptSourceUnknownInTx(ctx, tx, update.TaskID, planStepExecutionOperation, operation.ID); err != nil {
+				return err
+			}
 		}
 		payloadValue := map[string]any{"operation_id": operation.ID, "operation_key": update.OperationKey, "status": string(update.Status)}
 		if adoptingPrepared {

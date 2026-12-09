@@ -709,6 +709,21 @@ export class WorkerIPC {
       }
       return
     }
+    if (frame.type === 'tool_wait_registered') {
+      const pending = this.pending.get(frame.id)
+      const keys = ['type', ...Object.keys(pending?.identity ?? {}), 'id', 'call_id', 'attempt_id', 'wait_seq']
+      if (!pending || pending.kind !== 'tool_result' || pending.abandoned || pending.allowDurableWait !== true ||
+          pending.name !== 'morde_task_wait' || pending.identity.session_id === this.startFrame?.session_id ||
+          !exactKeys(frame, keys) || !Object.entries(pending.identity).every(([key, value]) => frame[key] === value) ||
+          frame.call_id !== pending.callID || !/^pa_[a-f0-9]{32}$/.test(frame.attempt_id ?? '') ||
+          !Number.isSafeInteger(frame.wait_seq) || frame.wait_seq < 1 ||
+          pending.waitRegistration && (pending.waitRegistration.attemptID !== frame.attempt_id || pending.waitRegistration.waitSeq !== frame.wait_seq)) {
+        throw new Error('invalid durable child wait registration')
+      }
+      clearTimeout(pending.timer)
+      pending.waitRegistration = { attemptID: frame.attempt_id, waitSeq: frame.wait_seq }
+      return
+    }
     if (frame.type === 'tool_result') {
       const pending = this.pending.get(frame.id)
       if (!pending || pending.kind !== 'tool_result') throw new Error('unknown tool response')
@@ -717,7 +732,9 @@ export class WorkerIPC {
       let images
       try { images = decodeToolImages(Object.hasOwn(frame, 'images') ? frame.images : [], pending.name) } catch {}
       const addedBytes = images?.reduce((total, item) => total + (this.images.has(item.attachment.attachmentId) ? 0 : item.bytes.length), 0)
-      const standardKeys = ['agent_id', 'authorization_version', 'call_id', 'generation', 'id', 'output', 'owner_id', 'session_id', 'status', 'task_id', 'type']
+      const standardKeys = pending.identity.context_role === 'main_conversation'
+        ? ['type', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'id', 'call_id', 'status', 'output']
+        : ['agent_id', 'authorization_version', 'call_id', 'generation', 'id', 'output', 'owner_id', 'session_id', 'status', 'task_id', 'type']
       const ordinaryKeys = exactKeys(frame, standardKeys) || exactKeys(frame, [...standardKeys, 'images'])
       const deferred = frame.status === 'deferred'
       const valid = images !== undefined && (pending.abandoned || addedBytes !== undefined && this.imageCacheBytes + addedBytes <= MAX_TOOL_IMAGE_CACHE_BYTES) &&
@@ -1026,7 +1043,7 @@ export class WorkerIPC {
   }
 
   async toolCall(identity, through, callID, name, args, signal,
-    { recovering = false, currentTaskTurnMessageID = '', onWaiting, onTimeout } = {}) {
+    { recovering = false, currentTaskTurnMessageID = '', allowDurableWait = false, onWaiting, onTimeout } = {}) {
     if (this.cancelled) throw abortError()
     if (!Number.isSafeInteger(through) || through < 0 || typeof callID !== 'string' || !callID ||
         Buffer.byteLength(callID) > 256 || typeof name !== 'string' || !name || !isObject(args) ||
@@ -1037,7 +1054,7 @@ export class WorkerIPC {
     const id = randomUUID()
     const result = deferred()
     void result.promise.catch(() => {})
-    const pending = { ...result, timer: undefined, kind: 'tool_result', identity, callID, name, recovering }
+    const pending = { ...result, timer: undefined, kind: 'tool_result', identity, callID, name, recovering, allowDurableWait }
     const timer = setTimeout(() => {
       this.abandonToolResult(id, pending)
       notifyIPCTimeout(onTimeout, 'tool_call', sha256(`tool_call\n${name}\n${JSON.stringify(args)}`))
@@ -1290,7 +1307,11 @@ export class WorkerIPC {
         throw new Error('model call does not match the coordinator purpose')
       }
     } else if (identity.context_role === 'main_conversation') {
-      if (!validMainConversationIdentity(identity) || !Array.isArray(request.tools) || request.tools.length !== 0 ||
+      const expectedTools = purpose === 'compaction' ? [] : (this.startFrame?.tools ?? [])
+      const names = Array.isArray(request.tools) ? request.tools.map(tool => tool?.name) : []
+      if (!validMainConversationIdentity(identity) || !Array.isArray(request.tools) ||
+          names.length !== expectedTools.length || new Set(names).size !== names.length ||
+          names.some(name => !expectedTools.some(tool => tool.name === name)) ||
           id !== mainConversationModelCallID(identity.conversation_id, this.startFrame.message_id, identity.session_id, through)) {
         throw new Error('model call does not match the main conversation fence')
       }

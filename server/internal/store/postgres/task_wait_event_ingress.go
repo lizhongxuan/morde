@@ -59,7 +59,7 @@ FROM task_external_waits WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 A
 		request.TaskID, request.OwnerID, request.TaskRevision, request.WaitSequence).Scan(&state,
 		&allowedEventTypes, &notExpired, &leaseOwner, &leaseVersion, &waitAuthorizationVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, domain.NewError(domain.CodeConflict, "task wait is no longer active")
+		return s.authorizeTaskPlanStepWaitEvent(ctx, request, taskAuthorizationVersion)
 	}
 	if err != nil {
 		return 0, fmt.Errorf("read Task wait event target: %w", err)

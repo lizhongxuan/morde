@@ -66,12 +66,23 @@ private final class IOS03ExternalWaitPortalFixture {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "morde.ios03.external-wait-portal-fixture")
     private let resultConfirmationFixture: Bool
+    private let privacyTaskFixture: Bool
+    private let externalWaitTransitionFixture: Bool
+    private let stepWaitFixture: Bool
     private let confirmationLock = NSLock()
     private var confirmationRequestCount = 0
+    private var privacyTaskStage = 0
+    private var externalWaitStage = 0
+    private var externalWaitEventRequests = 0
+    private var externalWaitTaskSnapshotRequests = 0
     private(set) var origin = ""
 
-    init(resultConfirmationFixture: Bool = false) throws {
+    init(resultConfirmationFixture: Bool = false, privacyTaskFixture: Bool = false,
+         externalWaitTransitionFixture: Bool = false, stepWaitFixture: Bool = false) throws {
         self.resultConfirmationFixture = resultConfirmationFixture
+        self.privacyTaskFixture = privacyTaskFixture
+        self.externalWaitTransitionFixture = externalWaitTransitionFixture
+        self.stepWaitFixture = stepWaitFixture
         let listener = try NWListener(using: .tcp, on: .any)
         self.listener = listener
         let started = DispatchSemaphore(value: 0)
@@ -111,6 +122,42 @@ private final class IOS03ExternalWaitPortalFixture {
     func recordedResultConfirmationRequests() -> Int {
         confirmationLock.lock(); defer { confirmationLock.unlock() }
         return confirmationRequestCount
+    }
+
+    func advancePrivacyTask(to stage: Int) {
+        confirmationLock.lock(); privacyTaskStage = stage; confirmationLock.unlock()
+    }
+
+    func advanceExternalWait(to stage: Int) {
+        confirmationLock.lock(); externalWaitStage = stage; confirmationLock.unlock()
+    }
+
+    func externalWaitEventRequestCount() -> Int {
+        confirmationLock.lock(); defer { confirmationLock.unlock() }
+        return externalWaitEventRequests
+    }
+
+    func externalWaitTaskSnapshotRequestCount() -> Int {
+        confirmationLock.lock(); defer { confirmationLock.unlock() }
+        return externalWaitTaskSnapshotRequests
+    }
+
+    private func currentPrivacyTaskStage() -> Int {
+        confirmationLock.lock(); defer { confirmationLock.unlock() }
+        return privacyTaskStage
+    }
+
+    private func currentExternalWaitStage() -> Int {
+        confirmationLock.lock(); defer { confirmationLock.unlock() }
+        return externalWaitStage
+    }
+
+    private func recordExternalWaitEventRequest() {
+        confirmationLock.lock(); externalWaitEventRequests += 1; confirmationLock.unlock()
+    }
+
+    private func recordExternalWaitTaskSnapshotRequest() {
+        confirmationLock.lock(); externalWaitTaskSnapshotRequests += 1; confirmationLock.unlock()
     }
 
     private func serve(_ connection: NWConnection) {
@@ -208,12 +255,30 @@ private final class IOS03ExternalWaitPortalFixture {
             return Response(status: 200, body: Data(#"{"items":[{"id":"c1234567","host_id":null,"title":"Local external wait fixture","is_main":true}],"next_cursor":null}"#.utf8), headers: [:])
         }
         if method == "GET", path == "/api/conversations/c1234567/messages" {
+            if privacyTaskFixture {
+                return Response(status: 200, body: Data(#"{"items":[{"id":"m0000201","conversation_id":"c1234567","sequence":1,"task_id":"q0000202","role":"user","content":"请处理这个本地测试任务","delivery_status":"applied","created_at":"2026-11-04T00:00:00Z"}],"next_cursor":null}"#.utf8), headers: [:])
+            }
             if resultConfirmationFixture {
                 return Response(status: 200, body: Data(#"{"items":[{"id":"m0000201","conversation_id":"c1234567","task_id":null,"role":"user","content":"Confirm the synthetic result.","status":"completed","created_at":"2026-11-04T00:00:00Z"},{"id":"m0000202","conversation_id":"c1234567","task_id":null,"related_task_id":"q0000202","role":"assistant","content":"The synthetic task is complete.","delivery_status":"applied","output_status":"completed","output_task_revision":1,"created_at":"2026-11-04T00:00:01Z"}],"next_cursor":null}"#.utf8), headers: [:])
             }
             return Response(status: 200, body: Data(#"{"items":[{"id":"m0000201","conversation_id":"c1234567","task_id":null,"role":"user","content":"Wait for the connector and demo workspace.","status":"completed","created_at":"2026-11-04T00:00:00Z"}],"next_cursor":null}"#.utf8), headers: [:])
         }
         if method == "GET", path == "/api/conversations/c1234567/tasks" || path == "/api/tasks" {
+            if externalWaitTransitionFixture {
+                recordExternalWaitTaskSnapshotRequest()
+                let stage = currentExternalWaitStage()
+                var items = [Self.externalWaitTask(stage: stage)]
+                if stepWaitFixture { items.append(Self.stepWaitTask) }
+                return Response(status: 200, body: Self.page(items), headers: [:])
+            }
+            if stepWaitFixture {
+                return Response(status: 200, body: Self.page(Self.tasks + [Self.stepWaitTask]), headers: [:])
+            }
+            if privacyTaskFixture {
+                let stage = currentPrivacyTaskStage()
+                let items = path == "/api/tasks" || stage == 0 ? [Self.privacyTask(stage)] : []
+                return Response(status: 200, body: Self.page(items), headers: [:])
+            }
             if resultConfirmationFixture { return Response(status: 200, body: Self.page([Self.resultConfirmationTask]), headers: [:]) }
             return Response(status: 200, body: Self.page(Self.tasks), headers: [:])
         }
@@ -223,6 +288,28 @@ private final class IOS03ExternalWaitPortalFixture {
         }
         if resultConfirmationFixture, method == "GET", path == "/api/tasks/q0000202" {
             return Response(status: 200, body: Self.json(Self.resultConfirmationTask), headers: [:])
+        }
+        if privacyTaskFixture, method == "GET", path == "/api/tasks/q0000202" {
+            return Response(status: 200, body: Self.json(Self.privacyTask(currentPrivacyTaskStage())), headers: [:])
+        }
+        if privacyTaskFixture, method == "GET", path == "/api/tasks/q0000202/events" {
+            let stage = currentPrivacyTaskStage()
+            let body = stage == 0 ? ": keep-alive\n\n" :
+                "id: 8\nevent: task.status\ndata: {\"task_id\":\"q0000202\",\"sequence\":8,\"type\":\"task.status\",\"created_at\":\"2026-11-04T00:00:08Z\",\"payload\":{}}\n\n"
+            return Response(status: 200, body: Data(body.utf8), headers: ["Content-Type": "text/event-stream"])
+        }
+        if externalWaitTransitionFixture, method == "GET", path == "/api/tasks/q0000201/events" {
+            recordExternalWaitEventRequest()
+            let body = currentExternalWaitStage() == 0 ? ": keep-alive\n\n" :
+                "id: 5\nevent: task.status\ndata: {\"task_id\":\"q0000201\",\"sequence\":5,\"type\":\"task.status\",\"created_at\":\"2026-11-04T00:00:08Z\",\"payload\":{\"status\":\"queued\"}}\n\n"
+            return Response(status: 200, body: Data(body.utf8), headers: ["Content-Type": "text/event-stream"])
+        }
+        if externalWaitTransitionFixture, method == "GET", path == "/api/tasks/q0000201" {
+            recordExternalWaitTaskSnapshotRequest()
+            return Response(status: 200, body: Self.json(Self.externalWaitTask(stage: currentExternalWaitStage())), headers: [:])
+        }
+        if stepWaitFixture, method == "GET", path == "/api/tasks/q0000203" {
+            return Response(status: 200, body: Self.json(Self.stepWaitTask), headers: [:])
         }
         if method == "GET", let task = Self.tasks.first(where: { item in
             guard let id = item["id"] as? String else { return false }
@@ -275,6 +362,38 @@ private final class IOS03ExternalWaitPortalFixture {
         return [active, stale]
     }()
 
+    private static func externalWaitTask(stage: Int) -> [String: Any] {
+        var task = tasks[0]
+        task["event_sequence"] = stage == 0 ? 4 : 5
+        task["external_wait"] = [
+            "task_revision": 2, "wait_sequence": 17, "state": stage == 0 ? "active" : "ready",
+            "requirements": ["Connector authorization is restored", "The demo workspace is available"],
+            "wake_event_types": ["connector_state_changed", "device_online", "external_confirmation",
+                                 "resource_changed", "workspace_changed"],
+            "recheck_at": "2030-04-05T06:07:08Z", "expires_at": "2030-04-06T06:07:08Z",
+            "expiry_action": "pause",
+        ]
+        return task
+    }
+
+    private static let stepWaitTask: [String: Any] = [
+        "id": "q0000203", "conversation_id": "c1234567", "host_id": NSNull(),
+        "execution_location": "server", "workspace_id": NSNull(), "input_revision": NSNull(),
+        "objective": "Wait for the synthetic connector status", "status": "queued", "event_sequence": 3,
+        "current_revision": 1, "desired_revision": 1, "current_revision_started": true,
+        "current_step": "Wait for connector authorization", "waiting_reason": "plan_step_waits", "step_count": 2,
+        "completed_step_count": 1,
+        "steps": [
+            ["id": "s0000202", "sequence": 1, "kind": "agent", "status": "succeeded",
+             "title": "Check the local connector", "summary": "The first step completed.",
+             "created_at": "2026-11-04T00:00:01Z"],
+            ["id": "s0000203", "sequence": 2, "kind": "wait", "status": "queued",
+             "title": "Wait for connector authorization", "summary": "The step is waiting for the configured condition.",
+             "created_at": "2026-11-04T00:00:02Z"],
+        ],
+        "artifacts": [], "updated_at": "2026-11-04T00:00:03Z",
+    ]
+
     private static let resultConfirmationTask: [String: Any] = [
         "id": "q0000202", "owner_id": "u_localtest1", "initiator_id": "u_localtest1",
         "conversation_id": "c1234567", "host_id": NSNull(), "execution_location": "server",
@@ -288,6 +407,27 @@ private final class IOS03ExternalWaitPortalFixture {
         "current_step": NSNull(), "waiting_reason": NSNull(), "step_count": 1,
         "completed_step_count": 1, "steps": [], "artifacts": [], "updated_at": "2026-11-04T00:00:02Z",
     ]
+
+    private static func privacyTask(_ stage: Int) -> [String: Any] {
+        let blocked = stage >= 2
+        var task: [String: Any] = [
+            "id": "q0000202", "owner_id": "u_localtest1", "initiator_id": "u_localtest1",
+            "conversation_id": "c1234567", "host_id": NSNull(), "execution_location": "server",
+            "objective": blocked ? "任务内容暂不可查看" : "Synthetic privacy task",
+            "status": stage == 0 ? "running" : "completed", "event_sequence": stage == 0 ? 7 : stage == 1 ? 8 : 9,
+            "current_revision": 1, "desired_revision": 1, "current_revision_started": true,
+            "result_message_pending": !blocked, "result_message_published": false,
+            "step_count": 0, "completed_step_count": 0, "updated_at": "2026-11-04T00:00:08Z",
+        ]
+        if blocked {
+            task["conversation_delivery_blocked_reason"] = "privacy_context_blocked"
+        } else {
+            task["assistant_message"] = ["id": "m0000202", "conversation_id": "c1234567",
+                "task_id": "q0000202", "role": "assistant", "content": "本地测试：旧的私密结果",
+                "status": "interrupted", "task_revision": 1]
+        }
+        return task
+    }
 }
 
 final class IOS03SimulatorAcceptanceUITests: XCTestCase {
@@ -2786,6 +2926,78 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
             $0.contains("q0000201") || $0.contains("connector_state_changed") ||
                 $0.contains("wait_sequence") || $0.contains("task_revision")
         }), "Internal task and event identifiers must not be presented to the user.")
+    }
+
+    func testMordeChatRefreshesExternalWaitAfterWakeAndReconnect() {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: [
+            "-morde.localTaskK2Fixture", "-morde.localTaskExternalWaitFixture",
+            "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
+        ], useExternalWaitHTTPFixture: true, useExternalWaitTransitionFixture: true)
+
+        let activeWait = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "等待外部条件")).firstMatch
+        XCTAssertTrue(activeWait.waitForExistence(timeout: 20),
+                      "The current Task should first show that its external requirement is still pending.")
+        guard let fixture = localPortalFixtureServer else { return XCTFail("Missing isolated local fixture") }
+        let eventDeadline = Date().addingTimeInterval(12)
+        while fixture.externalWaitEventRequestCount() == 0 && Date() < eventDeadline {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        XCTAssertGreaterThan(fixture.externalWaitEventRequestCount(), 0,
+                             "The client should establish its Task event subscription before the wake signal.")
+
+        let snapshotsBeforeWake = fixture.externalWaitTaskSnapshotRequestCount()
+        fixture.advanceExternalWait(to: 1)
+        let readyWait = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "等待服务端复查")).firstMatch
+        XCTAssertTrue(readyWait.waitForExistence(timeout: 20),
+                      "The wake event should cause the client to refresh the Task into its recheck-ready state.")
+        XCTAssertGreaterThan(fixture.externalWaitTaskSnapshotRequestCount(), snapshotsBeforeWake,
+                             "The event must trigger a fresh Task snapshot from the Portal.")
+        let unverified = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "条件是否满足仍待核实")).firstMatch
+        XCTAssertTrue(unverified.exists,
+                      "A wake event only schedules a recheck; it must not be presented as verified or completed.")
+        XCTAssertFalse(app.staticTexts["已完成"].exists,
+                       "The Task must remain nonterminal until the server rechecks the condition.")
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "等待服务端复查"))
+            .firstMatch.waitForExistence(timeout: 20),
+            "After relaunch, the client should reconnect to the persisted ready-to-recheck state.")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "条件是否满足仍待核实"))
+            .firstMatch.exists,
+            "Reconnecting must not turn an unverified condition into a completed result.")
+        XCTAssertFalse(app.staticTexts["已完成"].exists)
+    }
+
+    func testMordeChatAndTaskDetailsExplainStepWait() {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: [
+            "-morde.localTaskK2Fixture", "-morde.localTaskStepWaitFixture",
+            "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
+        ], useExternalWaitHTTPFixture: true, useStepWaitFixture: true)
+
+        let waitingStatus = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "等待步骤条件")).firstMatch
+        XCTAssertTrue(waitingStatus.waitForExistence(timeout: 20),
+                      "The chat should distinguish a Task waiting on a plan step from a completed Task.")
+        XCTAssertTrue(app.staticTexts["Wait for connector authorization"].exists,
+                      "The chat should show which step is waiting.")
+        XCTAssertFalse(app.staticTexts["已完成"].exists)
+
+        app.buttons["morde.nav.tab.tasks"].tap()
+        let taskRow = app.buttons["morde.tasks.row.q0000203"]
+        XCTAssertTrue(taskRow.waitForExistence(timeout: 20),
+                      "The waiting Task should remain available to inspect in the Task list.")
+        taskRow.tap()
+        let taskStatus = app.staticTexts["morde.task.status"]
+        XCTAssertTrue(taskStatus.waitForExistence(timeout: 15))
+        XCTAssertTrue(taskStatus.label.contains("等待步骤条件"))
+        let waitingStep = app.descendants(matching: .any)["morde.task.step.s0000203"]
+        XCTAssertTrue(waitingStep.waitForExistence(timeout: 15),
+                      "Task details should show the actual step that is blocked on the configured condition.")
+        XCTAssertTrue(waitingStep.label.contains("Wait for connector authorization"))
+        XCTAssertTrue(waitingStep.label.contains("已排队"),
+                      "The step details should retain its wait/queued fact rather than claim completion.")
     }
 
     func testMordeStoppingTaskBLeavesTaskARunning() {
@@ -7100,16 +7312,43 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         }
     }
 
+    func testTerminalTaskPrivacyChangeRemovesOldSyntheticReply() throws {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"],
+                        resetExistingAccount: true, usePrivacyHTTPFixture: true)
+        let oldReply = app.staticTexts["本地测试：旧的私密结果"]
+        XCTAssertTrue(oldReply.waitForExistence(timeout: 20), "The initial Task snapshot must be visible before revocation.")
+        let userMessage = app.staticTexts["请处理这个本地测试任务"]
+        XCTAssertTrue(userMessage.exists)
+        guard let fixture = localPortalFixtureServer else { return XCTFail("Missing isolated local fixture") }
+        fixture.advancePrivacyTask(to: 1)
+        let completed = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已完成")).firstMatch
+        XCTAssertTrue(completed.waitForExistence(timeout: 15), "The Task should first reach a terminal status.")
+        fixture.advancePrivacyTask(to: 2)
+        let blocked = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "隐私设置已变化")).firstMatch
+        XCTAssertTrue(blocked.waitForExistence(timeout: 20), "The open conversation must show the privacy change and next step.")
+        XCTAssertFalse(oldReply.exists, "A previously displayed synthetic answer must not remain after the privacy block.")
+        XCTAssertTrue(userMessage.waitForExistence(timeout: 10), "The user's original request remains available.")
+        XCTAssertTrue(blocked.label.contains("新建空白会话"))
+    }
+
     private func launchLocalChat(_ app: XCUIApplication, additionalArguments: [String] = [],
                                  loginName: String = "morde-design-test",
                                  resetExistingAccount: Bool = false,
                                  useExternalWaitHTTPFixture: Bool = false,
+                                 useExternalWaitTransitionFixture: Bool = false,
+                                 useStepWaitFixture: Bool = false,
                                  useResultConfirmationHTTPFixture: Bool = false,
+                                 usePrivacyHTTPFixture: Bool = false,
                                  localFixturePort: Int = 49713) {
         let localOrigin: String
-        if useExternalWaitHTTPFixture || useResultConfirmationHTTPFixture {
+        if useExternalWaitHTTPFixture || useExternalWaitTransitionFixture || useStepWaitFixture ||
+            useResultConfirmationHTTPFixture || usePrivacyHTTPFixture {
             do {
-                let fixture = try IOS03ExternalWaitPortalFixture(resultConfirmationFixture: useResultConfirmationHTTPFixture)
+                let fixture = try IOS03ExternalWaitPortalFixture(resultConfirmationFixture: useResultConfirmationHTTPFixture,
+                                                               privacyTaskFixture: usePrivacyHTTPFixture,
+                                                               externalWaitTransitionFixture: useExternalWaitTransitionFixture,
+                                                               stepWaitFixture: useStepWaitFixture)
                 localPortalFixtureServer = fixture
                 localOrigin = fixture.origin
             } catch {

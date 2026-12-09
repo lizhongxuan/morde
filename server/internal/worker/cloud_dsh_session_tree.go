@@ -683,7 +683,7 @@ func cloudDSHCheckpointToolSelection(payload []byte, definitions []app.AgentTool
 	}
 	if _, err := cloudDSHDefinitionsFromCheckpointToolPayload(definitions, selected,
 		cloudDSHCheckpointSelectionHasChildren(selected), cloudDSHCheckpointSelectionHasEvidence(selected)); err != nil {
-		return false, assistantMessageSeen, errors.New("dsh checkpoint tool definitions changed")
+		return false, assistantMessageSeen, fmt.Errorf("dsh checkpoint tool definitions changed: %w", err)
 	}
 	return true, assistantMessageSeen, nil
 }
@@ -743,13 +743,14 @@ func cloudDSHDefinitionsFromCheckpointToolPayload(current []app.AgentToolDefinit
 			return nil, cloudDSHCheckpointToolDefinitionUnavailable{toolName: named.Name, source: "base"}
 		}
 		candidates := []app.AgentToolDefinition{definition}
+		candidates = append(candidates, cloudDSHPrePlanToolCandidates(definition)...)
 		switch named.Name {
 		case "ask_user":
 			candidates = append(candidates, app.CloudDSHLegacyAskUserToolDefinition())
 		case "mcp_discover":
 			candidates = append(candidates, app.CloudDSHLegacySelectedMCPDiscoverToolDefinition())
 		case app.CloudDSHTaskWaitToolName:
-			candidates = append(candidates, app.CloudDSHLegacyTaskWaitToolDefinition())
+			candidates = append(candidates, app.CloudDSHTaskWaitDefinition(), app.CloudDSHLegacyTaskWaitToolDefinition(), app.CloudDSHTaskChildWaitDefinition())
 		}
 		matched := false
 		for _, candidate := range candidates {
@@ -764,7 +765,7 @@ func cloudDSHDefinitionsFromCheckpointToolPayload(current []app.AgentToolDefinit
 			}
 		}
 		if !matched {
-			return nil, errors.New("dsh checkpoint tool definition changed")
+			return nil, fmt.Errorf("dsh checkpoint tool definition changed: %s", named.Name)
 		}
 	}
 
@@ -848,15 +849,24 @@ func cloudDSHDelegateToolWithPlanSelectors(available []app.AgentToolDefinition) 
 func cloudDSHCheckpointDelegateToolCandidates(available, current []app.AgentToolDefinition) []app.AgentToolDefinition {
 	definition := cloudDSHDelegateTool(available)
 	legacy := cloudDSHLegacyDelegateTool(available)
+	childWait := cloudDSHDelegateToolWithChildWait(available)
 	for _, candidate := range current {
 		if candidate.Name == cloudDSHDelegateToolName && strings.Contains(candidate.Description, cloudDSHChildResultContract) {
 			definition.Description += " " + cloudDSHChildResultContract
 			legacy.Description += " " + cloudDSHChildResultContract
+			childWait.Description += " " + cloudDSHChildResultContract
 			break
 		}
 	}
-	return []app.AgentToolDefinition{definition, cloudDSHDelegateDefinitionWithPlanSelectors(definition),
+	candidates := []app.AgentToolDefinition{definition, cloudDSHDelegateDefinitionWithPlanSelectors(definition),
 		legacy, cloudDSHDelegateDefinitionWithPlanSelectors(legacy)}
+	// When the authorized catalog cannot enable child waits, their generated
+	// schema is identical to the current schema and adds no recovery option.
+	if cloudDSHPinnedDelegateAllowsChildWait(current) &&
+		(childWait.Description != definition.Description || !bytes.Equal(childWait.Parameters, definition.Parameters)) {
+		candidates = append(candidates, childWait, cloudDSHDelegateDefinitionWithPlanSelectors(childWait))
+	}
+	return candidates
 }
 
 func cloudDSHDelegateDefinitionWithPlanSelectors(definition app.AgentToolDefinition) app.AgentToolDefinition {
@@ -961,14 +971,18 @@ func (cloudDSHCheckpointToolDefinitionUnavailable) Error() string {
 }
 
 func cloudDSHFilterToolDefinitionsBySelection(definitions, selected []app.AgentToolDefinition) []app.AgentToolDefinition {
-	selectedNames := make(map[string]struct{}, len(selected))
+	selectedByName := make(map[string]app.AgentToolDefinition, len(selected))
 	for _, definition := range selected {
-		selectedNames[definition.Name] = struct{}{}
+		selectedByName[definition.Name] = definition
 	}
 	filtered := make([]app.AgentToolDefinition, 0, len(selected))
 	for _, definition := range definitions {
-		if _, ok := selectedNames[definition.Name]; ok {
-			filtered = append(filtered, definition)
+		if pinned, ok := selectedByName[definition.Name]; ok {
+			// Selection was already revalidated against the current Broker and
+			// supported legacy candidates. Child definitions must be exactly the
+			// same pinned model-visible schema as the resumed parent, not a newer
+			// schema that merely has the same authorized tool name.
+			filtered = append(filtered, pinned)
 		}
 	}
 	return filtered
@@ -1772,19 +1786,27 @@ func cloudDSHBackgroundResultContinuationPrompt(continuations []cloudDSHBackgrou
 
 func (e *CloudDSHExecutor) cloudDSHRecoverSettledPersonalChildren(ctx context.Context, claimed task.Task, fence app.AgentInstanceFence,
 	rootThrough int64, rootDigest []byte, parentDefinitions []app.AgentToolDefinition, rootHistory *cloudDSHCheckpointHistory,
-	children []app.AgentChildSession) (map[string]*cloudDSHCheckpointHistory, cloudDSHRecoveredPersonalWrites, error) {
+	children []app.AgentChildSession, allowWaiting ...bool) (map[string]*cloudDSHCheckpointHistory, cloudDSHRecoveredPersonalWrites, error) {
 	if rootHistory == nil || len(children) > 16 {
 		return nil, nil, errors.New("personal child-session set is invalid")
 	}
 	bySpawnKey := make(map[string]app.AgentChildSession, len(children))
 	for _, child := range children {
+		waiting := len(allowWaiting) == 1 && allowWaiting[0] && child.Background && child.Step.Status == task.StepRunning
 		if child.TaskID != claimed.ID || child.Step.TaskID != claimed.ID || child.ParentSessionID != fence.AgentSessionID ||
 			!cloudDSHID.MatchString(child.SessionID) || child.SessionID == fence.AgentSessionID ||
 			!cloudDSHID.MatchString(child.SpawnKey) || !cloudDSHID.MatchString(child.Step.ID) ||
-			child.Step.Sequence < 1 || child.Step.Kind != "subagent" || child.CancelRequested || child.Step.Status != task.StepSucceeded ||
+			child.Step.Sequence < 1 || child.Step.Kind != "subagent" || child.CancelRequested || (child.Step.Status != task.StepSucceeded && !waiting) ||
 			child.CheckpointThrough < 0 || child.CheckpointThrough > 1<<53-1 || len(child.CheckpointDigest) != sha256.Size ||
 			!validCloudDSHStoredToolNames(child.AllowedTools) || !app.ValidAgentChildSummary(child.Step.Summary) {
 			return nil, nil, errors.New("personal child session is not a proven success")
+		}
+		if waiting {
+			for _, name := range child.AllowedTools {
+				if cloudDSHMayMutatePersonalContext(name) {
+					return nil, nil, errors.New("waiting personal child can modify protected memory")
+				}
+			}
 		}
 		if _, exists := bySpawnKey[child.SpawnKey]; exists {
 			return nil, nil, errors.New("personal child spawn key is duplicated")
@@ -1837,7 +1859,14 @@ func (e *CloudDSHExecutor) cloudDSHRecoverSettledPersonalChildren(ctx context.Co
 	for _, child := range children {
 		_, childHistory, err := e.cloudDSHReadPinnedCheckpointHistory(ctx, fence, child.SessionID,
 			child.CheckpointThrough, child.CheckpointDigest, false)
-		if err != nil || !validCloudDSHSettledChildCheckpoint(child, childHistory) {
+		if err != nil || childHistory == nil {
+			return nil, nil, errors.New("personal child checkpoint is incomplete or inconsistent")
+		}
+		if child.Step.Status == task.StepRunning {
+			if err := e.verifyCloudDSHWaitingPersonalChild(ctx, claimed, fence, child, childHistory); err != nil {
+				return nil, nil, err
+			}
+		} else if !validCloudDSHSettledChildCheckpoint(child, childHistory) {
 			return nil, nil, errors.New("personal child checkpoint is incomplete or inconsistent")
 		}
 		writes, err := e.confirmCloudDSHPersonalWrites(ctx, claimed, fence, rootThrough, rootDigest, childHistory)
@@ -2206,7 +2235,7 @@ func validCloudDSHMessageAttachmentIDs(ids []string) bool {
 	return true
 }
 
-func cloudDSHRootToolDefinitions(baseDefinitions []app.AgentToolDefinition, childrenAllowed, evidenceAllowed bool) ([]app.AgentToolDefinition, bool, error) {
+func cloudDSHRootToolDefinitions(baseDefinitions []app.AgentToolDefinition, childrenAllowed, evidenceAllowed bool, testChildWait ...bool) ([]app.AgentToolDefinition, bool, error) {
 	rootDefinitions := append([]app.AgentToolDefinition(nil), baseDefinitions...)
 	for _, definition := range baseDefinitions {
 		if definition.Name == cloudDSHDelegateToolName || cloudDSHJobTool(definition.Name) || definition.Name == cloudDSHResultEvidenceToolName {
@@ -2236,7 +2265,11 @@ func cloudDSHRootToolDefinitions(baseDefinitions []app.AgentToolDefinition, chil
 			}
 		}
 		if hasDelegableTools && available > 0 {
-			rootDefinitions = append(rootDefinitions, cloudDSHDelegateToolWithPlanSelectors(baseDefinitions))
+			delegate := cloudDSHDelegateToolWithPlanSelectors(baseDefinitions)
+			if len(testChildWait) == 1 && testChildWait[0] {
+				delegate = cloudDSHDelegateDefinitionWithPlanSelectors(cloudDSHDelegateToolWithChildWait(baseDefinitions))
+			}
+			rootDefinitions = append(rootDefinitions, delegate)
 			canDelegate = true
 		}
 	}
@@ -2657,7 +2690,17 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			baseDefinitions = projected
 		}
 	}
-	rootDefinitions, canDelegate, err := cloudDSHRootToolDefinitions(baseDefinitions, childrenAllowed, toolsAllowed && e.options.Tools != nil)
+	childWaitTest, testEnabled := e.options.Tools.(cloudDSHChildWaitTestCapability)
+	if testEnabled && childWaitTest.cloudDSHChildWaitTestEnabled() &&
+		cloudDSHToolAllowed(baseDefinitions, "morde_task_plan_step_complete") {
+		for index := range baseDefinitions {
+			if baseDefinitions[index].Name == app.CloudDSHTaskWaitToolName {
+				baseDefinitions[index].ModelTool = app.CloudDSHTaskChildWaitDefinition().ModelTool
+			}
+		}
+	}
+	rootDefinitions, canDelegate, err := cloudDSHRootToolDefinitions(baseDefinitions, childrenAllowed,
+		toolsAllowed && e.options.Tools != nil, testEnabled && childWaitTest.cloudDSHChildWaitTestEnabled())
 	if err != nil {
 		return err
 	}
@@ -2792,7 +2835,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if child.CheckpointThrough < 0 || len(child.CheckpointDigest) != sha256.Size {
 				return errors.New("dsh background job cannot be safely resumed")
 			}
-			childCanDelegate := canDelegate && 1 < e.maxSubagentDepth() &&
+			childCanDelegate := canDelegate && !containsWorkerToolName(child.AllowedTools, app.CloudDSHTaskWaitToolName) && 1 < e.maxSubagentDepth() &&
 				(value.ConversationContext == nil || value.ConversationContext.AgentToolProfile != task.AgentToolProfileWebResearchParallel)
 			definitions, childCanDelegate, err := cloudDSHRestoreChildSessionTools(baseDefinitions, child.AllowedTools, childCanDelegate)
 			if err != nil {
@@ -2999,6 +3042,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 	}()
 	pendingCancels := make(map[string]cloudDSHJobCancelPending)
 	pendingChildMessages := make(map[string]cloudDSHChildMessagePending)
+	pendingChildWaits := make(map[string]cloudDSHChildWaitPending)
+	pendingChildWakes := make(map[string]cloudDSHChildWaitWake)
 	defer func() {
 		recovered := recover()
 		cause := runErr
@@ -3369,6 +3414,106 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		}
 		return result, nil
 	}
+	pollPendingChildWaits := func() error {
+		if len(pendingChildWaits) == 0 {
+			return nil
+		}
+		service, ok := e.options.Children.(cloudDSHChildWaitService)
+		if !ok {
+			return errors.New("dsh child wait recovery service is unavailable")
+		}
+		for id, pending := range pendingChildWaits {
+			found, exists, err := service.LookupPlanChildWait(ctx, app.TaskPlanStepWaitLookup{
+				Fence: fence, ChildSessionID: pending.state.identity.SessionID, CallID: pending.call.CallID})
+			if err != nil {
+				return fmt.Errorf("dsh child wait lookup failed: %w", err)
+			}
+			if !exists {
+				return errors.New("dsh child wait record is unavailable")
+			}
+			if err := validateCloudDSHChildWaitLookup(fence, pending.state, pending.call, found); err != nil {
+				return fmt.Errorf("dsh child wait validation failed: %w", err)
+			}
+			if found.Wait.AttemptID != pending.wait.AttemptID || found.Wait.WaitSequence != pending.wait.WaitSequence {
+				return errors.New("dsh child wait authorization or identity changed")
+			}
+			if found.Wait.State != task.WaitStateReady {
+				if found.Wait.State != task.WaitStateActive {
+					return errors.New("dsh child wait is not active")
+				}
+				continue
+			}
+			if found.ReadyEvent == nil || found.ReadyEvent.EventID == "" || len(found.Sources) == 0 {
+				return errors.New("dsh child wait has no authorized wake event")
+			}
+			wakeOutput, err := cloudDSHChildWaitWakeOutputFor(found.ReadyEvent)
+			if err != nil {
+				return err
+			}
+			if _, err := service.RebindPlanChildWait(ctx, app.TaskPlanChildWaitRebind{Fence: fence,
+				AttemptID: found.Wait.AttemptID, WaitSequence: found.Wait.WaitSequence}); err != nil {
+				return errors.New("dsh child wait could not retain its original execution")
+			}
+			admission, err := e.admitToolCall(ctx, value, pending.call, true)
+			if err != nil || admission.Status != app.AgentToolCallAdmitted {
+				return errors.New("dsh child wait wake admission changed")
+			}
+			if _, exists := pendingChildWakes[pending.state.identity.SessionID]; exists {
+				return errors.New("dsh child has an uncheckpointed wake result")
+			}
+			if err := pending.state.history.noteToolResult(pending.frame.CallID, pending.frame.Name, pending.arguments,
+				app.AgentToolSucceeded, wakeOutput, nil); err != nil {
+				return err
+			}
+			pendingChildWakes[pending.state.identity.SessionID] = cloudDSHChildWaitWake{wait: found.Wait,
+				eventID: found.ReadyEvent.EventID, callID: pending.frame.CallID,
+				arguments: append([]byte(nil), pending.arguments...), output: wakeOutput}
+			if err := e.resolveCloudDSHAgentRequest(ctx, value, fence, pending.state, pending.request); err != nil {
+				return err
+			}
+			identity := pending.state.identity
+			if err := writeCloudDSHToolResult(ctx, input, map[string]any{"type": "tool_result", "id": pending.frame.ID,
+				"task_id": identity.TaskID, "owner_id": identity.OwnerID, "agent_id": identity.AgentID,
+				"generation": identity.Generation, "authorization_version": identity.AuthorizationVersion,
+				"session_id": identity.SessionID, "call_id": pending.frame.CallID,
+				"status": app.AgentToolSucceeded, "output": wakeOutput, "images": []any{}}); err != nil {
+				return err
+			}
+			delete(pendingChildWaits, id)
+		}
+		return nil
+	}
+	parkIdleChildWaits := func() error {
+		if len(pendingChildWakes) != 0 || len(pendingModels) != 0 || len(queuedModelIDs) != 0 ||
+			len(deferredFrames) != 0 || len(frames) != 0 || len(pendingCancels) != 0 || len(pendingChildMessages) != 0 ||
+			rootState.history == nil || !rootState.history.hasCompletedResult() || !rootState.history.allCallsReconciled() ||
+			!cloudDSHOnlyPendingChildWaitRequests(states, pendingChildWaits) {
+			return nil
+		}
+		service, ok := e.options.Children.(cloudDSHChildWaitService)
+		if !ok {
+			return errors.New("dsh child wait release service is unavailable")
+		}
+		children, err := e.options.Children.List(ctx, fence, rootIdentity.SessionID)
+		if err != nil {
+			return errors.New("dsh child wait release cannot verify background sessions")
+		}
+		_, waiting, err := cloudDSHBackgroundResultContinuations(rootState.history, children,
+			value.ID, rootIdentity.SessionID, value.CurrentRevision, rootDefinitions)
+		if err != nil || !waiting {
+			return errors.New("dsh child wait release has no verified background delegation")
+		}
+		candidate := app.TaskPlanStepWaitRelease{Fence: fence, TaskRevision: cloudDSHTaskRevision(value),
+			RootCheckpointThrough: rootState.through, RootCheckpointDigest: append([]byte(nil), rootState.checkpointDigest...)}
+		allowed, err := service.CanReleasePlanChildWaits(ctx, candidate)
+		if err != nil {
+			return errors.New("dsh child wait release could not be checked")
+		}
+		if allowed {
+			return cloudDSHPlanStepWaitReleasePending{release: candidate}
+		}
+		return nil
+	}
 	for {
 		// An asynchronous context cause is not necessarily an IPC failure.
 		failureStage = ""
@@ -3397,6 +3542,12 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				if err := queuePendingGateResolutions(ctx); err != nil {
 					return err
 				}
+				if err := pollPendingChildWaits(); err != nil {
+					return err
+				}
+				if err := parkIdleChildWaits(); err != nil {
+					return err
+				}
 				continue
 			default:
 				startNextModel()
@@ -3408,6 +3559,12 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				return context.Cause(ctx)
 			case <-gateResolutionTicker.C:
 				if err := queuePendingGateResolutions(ctx); err != nil {
+					return err
+				}
+				if err := pollPendingChildWaits(); err != nil {
+					return err
+				}
+				if err := parkIdleChildWaits(); err != nil {
 					return err
 				}
 				continue
@@ -3699,7 +3856,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				if protectsMemory {
 					var previous *cloudDSHCheckpointHistory
 					memoryProof, previous, err = e.cloudDSHResumeMemoryProof(ctx, fence, rootIdentity.SessionID, rootThrough, rootDigest)
-					if err != nil || len(backgroundJobs) != 0 {
+					if err != nil {
 						return errCloudDSHPersonalMemoryChanged
 					}
 					recoveredPersonalWrites, err = e.confirmCloudDSHPersonalWrites(ctx, value, fence, rootThrough, rootDigest, previous)
@@ -3707,7 +3864,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 						return errCloudDSHPersonalMemoryChanged
 					}
 					childHistories, childWrites, err := e.cloudDSHRecoverSettledPersonalChildren(ctx, value, fence, rootThrough, rootDigest,
-						baseDefinitions, previous, childSessions)
+						baseDefinitions, previous, childSessions, len(backgroundJobs) != 0)
 					if err != nil {
 						return errCloudDSHPersonalMemoryChanged
 					}
@@ -3723,7 +3880,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 						// Keep settled histories in the recovery state so subsequent proof
 						// checks include their confirmed memory writes without restoring a
 						// settled child runtime.
-						states[sessionID] = &cloudDSHSessionState{history: history, settled: true}
+						for _, child := range childSessions {
+							if child.SessionID == sessionID && child.Step.Status == task.StepSucceeded {
+								states[sessionID] = &cloudDSHSessionState{history: history, settled: true}
+							}
+						}
 					}
 					versions, err := cloudDSHMemoryWritesWithReceipts(proofStates, true, recoveredPersonalWrites)
 					if err != nil || memoryValidator.ValidatePersonalMemoryProof(ctx, value, memoryProof, versions) != nil {
@@ -4077,21 +4238,30 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			digest, _ := hex.DecodeString(frame.SHA256)
 			failureStage = cloudDSHPreModelCheckpointPersist
 			historyValue, err := runAgentRequest(state, request, func() (any, error) {
-				return saveCloudDSHCheckpoint(ctx, e.options.Checkpoints, state.history, app.AgentCheckpointCommand{
+				command := app.AgentCheckpointCommand{
 					Fence: checkpointFenceForSession(fence, state.identity.SessionID),
 					From:  *frame.From, Through: *frame.Through, Digest: digest, Payload: []byte(frame.Payload),
-				})
+				}
+				if wake, ok := pendingChildWakes[state.identity.SessionID]; ok {
+					history, consumed, err := saveCloudDSHCheckpointWithChildWait(ctx, e.options.Checkpoints, state, command, fence, wake)
+					return cloudDSHChildWaitCheckpointResult{history: history, consumed: consumed}, err
+				}
+				history, err := saveCloudDSHCheckpoint(ctx, e.options.Checkpoints, state.history, command)
+				return cloudDSHChildWaitCheckpointResult{history: history}, err
 			})
 			if err != nil {
 				return err
 			}
 			failureStage = cloudDSHPreModelCheckpointWrite
-			history, ok := historyValue.(*cloudDSHCheckpointHistory)
-			if !ok || history == nil {
+			result, ok := historyValue.(cloudDSHChildWaitCheckpointResult)
+			if !ok || result.history == nil {
 				return errors.New("dsh checkpoint persistence result is invalid")
 			}
+			if result.consumed {
+				delete(pendingChildWakes, state.identity.SessionID)
+			}
 			state.checkpointIDs[frame.ID] = struct{}{}
-			state.history = history
+			state.history = result.history
 			state.through = *frame.Through
 			if assistantMessageFound {
 				state.bindToolModelCheckpoint(frame.Payload)
@@ -4438,6 +4608,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					return err
 				}
 				if waiting || len(continuations) != 0 {
+					if waiting {
+						if err := parkIdleChildWaits(); err != nil {
+							return err
+						}
+					}
 					return errCloudDSHBackgroundResultPending
 				}
 			}
@@ -4697,6 +4872,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				settled.CheckpointThrough != state.through || !bytes.Equal(settled.CheckpointDigest, state.checkpointDigest) || !ok {
 				return errors.New("dsh child Agent settlement was not durably confirmed")
 			}
+			if status == task.StepSucceeded {
+				if _, err := e.recordCloudDSHPlanChildResult(ctx, fence, settled); err != nil {
+					return errors.New("dsh child result could not be durably verified")
+				}
+			}
 			_ = settleResult.replayed
 			if err := e.resolveCloudDSHAgentRequest(ctx, value, fence, state, request); err != nil {
 				return err
@@ -4762,6 +4942,48 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				CurrentTaskTurnMessageID: frame.CurrentTaskTurnMessageID,
 				TaskModelEvidence:        state.takeToolModelEvidence(frame.CallID, cloudDSHTaskRevision(value)),
 				TaskFence:                cloudDSHModelFencePointer(fence, state.identity.SessionID, state.through, cloudDSHTaskRevision(value))}
+			var storedChildWait *app.TaskPlanStepWaitLookupResult
+			isChildWait := frame.Name == app.CloudDSHTaskWaitToolName && state.identity.SessionID != rootIdentity.SessionID
+			if isChildWait {
+				if !state.background || state.parentSessionID != rootIdentity.SessionID {
+					return errors.New("dsh step wait requires a direct background child")
+				}
+				for _, pending := range pendingChildWaits {
+					if pending.state.identity.SessionID == state.identity.SessionID {
+						return errors.New("dsh child already has a pending step wait")
+					}
+				}
+				service, ok := e.options.Children.(cloudDSHChildWaitService)
+				if !ok {
+					return errors.New("dsh child wait recovery service is unavailable")
+				}
+				found, exists, err := service.LookupPlanChildWait(ctx, app.TaskPlanStepWaitLookup{
+					Fence: fence, ChildSessionID: state.identity.SessionID, CallID: call.CallID})
+				if err != nil {
+					return errors.New("dsh child wait lookup failed")
+				}
+				if exists {
+					if validateCloudDSHChildWaitLookup(fence, state, call, found) != nil ||
+						(found.Wait.State != task.WaitStatePrepared && found.Wait.State != task.WaitStateActive && found.Wait.State != task.WaitStateReady) {
+						return errors.New("dsh child wait recovery identity changed")
+					}
+					// Rebind the original attempt and admission before generic recovery
+					// admission can update it to this Agent generation.
+					if _, err := service.RebindPlanChildWait(ctx, app.TaskPlanChildWaitRebind{Fence: fence,
+						AttemptID: found.Wait.AttemptID, WaitSequence: found.Wait.WaitSequence}); err != nil {
+						return errors.New("dsh child wait recovery could not be fenced")
+					}
+					if found.Wait.State == task.WaitStatePrepared {
+						activated, err := service.ActivatePlanChildWait(ctx, app.TaskPlanStepWaitActivation{Fence: fence,
+							TaskRevision: found.Wait.TaskRevision, AttemptID: found.Wait.AttemptID, WaitSequence: found.Wait.WaitSequence})
+						if err != nil {
+							return errors.New("dsh child wait activation could not be recovered")
+						}
+						found.Wait = activated
+					}
+					storedChildWait = &found
+				}
+			}
 			claims, claimErr := cloudDSHToolResourceClaims(value, state.definitions, frame.Name, arguments)
 			call.ResourceClaims = &claims
 			if claimErr != nil {
@@ -4871,6 +5093,54 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					}
 					return errCloudDSHPersonalMemoryChanged
 				}
+			}
+			if isChildWait {
+				service := e.options.Children.(cloudDSHChildWaitService)
+				var waiting app.TaskPlanStepWait
+				if storedChildWait != nil {
+					waiting = storedChildWait.Wait
+				} else {
+					preparer, ok := e.options.Tools.(cloudDSHChildWaitPreparer)
+					if !ok {
+						return errors.New("dsh child wait preparation is unavailable")
+					}
+					if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageDispatched,
+						app.AgentToolUsageEvidenceWorkerDispatch); err != nil {
+						return cloudDSHToolExecutionFailureFor(frame, "tool_usage_dispatch_failed", err)
+					}
+					prepared, err := runAgentRequest(state, request, func() (any, error) {
+						return preparer.PrepareChildTaskWait(ctx, value, call, fence, state.checkpointDigest)
+					})
+					if err != nil {
+						return fmt.Errorf("dsh child wait registration could not be confirmed: %w", err)
+					}
+					var valid bool
+					waiting, valid = prepared.(app.TaskPlanStepWait)
+					if !valid {
+						return errors.New("dsh child wait registration returned an invalid result")
+					}
+					verified, exists, err := service.LookupPlanChildWait(ctx, app.TaskPlanStepWaitLookup{
+						Fence: fence, ChildSessionID: state.identity.SessionID, CallID: call.CallID})
+					if err != nil || !exists || validateCloudDSHChildWaitLookup(fence, state, call, verified) != nil ||
+						verified.Wait.AttemptID != waiting.AttemptID || verified.Wait.WaitSequence != waiting.WaitSequence {
+						return errors.New("dsh child wait registration could not be verified")
+					}
+					waiting = verified.Wait
+				}
+				if waiting.State != task.WaitStateActive && waiting.State != task.WaitStateReady {
+					return errors.New("dsh child wait was not activated")
+				}
+				pendingChildWaits[frame.ID] = cloudDSHChildWaitPending{state: state, frame: frame, request: request,
+					call: call, arguments: append([]byte(nil), arguments...), wait: waiting}
+				identity := state.identity
+				if err := writeCloudDSHFrame(ctx, input, map[string]any{"type": "tool_wait_registered", "id": frame.ID,
+					"task_id": identity.TaskID, "owner_id": identity.OwnerID, "agent_id": identity.AgentID,
+					"generation": identity.Generation, "authorization_version": identity.AuthorizationVersion,
+					"session_id": identity.SessionID, "call_id": frame.CallID,
+					"attempt_id": waiting.AttemptID, "wait_seq": waiting.WaitSequence}); err != nil {
+					return err
+				}
+				continue
 			}
 			repeatedWorkspaceRange := false
 			if !recoveredPersonalResult && webResearchPolicyDenial == "" && !retryCall {
@@ -5280,6 +5550,14 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 		parentDefinitions = parent.definitions
 	}
 	arguments, definitions, planStepID, planRevision, businessArguments, err := validateCloudDSHDelegateArgumentsWithPlanSelection(frame.Arguments, parentDefinitions)
+	for _, definition := range definitions {
+		if definition.Name == app.CloudDSHTaskWaitToolName &&
+			(parent.identity.SessionID != fence.AgentSessionID || !parent.toolSelectionVerified ||
+				!cloudDSHPinnedDelegateAllowsChildWait(parent.definitions) || arguments.Mode != "work" ||
+				!arguments.RunInBackground || planStepID == "" || planRevision < 1) {
+			return false, errors.New("dsh child wait is not authorized by the pinned delegation")
+		}
+	}
 	canonical, canonicalOK := canonicalCloudDSHJSON(frame.Arguments)
 	businessCanonical, businessCanonicalOK := canonicalCloudDSHJSON(businessArguments)
 	if err != nil || !canonicalOK || !businessCanonicalOK || (recoveryCall && (parent.readThrough != parent.restoreThrough ||
@@ -5451,7 +5729,8 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 	identity := parent.identity
 	identity.SessionID = child.SessionID
 	childDepth := parentDepth + 1
-	childCanDelegate := arguments.Mode != "consult" && childDepth < e.maxSubagentDepth() && len(definitions) > 0 &&
+	childCanDelegate := arguments.Mode != "consult" && !cloudDSHToolAllowed(definitions, app.CloudDSHTaskWaitToolName) &&
+		childDepth < e.maxSubagentDepth() && len(definitions) > 0 &&
 		(value.ConversationContext == nil || value.ConversationContext.AgentToolProfile != task.AgentToolProfileWebResearchParallel)
 	childDefinitions, err := cloudDSHChildDelegationTools(definitions, childCanDelegate)
 	if err != nil {

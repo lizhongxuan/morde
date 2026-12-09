@@ -109,15 +109,17 @@ func (s cloudDSHCoordinatorAccountStream) read(ctx context.Context) (cloudDSHCoo
 func (s cloudDSHCoordinatorAccountStream) runtimeSequence() int64 { return s.coordinator.sequence }
 
 type CloudDSHConversationCoordinatorOptions struct {
-	AccountRuntimes      *CloudDSHAccountRuntimeManager
-	Models               CloudDSHCoordinatorModelGateway
-	Checkpoints          CloudDSHCoordinatorCheckpoints
-	MainAgentCheckpoints *app.ConversationMainAgentCheckpointService
-	SummaryStore         app.ConversationSummaryStore
+	AccountRuntimes       *CloudDSHAccountRuntimeManager
+	Models                CloudDSHCoordinatorModelGateway
+	Checkpoints           CloudDSHCoordinatorCheckpoints
+	MainAgentCheckpoints  *app.ConversationMainAgentCheckpointService
+	MainAgentReplyStages  *app.MainAgentReplyStageService
+	MainConversationTools *app.MainConversationToolBroker
+	SummaryStore          app.ConversationSummaryStore
 }
 
 // CloudDSHConversationCoordinator runs one isolated DSH turn for one persisted
-// message route. It has no Task identity and exposes no tools.
+// message route without fabricating a Task identity.
 type CloudDSHConversationCoordinator struct {
 	options      CloudDSHConversationCoordinatorOptions
 	runtimes     cloudDSHCoordinatorRuntimeManager

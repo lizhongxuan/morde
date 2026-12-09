@@ -41,6 +41,12 @@ type taskModelRecoveryIntentReader interface {
 	GetTaskModelRecovery(context.Context, string, string, int64) (task.ModelRecoveryIntent, bool, error)
 }
 
+// The Store returns only a current, persisted wait issue belonging to the
+// same authorized Task snapshot; it does not authorize an action.
+type taskStepWaitIssueReader interface {
+	ReadTaskPlanStepWaitIssue(context.Context, string, string, int64, int64, int64) (string, error)
+}
+
 func ValidTaskAttention(value *TaskAttention, eventSequence int64) bool {
 	if value == nil {
 		return eventSequence >= 0
@@ -51,7 +57,9 @@ func ValidTaskAttention(value *TaskAttention, eventSequence int64) bool {
 	switch value.Kind {
 	case TaskAttentionNeedsUserAction:
 		return (value.Reason == "approval_required" && value.Action != nil && *value.Action == TaskAttentionActionApprove) ||
-			(value.Reason == "clarification_required" && value.Action != nil && *value.Action == TaskAttentionActionClarify)
+			(value.Reason == "clarification_required" && value.Action != nil && *value.Action == TaskAttentionActionClarify) ||
+			(value.Action == nil && (value.Reason == "step_wait_source_changed" || value.Reason == "step_wait_authorization_changed" ||
+				value.Reason == "step_wait_deadline_reached"))
 	case TaskAttentionRecovering:
 		return (value.Reason == "recovery_scheduled" || value.Reason == TaskModelBudgetCapacityWaitReason) && value.Action == nil
 	case TaskAttentionPausedRetryable:
@@ -90,6 +98,20 @@ func (s *TaskService) taskAttention(ctx context.Context, principal identity.Prin
 				EventSequence: value.EventSequence}
 		}
 	}
+	// A persisted human gate takes priority over the informational wait issue.
+	if value.Status == task.StatusWaitingUser && value.WaitingReason == "approval_required" &&
+		currentPendingApproval(details) && s.taskControlAvailable(ctx, principal, value.HostID) {
+		action := TaskAttentionActionApprove
+		return &TaskAttention{Kind: TaskAttentionNeedsUserAction, Reason: "approval_required", Action: &action, EventSequence: value.EventSequence}
+	}
+	if value.Status == task.StatusWaitingUser && value.WaitingReason == "clarification_required" &&
+		currentPendingClarification(details) && s.taskControlAvailable(ctx, principal, value.HostID) {
+		action := TaskAttentionActionClarify
+		return &TaskAttention{Kind: TaskAttentionNeedsUserAction, Reason: "clarification_required", Action: &action, EventSequence: value.EventSequence}
+	}
+	if attention := s.taskStepWaitAttention(ctx, value); attention != nil {
+		return attention
+	}
 	budgetPaused := value.Status == task.StatusPaused && (value.WaitingReason == TaskModelBudgetCapacityExpiredReason ||
 		value.WaitingReason == TaskModelBudgetCapacityExhaustedReason || value.WaitingReason == TaskModelBudgetCapacityInvalidatedReason)
 	if value.Status != task.StatusWaitingUser && value.Status != task.StatusFailed && !budgetPaused {
@@ -106,18 +128,6 @@ func (s *TaskService) taskAttention(ctx context.Context, principal identity.Prin
 	}
 	if budgetPaused {
 		attention.Kind, attention.Reason = TaskAttentionInterrupted, value.WaitingReason
-		return attention
-	}
-	if value.Status == task.StatusWaitingUser && value.WaitingReason == "approval_required" &&
-		currentPendingApproval(details) && s.taskControlAvailable(ctx, principal, value.HostID) {
-		action := TaskAttentionActionApprove
-		attention.Kind, attention.Reason, attention.Action = TaskAttentionNeedsUserAction, "approval_required", &action
-		return attention
-	}
-	if value.Status == task.StatusWaitingUser && value.WaitingReason == "clarification_required" &&
-		currentPendingClarification(details) && s.taskControlAvailable(ctx, principal, value.HostID) {
-		action := TaskAttentionActionClarify
-		attention.Kind, attention.Reason, attention.Action = TaskAttentionNeedsUserAction, "clarification_required", &action
 		return attention
 	}
 	if taskHasUnverifiedOutcome(details) || value.Status == task.StatusWaitingUser &&
@@ -137,6 +147,23 @@ func (s *TaskService) taskAttention(ctx context.Context, principal identity.Prin
 	}
 	attention.Kind, attention.Reason = TaskAttentionInterrupted, "unknown"
 	return attention
+}
+
+func (s *TaskService) taskStepWaitAttention(ctx context.Context, value task.Task) *TaskAttention {
+	if value.CurrentRevision == nil || value.DesiredRevision == nil || *value.CurrentRevision != *value.DesiredRevision ||
+		(value.Status != task.StatusQueued && value.Status != task.StatusRunning && value.Status != task.StatusWaitingUser && value.Status != task.StatusPaused) {
+		return nil
+	}
+	store, ok := s.store.(taskStepWaitIssueReader)
+	if !ok {
+		return nil
+	}
+	reason, err := store.ReadTaskPlanStepWaitIssue(ctx, value.ID, value.OwnerID, *value.CurrentRevision,
+		value.Authorization.Version, value.EventSequence)
+	if err != nil || (reason != "step_wait_source_changed" && reason != "step_wait_authorization_changed" && reason != "step_wait_deadline_reached") {
+		return nil
+	}
+	return &TaskAttention{Kind: TaskAttentionNeedsUserAction, Reason: reason, EventSequence: value.EventSequence}
 }
 
 func (s *TaskService) taskModelRecoveryAttention(ctx context.Context, principal identity.Principal, value task.Task) *TaskAttention {

@@ -1026,6 +1026,9 @@ func (s *TaskService) GetStepDetail(ctx context.Context, principal identity.Prin
 		if err != nil {
 			return TaskStepDetail{}, err
 		}
+		if details.ConversationDeliveryBlockedReason != "" {
+			return TaskStepDetail{}, TaskConversationContentUnavailable()
+		}
 		result, err := s.taskStepDetailFromDetails(ctx, principal, details, taskID, stepID)
 		if err != nil {
 			return TaskStepDetail{}, err

@@ -126,6 +126,17 @@ FROM tasks t CROSS JOIN service_identity i WHERE t.id=$1 AND t.owner_id=$2 AND t
 		if err := verifyTaskModelHostAuthorization(ctx, tx, fence, hostTarget, current.HostID); err != nil {
 			return err
 		}
+		blockedReason, err := taskConversationDeliveryBlockedReason(ctx, tx, fence.TaskID, fence.OwnerID)
+		if err != nil {
+			return err
+		}
+		if blockedReason != "" {
+			if err := interruptAssistantMessageSnapshot(ctx, tx, fence.TaskID, delta.TurnID, false); err != nil {
+				return err
+			}
+			_, err := markTaskConversationDeliveryBlockedInTx(ctx, tx, fence.TaskID, fence.OwnerID)
+			return err
+		}
 		var currentRevision, desiredRevision int64
 		var taskModelID string
 		if err := tx.QueryRow(ctx, `SELECT current_revision,desired_revision,model_id FROM tasks WHERE id=$1`, fence.TaskID).Scan(&currentRevision, &desiredRevision, &taskModelID); err != nil {

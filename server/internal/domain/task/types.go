@@ -217,11 +217,13 @@ const (
 	TaskWaitEventSourceApp      TaskWaitEventSourceKind = "app"
 	TaskWaitEventSourceMonitor  TaskWaitEventSourceKind = "monitor"
 	TaskWaitEventSourceSchedule TaskWaitEventSourceKind = "schedule"
+	// Timer is reserved for server-generated step-wait recheck receipts.
+	TaskWaitEventSourceTimer TaskWaitEventSourceKind = "timer"
 )
 
 func (kind TaskWaitEventSourceKind) Valid() bool {
 	switch kind {
-	case TaskWaitEventSourceWebhook, TaskWaitEventSourceApp, TaskWaitEventSourceMonitor, TaskWaitEventSourceSchedule:
+	case TaskWaitEventSourceWebhook, TaskWaitEventSourceApp, TaskWaitEventSourceMonitor, TaskWaitEventSourceSchedule, TaskWaitEventSourceTimer:
 		return true
 	default:
 		return false
@@ -396,6 +398,10 @@ type Task struct {
 	// OwnerID remains the conversation owner so the historical association is stable.
 	InitiatorID    string
 	ConversationID string
+	// ProgressContractVersion is fixed when the Task is accepted. Version 0
+	// preserves the existing recovery and continuation behavior; version 1
+	// is reserved for the separately verified progress-based contract.
+	ProgressContractVersion int16 `json:"-"`
 	// ToolsDisabled is set for text-only regeneration variants. It is transient
 	// claim metadata sourced from the conversation variant operation ledger.
 	ToolsDisabled bool `json:"-"`
@@ -460,6 +466,8 @@ type Task struct {
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
 	FinishedAt         *time.Time
+
+	ConversationDeliveryBlockedReason string `json:"conversation_delivery_blocked_reason,omitempty"`
 }
 
 type DependencyResult struct {

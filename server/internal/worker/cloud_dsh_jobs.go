@@ -25,6 +25,37 @@ const cloudDSHConsultModeMarker = "morde_consult_readonly_v1"
 
 const cloudDSHChildResultContract = `For each delegated child, ask it to finish with one compact JSON object: {"version":1,"outcome":"complete|partial|failed|cancelled|unknown","conclusion":"...","artifacts":[{"id":"a...","label":"..."}],"verification_evidence":[{"id":"...","label":"..."}],"gaps":[],"truncated":false,"sources_complete":true}. Keep long content out of the result; cite artifact/evidence IDs only. Use partial plus explicit gaps when any required source or check is missing. The sources_complete field is the child's coverage claim, not proof that a reference exists or the conclusion is correct; the parent must verify references and business claims before relying on them. The server adds the authorized Task, revision, child, parent, Step, and checkpoint identity. Do not include progress or reasoning in this final object.`
 
+type cloudDSHPlanChildResultRecorder interface {
+	NeedsVerifiedTaskPlanChildResult(context.Context, app.AgentInstanceFence, app.AgentChildSession) (bool, error)
+	RecordVerifiedTaskPlanChildResult(context.Context, app.AgentInstanceFence, app.AgentChildSession, string) (bool, error)
+}
+
+func (e *CloudDSHExecutor) recordCloudDSHPlanChildResult(ctx context.Context, fence app.AgentInstanceFence,
+	child app.AgentChildSession) (bool, error) {
+	recorder, ok := e.options.Children.(cloudDSHPlanChildResultRecorder)
+	if !ok || child.Step.Status != task.StepSucceeded || child.ParentSessionID != fence.AgentSessionID {
+		return false, nil
+	}
+	needed, err := recorder.NeedsVerifiedTaskPlanChildResult(ctx, fence, child)
+	if err != nil || !needed {
+		return false, err
+	}
+	// Always reread the persisted encrypted checkpoint. In-memory history alone
+	// is not evidence that the complete result can be recovered after restart.
+	output, err := e.cloudDSHJobCompleteOutput(ctx, fence, child, nil)
+	if err != nil {
+		return false, err
+	}
+	recorded, err := recorder.RecordVerifiedTaskPlanChildResult(ctx, fence, child, output)
+	if err != nil {
+		return false, err
+	}
+	if !recorded {
+		return false, errors.New("bound child result receipt was not recorded")
+	}
+	return true, nil
+}
+
 type cloudDSHJobCancelPending struct {
 	session   *cloudDSHSessionState
 	fence     app.AgentInstanceFence
@@ -548,6 +579,11 @@ func (e *CloudDSHExecutor) executeCloudDSHJobRead(ctx context.Context, currentTa
 			return app.AgentToolResult{Status: app.AgentToolSucceeded, Output: cloudDSHJobStatusResult(child, true)}, nil
 		}
 		completeOutput, outputErr := e.cloudDSHJobCompleteOutput(ctx, fence, child, states[child.SessionID])
+		if outputErr == nil && child.Step.Status == task.StepSucceeded {
+			if _, err := e.recordCloudDSHPlanChildResult(ctx, fence, child); err != nil {
+				return app.AgentToolResult{}, errors.New("background job result could not be durably verified")
+			}
+		}
 		return app.AgentToolResult{Status: app.AgentToolSucceeded,
 			Output: cloudDSHJobResultWithOutput(child, completeOutput, outputErr, true)}, nil
 	}

@@ -440,7 +440,8 @@ VALUES ($1,$2,$3) ON CONFLICT (owner_id) DO NOTHING`, value.ID, defaultModelBudg
 			if err := requestMCPRuntimeCancellationsForActor(ctx, tx, value.ID); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE tokens SET revoked_at=COALESCE(revoked_at, now()) WHERE owner_id=$1 AND revoked_at IS NULL`, value.ID); err != nil {
+			if err := revokeTokensWithPrivacyRecordInTx(ctx, tx, value.ID, `UPDATE tokens SET revoked_at=COALESCE(revoked_at, now())
+WHERE owner_id=$1 AND revoked_at IS NULL RETURNING id`, value.ID); err != nil {
 				return fmt.Errorf("revoke account credentials: %w", err)
 			}
 			if _, err := tx.Exec(ctx, `UPDATE client_installations SET revoked_at=COALESCE(revoked_at, now())
@@ -569,7 +570,8 @@ func (s *Store) RevokeToken(ctx context.Context, id, ownerID string) error {
 				return err
 			}
 		}
-		if _, err := sqlcgen.New(tx).RevokeToken(ctx, sqlcgen.RevokeTokenParams{ID: id, OwnerID: ownerID}); err != nil {
+		if err := revokeTokensWithPrivacyRecordInTx(ctx, tx, ownerID, `UPDATE tokens SET revoked_at=COALESCE(revoked_at, now())
+WHERE id=$1 AND owner_id=$2 AND revoked_at IS NULL RETURNING id`, id, ownerID); err != nil {
 			return fmt.Errorf("revoke token: %w", err)
 		}
 		if (tokenKind == string(identity.KindClient) || tokenKind == string(identity.KindDevice)) && installationID != "" {

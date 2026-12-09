@@ -211,6 +211,21 @@ func (s *Store) RecordAgentToolCallUsage(ctx context.Context, call app.ModelTool
 	}
 	operationKey := app.AgentOperationKey(call.CallID)
 	return s.WithTx(ctx, func(tx pgx.Tx) error {
+		if next == app.AgentToolCallUsageDispatched {
+			var priorState string
+			if err := tx.QueryRow(ctx, `SELECT state FROM task_agent_tool_call_usage
+WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3`, value.TaskID, value.OwnerID, operationKey).Scan(&priorState); err != nil {
+				return fmt.Errorf("read Task tool-call dispatch state: %w", err)
+			}
+			if priorState == string(app.AgentToolCallUsageReserved) {
+				// Acquire conversation before the Task row. A previously
+				// dispatched/unknown/settled call still needs reconciliation;
+				// it cannot transition back to reserved or become a new call.
+				if err := lockTaskDispatchPrivacyInTx(ctx, tx, value.TaskID, value.OwnerID, value.InitiatorID); err != nil {
+					return err
+				}
+			}
+		}
 		var initiatorID string
 		if err := tx.QueryRow(ctx, `SELECT initiator_id FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`,
 			value.TaskID, value.OwnerID).Scan(&initiatorID); err != nil {

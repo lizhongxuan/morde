@@ -182,3 +182,63 @@ func TestPostgresConversationRouteApplyRejectsMemorySettingOffOn(t *testing.T) {
 		t.Fatalf("old setting revision produced %d assistant messages, err=%v", assistantMessages, err)
 	}
 }
+
+func TestPostgresConversationRouteApplyAcceptsUnchangedPersonalProjection(t *testing.T) {
+	f := newRouteActionsTestFixture(t)
+	ctx := context.Background()
+	principal := identity.Principal{UserID: f.ownerID, Role: identity.RoleUser, Kind: identity.KindSession, TokenID: f.authorization.TokenID}
+	preference := personal.Object{ObjectType: personal.ObjectTypeMemory, ObjectID: "global",
+		Body: json.RawMessage(`{"content":"先给结论。","category":"preference"}`)}
+	if _, err := f.store.ApplyPersonalMutation(ctx, principal, personalContentMutationForTest(t, f.ownerID, 831, preference, 0)); err != nil {
+		t.Fatal(err)
+	}
+	claim := f.receive(t, "route-preference-current-001", "讲个笑话", app.ConversationRoutingInput{})
+	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preferences, err := app.LoadConversationRoutePersonalPreferences(ctx, claim, f.store)
+	if err != nil || len(preferences.Items) != 1 {
+		t.Fatalf("load current preferences: %v", err)
+	}
+	snapshot.Context.ModelID = claim.Input.ModelID
+	snapshot.Context.ConversationID = claim.Message.ConversationID
+	snapshot.Context.PersonalPreferences = &preferences
+	if err := f.store.ApplyConversationRoute(ctx, claim, snapshot,
+		app.ConversationRouteDecision{Action: app.ConversationRouteReply, Reply: "结果已核对。"}); err != nil {
+		t.Fatalf("unchanged personal projection prevented the reply: %v", err)
+	}
+	var state, answer string
+	if err := f.store.pool.QueryRow(ctx, `SELECT r.state,m.content FROM conversation_message_routes r
+JOIN conversation_messages m ON m.conversation_id=r.conversation_id AND m.owner_id=r.owner_id
+ AND m.role='assistant' WHERE r.message_id=$1 ORDER BY m.sequence DESC LIMIT 1`, claim.Message.ID).
+		Scan(&state, &answer); err != nil || state != "routed" || answer != "结果已核对。" {
+		t.Fatalf("reply was not delivered: state=%q answer=%q err=%v", state, answer, err)
+	}
+}
+
+func TestConversationRoutePersonalProjectionNormalizationKeepsContentAndIdentity(t *testing.T) {
+	claim := app.ConversationRouteClaim{Message: conversation.Message{OwnerID: "u1234567", ActorID: "u1234567", ConversationID: "c1234567"},
+		Authorization: task.Authorization{Kind: string(identity.KindSession), TokenID: "t1234567", Version: 3}}
+	current := app.ConversationRouteSnapshot{Context: app.ConversationRouteContext{Content: "original"}}
+	projection := current
+	projection.Context.ConversationID = claim.Message.ConversationID
+	projection.Context.PersonalPreferences = &app.ConversationRoutePersonalPreferenceSnapshot{OwnerID: claim.Message.OwnerID,
+		ConversationID: claim.Message.ConversationID, CredentialKind: identity.KindSession, TokenID: claim.Authorization.TokenID,
+		AuthorizationVersion: claim.Authorization.Version}
+	if !conversationRouteSnapshotsMatchAfterPersonalFence(claim, projection, current) {
+		t.Fatal("matching transient projection was rejected")
+	}
+	changed := projection
+	changed.Context.Content = "changed"
+	if conversationRouteSnapshotsMatchAfterPersonalFence(claim, changed, current) {
+		t.Fatal("changed message content was ignored")
+	}
+	wrong := *projection.Context.PersonalPreferences
+	wrong.TokenID = "t7654321"
+	changed = projection
+	changed.Context.PersonalPreferences = &wrong
+	if conversationRouteSnapshotsMatchAfterPersonalFence(claim, changed, current) {
+		t.Fatal("changed preference authorization was ignored")
+	}
+}

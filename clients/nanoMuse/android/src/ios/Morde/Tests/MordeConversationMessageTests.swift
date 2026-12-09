@@ -2,6 +2,42 @@ import XCTest
 @testable import MordeTaskPolicies
 
 final class MordeConversationMessageTests: XCTestCase {
+    func testPrivacyBlockedTaskKeepsItsFenceAndHidesOnlyLinkedAssistantContent() {
+        var fence = MordeTaskPrivacyFence()
+        XCTAssertFalse(fence.observe(taskID: "q1234567", reason: nil, scope: "account-a"))
+        XCTAssertTrue(fence.observe(taskID: "q1234567", reason: "privacy_context_blocked", scope: "account-a"))
+        XCTAssertFalse(fence.observe(taskID: "q1234567", reason: nil, scope: "account-a"))
+        XCTAssertTrue(fence.contains(taskID: "q1234567", scope: "account-a"))
+        XCTAssertFalse(fence.contains(taskID: "q1234567", scope: "account-b"))
+
+        let user = MordeClientMessage(id: "m1234567", conversation_id: "c1234567", task_id: "q1234567",
+                                      role: "user", content: "original user message")
+        let direct = MordeClientMessage(id: "m2345678", conversation_id: "c1234567", task_id: "q1234567",
+                                        role: "assistant", content: "private synthetic", status: "interrupted")
+        let related = MordeClientMessage(id: "m3456789", conversation_id: "c1234567", role: "assistant",
+                                         content: "private formal reply", related_task_id: "q1234567")
+        let source = MordeClientMessageSource(user_message_id: "m1234567", task_id: "q1234567",
+                                              task_revision: 0, event_sequence: 1, content: "private source")
+        let combined = MordeClientMessage(id: "m4567890", conversation_id: "c1234567", role: "assistant",
+                                          content: "combined private reply", sources: [source])
+        let other = MordeClientMessage(id: "m5678901", conversation_id: "c1234567", task_id: "q7654321",
+                                       role: "assistant", content: "unrelated")
+        let visible = MordeTaskPrivacyFence.visibleMessages([user, direct, related, combined, other],
+                                                            blockedTaskIDs: ["q1234567"])
+        XCTAssertEqual(visible.map(\.id), [user.id, direct.id, related.id, combined.id, other.id])
+        for item in visible[1...3] {
+            XCTAssertFalse(item.content.contains("private"))
+            XCTAssertNil(item.sources)
+            XCTAssertNil(item.output_status)
+            XCTAssertNil(item.status)
+        }
+        XCTAssertEqual(visible.first?.content, user.content)
+        XCTAssertEqual(visible.last?.content, other.content)
+        XCTAssertFalse(fence.observe(taskID: "q1234567", reason: "privacy_context_blocked", scope: "account-a"))
+        XCTAssertTrue(fence.observe(taskID: "q7654321", reason: "privacy_context_blocked", scope: "account-b"))
+        XCTAssertFalse(fence.contains(taskID: "q1234567", scope: "account-b"))
+    }
+
     func testFinalDeliveryReceiptNeedsAppliedForegroundCandidateAndExactRevision() {
         let id = "m1234567", conversation = "c1234567", task = "q1234567"
         let snapshot = MordeClientMessage(id: id, conversation_id: conversation, task_id: task, role: "assistant",

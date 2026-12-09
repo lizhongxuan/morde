@@ -545,6 +545,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 	var selectedMCP []AgentToolDefinition
 	var optionalRange *AgentToolDefinition
 	var addWaitWhenAvailable bool
+	var strictDAG bool
 	if !goalFollowupReadOnly {
 		selectedMCP = b.selectedMCPDefinitions(claimed)
 	}
@@ -563,6 +564,25 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		}
 		if !goalFollowupReadOnly {
 			definitions = append(definitions, cloudDSHTaskPlanDefinition())
+			// A plan can be created during the current Task turn, so the
+			// completion tool must be present before a plan exists.
+			if reader, ok := b.store.(TaskPlanDAGContractReader); ok {
+				version, err := reader.ReadTaskPlanDAGContract(ctx, claimed)
+				if err != nil {
+					return nil, err
+				}
+				switch version {
+				case 0:
+				case 1:
+					if _, ok := b.store.(TaskPlanNodeSettlementStore); !ok {
+						return nil, domain.NewError(domain.CodeInvalidState, "strict Task plan settlement is unavailable")
+					}
+					strictDAG = true
+					definitions = append(definitions, cloudDSHTaskPlanStepCompleteDefinition())
+				default:
+					return nil, domain.NewError(domain.CodeUnsupported, "Task plan contract version is unsupported")
+				}
+			}
 			if _, ok := b.store.(CloudDSHTaskWaitStore); ok {
 				// Preserve the old catalog layout when wait was already present in a pinned session.
 				if details.RequirementManifestConfirmation != nil && details.Plan != nil &&
@@ -573,7 +593,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 				}
 			}
 		}
-		if details.Plan != nil {
+		if details.Plan != nil && !strictDAG {
 			definitions, err = addPlanStepArgumentToHostTools(definitions, details.Plan.Revision)
 			if err != nil {
 				return nil, err
@@ -609,7 +629,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		}
 		if !goalFollowupReadOnly && b.builtinSearch != nil && b.authorizeBuiltinSearch(ctx, details.Task) == nil {
 			definitions = append(definitions, cloudDSHBuiltinSearchDefinitions()...)
-			if details.Plan != nil {
+			if details.Plan != nil && !strictDAG {
 				definitions, err = addPlanStepArgumentToMCPTools(definitions, details.Plan.Revision)
 				if err != nil {
 					return nil, err
@@ -680,7 +700,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 			if err != nil {
 				return nil, err
 			}
-			if details.Plan != nil {
+			if details.Plan != nil && !strictDAG {
 				hubDefinitions, err = addPlanStepArgumentToHubOperationTools(hubDefinitions, details.Plan.Revision)
 				if err != nil {
 					return nil, err
@@ -694,7 +714,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 				definitions = append(definitions, hubDefinitions[:min(len(hubDefinitions), available)]...)
 			}
 		}
-		if details.Plan != nil {
+		if details.Plan != nil && !strictDAG {
 			definitions, err = addPlanStepArgumentToDirectReadTools(definitions, details.Plan.Revision)
 			if err != nil {
 				return nil, err
@@ -726,6 +746,21 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		definitions = projected
 	}
 	definitions = appendCloudDSHOptionalWorkspaceRange(definitions, optionalRange)
+	if strictDAG {
+		// The catalog is pinned before the Agent can create a plan. Keep these
+		// selectors optional and stable across plan creation/revisions; the
+		// Broker and Store enforce their presence and current authorization
+		// once a plan is active.
+		for _, add := range []func([]AgentToolDefinition, int64, ...bool) ([]AgentToolDefinition, error){
+			addPlanStepArgumentToHostTools, addPlanStepArgumentToMCPTools,
+			addPlanStepArgumentToDirectReadTools, addPlanStepArgumentToHubOperationTools,
+		} {
+			definitions, err = add(definitions, 0, true)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	if _, ok := b.store.(CloudDSHPlanVerificationReader); ok && !goalFollowupReadOnly &&
 		claimed.ExecutionLocation == "server" && (claimed.HostID != "" || target.HostID != "") &&
 		len(definitions)+2 < maxCloudDSHToolDefinitions && b.authorizeSkillTask(ctx, claimed) == nil {
@@ -918,8 +953,28 @@ func (b *CloudDSHToolBroker) appendSelectedMCPDefinitionsWithinLimit(ctx context
 	return definitions, nil
 }
 
-func addPlanStepArgumentToHostTools(definitions []AgentToolDefinition, planRevision int64) ([]AgentToolDefinition, error) {
-	if planRevision < 1 {
+// Older checkpoints pin the full description. Preserve it exactly whenever
+// the existing appended text fits the Worker's tool-definition bound.
+func appendCloudDSHPlanStepDescription(description, suffix string) string {
+	if len(description)+len(suffix) > 2048 {
+		return description
+	}
+	return description + suffix
+}
+
+func cloudDSHPlanRevisionSchema(planRevision int64, stable bool) ([]byte, error) {
+	fields := map[string]any{"type": "integer", "description": "Current persisted plan revision; copy the provided value exactly."}
+	if stable {
+		fields["minimum"] = 1
+	} else {
+		fields["enum"] = []int64{planRevision}
+	}
+	return json.Marshal(fields)
+}
+
+func addPlanStepArgumentToHostTools(definitions []AgentToolDefinition, planRevision int64, stable ...bool) ([]AgentToolDefinition, error) {
+	fixed := len(stable) == 1 && stable[0]
+	if planRevision < 1 && !fixed {
 		return nil, domain.NewError(domain.CodeInvalidState, "Host tool plan revision is invalid")
 	}
 	for index := range definitions {
@@ -936,8 +991,7 @@ func addPlanStepArgumentToHostTools(definitions []AgentToolDefinition, planRevis
 			return nil, domain.NewError(domain.CodeInvalidState, "Host tool schema properties are invalid")
 		}
 		properties[cloudDSHPlanStepIDArgumentName] = json.RawMessage(`{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$","description":"ID of the current persisted plan step this operation performs."}`)
-		encodedRevision, err := json.Marshal(map[string]any{"type": "integer", "enum": []int64{planRevision},
-			"description": "Current persisted plan revision; copy the provided value exactly."})
+		encodedRevision, err := cloudDSHPlanRevisionSchema(planRevision, fixed)
 		if err != nil {
 			return nil, fmt.Errorf("encode Host tool plan revision schema: %w", err)
 		}
@@ -958,10 +1012,10 @@ func addPlanStepArgumentToHostTools(definitions []AgentToolDefinition, planRevis
 			foundStepID = foundStepID || value == cloudDSHPlanStepIDArgumentName
 			foundRevision = foundRevision || value == cloudDSHPlanRevisionArgumentName
 		}
-		if !foundStepID {
+		if !fixed && !foundStepID {
 			required = append(required, cloudDSHPlanStepIDArgumentName)
 		}
-		if !foundRevision {
+		if !fixed && !foundRevision {
 			required = append(required, cloudDSHPlanRevisionArgumentName)
 		}
 		encodedRequired, err := json.Marshal(required)
@@ -974,13 +1028,15 @@ func addPlanStepArgumentToHostTools(definitions []AgentToolDefinition, planRevis
 			return nil, fmt.Errorf("encode Host tool plan metadata schema: %w", err)
 		}
 		definitions[index].Parameters = encodedSchema
-		definitions[index].Description += " Include morde_plan_step_id for the current plan step that owns this operation and copy morde_plan_revision exactly from the current plan."
+		definitions[index].Description = appendCloudDSHPlanStepDescription(definitions[index].Description,
+			" Include morde_plan_step_id for the current plan step that owns this operation and copy morde_plan_revision exactly from the current plan.")
 	}
 	return definitions, nil
 }
 
-func addPlanStepArgumentToMCPTools(definitions []AgentToolDefinition, planRevision int64) ([]AgentToolDefinition, error) {
-	if planRevision < 1 {
+func addPlanStepArgumentToMCPTools(definitions []AgentToolDefinition, planRevision int64, stable ...bool) ([]AgentToolDefinition, error) {
+	fixed := len(stable) == 1 && stable[0]
+	if planRevision < 1 && !fixed {
 		return nil, domain.NewError(domain.CodeInvalidState, "MCP tool plan revision is invalid")
 	}
 	for index := range definitions {
@@ -998,8 +1054,7 @@ func addPlanStepArgumentToMCPTools(definitions []AgentToolDefinition, planRevisi
 			return nil, domain.NewError(domain.CodeInvalidState, "MCP tool schema properties are invalid")
 		}
 		properties[cloudDSHPlanStepIDArgumentName] = json.RawMessage(`{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$","description":"ID of the current persisted plan step this operation performs."}`)
-		encodedRevision, err := json.Marshal(map[string]any{"type": "integer", "enum": []int64{planRevision},
-			"description": "Current persisted plan revision; copy the provided value exactly."})
+		encodedRevision, err := cloudDSHPlanRevisionSchema(planRevision, fixed)
 		if err != nil {
 			return nil, fmt.Errorf("encode MCP tool plan revision schema: %w", err)
 		}
@@ -1018,7 +1073,7 @@ func addPlanStepArgumentToMCPTools(definitions []AgentToolDefinition, planRevisi
 			hasRequired[name] = true
 		}
 		for _, reserved := range []string{cloudDSHPlanStepIDArgumentName, cloudDSHPlanRevisionArgumentName} {
-			if !hasRequired[reserved] {
+			if !fixed && !hasRequired[reserved] {
 				required = append(required, reserved)
 				hasRequired[reserved] = true
 			}
@@ -1033,13 +1088,15 @@ func addPlanStepArgumentToMCPTools(definitions []AgentToolDefinition, planRevisi
 			return nil, fmt.Errorf("encode MCP tool plan metadata schema: %w", err)
 		}
 		definitions[index].Parameters = encodedSchema
-		definitions[index].Description += " Include morde_plan_step_id for the current plan step that owns this operation and copy morde_plan_revision exactly from the current plan."
+		definitions[index].Description = appendCloudDSHPlanStepDescription(definitions[index].Description,
+			" Include morde_plan_step_id for the current plan step that owns this operation and copy morde_plan_revision exactly from the current plan.")
 	}
 	return definitions, nil
 }
 
-func addPlanStepArgumentToDirectReadTools(definitions []AgentToolDefinition, planRevision int64) ([]AgentToolDefinition, error) {
-	if planRevision < 1 {
+func addPlanStepArgumentToDirectReadTools(definitions []AgentToolDefinition, planRevision int64, stable ...bool) ([]AgentToolDefinition, error) {
+	fixed := len(stable) == 1 && stable[0]
+	if planRevision < 1 && !fixed {
 		return nil, domain.NewError(domain.CodeInvalidState, "direct read tool plan revision is invalid")
 	}
 	for index := range definitions {
@@ -1055,8 +1112,7 @@ func addPlanStepArgumentToDirectReadTools(definitions []AgentToolDefinition, pla
 			return nil, domain.NewError(domain.CodeInvalidState, "direct read tool schema properties are invalid")
 		}
 		properties[cloudDSHPlanStepIDArgumentName] = json.RawMessage(`{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$","description":"ID of the current persisted plan step this read supports."}`)
-		revision, err := json.Marshal(map[string]any{"type": "integer", "enum": []int64{planRevision},
-			"description": "Current persisted plan revision; copy the provided value exactly."})
+		revision, err := cloudDSHPlanRevisionSchema(planRevision, fixed)
 		if err != nil {
 			return nil, fmt.Errorf("encode direct read plan revision schema: %w", err)
 		}
@@ -1075,7 +1131,7 @@ func addPlanStepArgumentToDirectReadTools(definitions []AgentToolDefinition, pla
 			for _, existing := range required {
 				found = found || existing == name
 			}
-			if !found {
+			if !fixed && !found {
 				required = append(required, name)
 			}
 		}
@@ -1089,7 +1145,8 @@ func addPlanStepArgumentToDirectReadTools(definitions []AgentToolDefinition, pla
 			return nil, fmt.Errorf("encode direct read tool schema: %w", err)
 		}
 		definitions[index].Parameters = encodedSchema
-		definitions[index].Description += " Include morde_plan_step_id for the current persisted plan step that owns this read and copy morde_plan_revision exactly from the current plan."
+		definitions[index].Description = appendCloudDSHPlanStepDescription(definitions[index].Description,
+			" Include morde_plan_step_id for the current persisted plan step that owns this read and copy morde_plan_revision exactly from the current plan.")
 	}
 	return definitions, nil
 }
@@ -1123,8 +1180,9 @@ func cloudDSHPlanStepOperationTool(name string) bool {
 	return ok && tool.action == hub.ActionCommand
 }
 
-func addPlanStepArgumentToHubOperationTools(definitions []AgentToolDefinition, planRevision int64) ([]AgentToolDefinition, error) {
-	if planRevision < 1 {
+func addPlanStepArgumentToHubOperationTools(definitions []AgentToolDefinition, planRevision int64, stable ...bool) ([]AgentToolDefinition, error) {
+	fixed := len(stable) == 1 && stable[0]
+	if planRevision < 1 && !fixed {
 		return nil, domain.NewError(domain.CodeInvalidState, "Hub operation tool plan revision is invalid")
 	}
 	for index := range definitions {
@@ -1140,8 +1198,7 @@ func addPlanStepArgumentToHubOperationTools(definitions []AgentToolDefinition, p
 			return nil, domain.NewError(domain.CodeInvalidState, "Hub operation tool schema properties are invalid")
 		}
 		properties[cloudDSHPlanStepIDArgumentName] = json.RawMessage(`{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$","description":"ID of the current persisted plan step this operation performs."}`)
-		revision, err := json.Marshal(map[string]any{"type": "integer", "enum": []int64{planRevision},
-			"description": "Current persisted plan revision; copy the provided value exactly."})
+		revision, err := cloudDSHPlanRevisionSchema(planRevision, fixed)
 		if err != nil {
 			return nil, fmt.Errorf("encode Hub operation plan revision schema: %w", err)
 		}
@@ -1160,7 +1217,7 @@ func addPlanStepArgumentToHubOperationTools(definitions []AgentToolDefinition, p
 			for _, existing := range required {
 				found = found || existing == name
 			}
-			if !found {
+			if !fixed && !found {
 				required = append(required, name)
 			}
 		}
@@ -1174,7 +1231,8 @@ func addPlanStepArgumentToHubOperationTools(definitions []AgentToolDefinition, p
 			return nil, fmt.Errorf("encode Hub operation tool schema: %w", err)
 		}
 		definitions[index].Parameters = encodedSchema
-		definitions[index].Description += " Include morde_plan_step_id for the current persisted plan step that owns this command and copy morde_plan_revision exactly from the current plan."
+		definitions[index].Description = appendCloudDSHPlanStepDescription(definitions[index].Description,
+			" Include morde_plan_step_id for the current persisted plan step that owns this command and copy morde_plan_revision exactly from the current plan.")
 	}
 	return definitions, nil
 }
@@ -2245,6 +2303,9 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	if call.Name == cloudDSHTaskPlanToolName {
 		return b.executeTaskPlan(ctx, claimed, call, recovering, checkpointOutput)
 	}
+	if call.Name == cloudDSHTaskPlanStepCompleteToolName {
+		return b.executeTaskPlanStepComplete(ctx, claimed, call, recovering, checkpointOutput)
+	}
 	if call.Name == CloudDSHPlanVerificationToolName {
 		return b.executePlanVerificationRead(ctx, claimed, call, recovering, checkpointOutput)
 	}
@@ -2878,8 +2939,14 @@ func cloudDSHToolCallProgress(ctx context.Context, current task.Task, call Model
 		return TaskToolCallProgress{}, domain.NewError(domain.CodeInvalidState, "DSH tool call identity is unavailable")
 	}
 	fence := activity.call.TaskFence
+	rootSession := fence.AgentRootSessionID
+	// Older root calls did not populate the redundant root-session field.
+	// A child call must always carry the server-selected root explicitly.
+	if rootSession == "" && fence.AgentSessionID == current.AgentSessionID {
+		rootSession = current.AgentSessionID
+	}
 	if activity.current.CurrentRevision == nil || fence.TaskID != current.ID || fence.OwnerID != current.OwnerID ||
-		fence.AgentSessionID != current.AgentSessionID || fence.AuthorizationVersion != current.Authorization.Version {
+		fence.AgentSessionID == "" || rootSession != current.AgentSessionID || fence.AuthorizationVersion != current.Authorization.Version {
 		return TaskToolCallProgress{}, domain.NewError(domain.CodeInvalidState, "DSH tool call fence changed")
 	}
 	return TaskToolCallProgress{

@@ -67,11 +67,15 @@ const WEB_RESEARCH_PROFILE = 'web_research'
 const WEB_RESEARCH_PARALLEL_PROFILE = 'web_research_parallel'
 const WEB_RESEARCH_SEARCH_TOOL = 'morde_web_search'
 const WEB_RESEARCH_READ_TOOL = 'morde_web_read'
+const MAIN_CONVERSATION_TOOL_NAMES = new Set([
+  WEB_RESEARCH_SEARCH_TOOL, WEB_RESEARCH_READ_TOOL, 'morde_conversation_tasks', 'create_task',
+])
 const WEB_RESEARCH_EVIDENCE_TOOL = 'morde_task_result_evidence'
 const WEB_RESEARCH_GUARD_ERROR = Object.freeze({ name: 'WebResearchGuardError', code: 'WEB_RESEARCH_GUARD' })
 const DELEGATE_TOOL = 'dsh_delegate'
 const MORDE_MCP_TOOL_PREFIX = 'mcp_'
 const MORDE_BUDGET_CONTINUATION_PLUGIN = 'morde-budget-continuation'
+const MORDE_PROGRESS_CONTINUATION_PLUGIN = 'morde-progress-continuation'
 const MAX_MORDE_BUDGET_TEXT_CONTINUATIONS = 2
 const JOB_LIST_TOOL = 'dsh_job_list'
 const JOB_GET_TOOL = 'dsh_job_get'
@@ -629,10 +633,10 @@ function mordeTaskTextTruncationCallID(replayState) {
 
 function mordeBudgetContinuationOrdinal(message) {
   const source = message?.source
-  if (source?.kind !== 'plugin' || source.plugin !== MORDE_BUDGET_CONTINUATION_PLUGIN) return 0
+  if (source?.kind !== 'plugin' || ![MORDE_BUDGET_CONTINUATION_PLUGIN, MORDE_PROGRESS_CONTINUATION_PLUGIN].includes(source.plugin)) return 0
   if (!exactKeys(source, ['kind', 'plugin', 'call_id', 'ordinal']) || typeof source.call_id !== 'string' ||
       !ID.test(source.call_id) || !Number.isSafeInteger(source.ordinal) || source.ordinal < 1 ||
-      source.ordinal > MAX_MORDE_BUDGET_TEXT_CONTINUATIONS) {
+      source.plugin === MORDE_BUDGET_CONTINUATION_PLUGIN && source.ordinal > MAX_MORDE_BUDGET_TEXT_CONTINUATIONS) {
     throw new Error('checkpointed model text continuation identity is invalid')
   }
   return source.ordinal
@@ -641,7 +645,8 @@ function mordeBudgetContinuationOrdinal(message) {
 function isMordeBudgetContinuationBaseMessage(message) {
   const source = message?.source
   return source?.kind === 'user' || source?.kind === 'plugin' &&
-    source.plugin !== MORDE_BUDGET_CONTINUATION_PLUGIN && source.plugin !== 'morde-context'
+    source.plugin !== MORDE_BUDGET_CONTINUATION_PLUGIN && source.plugin !== MORDE_PROGRESS_CONTINUATION_PLUGIN &&
+    source.plugin !== 'morde-context' && source.plugin !== 'morde-main-conversation-recovery'
 }
 
 function mordeBudgetContinuationCount(events) {
@@ -672,7 +677,7 @@ function currentMordeBudgetContinuation(messages) {
   return latestContinuationSequence > latestUserSequence
 }
 
-function latestMordeTaskTextTruncation(events, agent) {
+function latestMordeTaskTextTruncation(events, agent, allowTools = false) {
   const assistant = events.findLast(event => event.type === 'assistant/message')
   const message = assistant?.data?.message
   const stream = assistant?.data?.stream
@@ -697,16 +702,95 @@ function latestMordeTaskTextTruncation(events, agent) {
   }
   if (finish?.reason?.kind !== 'max-tokens') return ''
   const header = agent.session.requestHeader()
-  if (header === undefined || Array.isArray(header.tools) && header.tools.length > 0) return ''
+  if (header === undefined || !allowTools && Array.isArray(header.tools) && header.tools.length > 0) return ''
   const callID = mordeTaskTextTruncationCallID(message.source?.replayState)
   return callID ? { callID } : ''
+}
+
+// Only a genuinely new partial fragment permits another automatic text
+// continuation. This deliberately errs on the side of reporting a stall when
+// a fragment could be a repetition; model text is not proof of task progress.
+function stableProgressValue(value) {
+  if (Array.isArray(value)) return value.map(stableProgressValue)
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, stableProgressValue(value[key])]))
+  }
+  return value
+}
+
+function progressToolResults(events, after, through) {
+  const calls = new Map()
+  const results = []
+  for (const event of events) {
+    if (!Number.isSafeInteger(event.seq) || event.seq <= after || event.seq >= through) continue
+    if (event.type === 'assistant/message' && event.data?.message?.role === 'assistant') {
+      for (const block of event.data.message.content ?? []) {
+        if (block?.type !== 'tool-call' || typeof block.id !== 'string' || typeof block.name !== 'string' ||
+            typeof block.arguments !== 'string' || calls.has(block.id)) continue
+        let args
+        try { args = JSON.parse(block.arguments) } catch { continue }
+        if (!isObject(args)) continue
+        calls.set(block.id, { name: block.name, arguments: stableProgressValue(args), turn: event.data.turn,
+          step: event.data.step, callSeq: undefined })
+      }
+    } else if (event.type === 'tool/call') {
+      const call = calls.get(event.data?.callId)
+      let argumentsText = ''
+      try { argumentsText = JSON.stringify(stableProgressValue(JSON.parse(event.data.arguments))) } catch {}
+      if (!call || call.callSeq !== undefined || call.name !== event.data.name ||
+          JSON.stringify(call.arguments) !== argumentsText || call.turn !== event.data.turn || call.step !== event.data.step) continue
+      call.callSeq = event.seq
+    } else if (event.type === 'tool/result') {
+      const message = event.data?.message
+      const call = calls.get(message?.source?.callId)
+      if (!call || call.callSeq === undefined || event.surfaceOp !== 'append' || event.data.error !== undefined ||
+          message.role !== 'tool' || message.isError !== false || message.toolCallId !== message.source.callId ||
+          message.source.kind !== 'tool' || event.seq <= call.callSeq ||
+          call.turn !== event.data.turn || call.step !== event.data.step ||
+          !Array.isArray(event.sourceEventSeqs) || event.sourceEventSeqs.length !== 1 ||
+          event.sourceEventSeqs[0] !== call.callSeq || !Array.isArray(message.content) ||
+          message.content.length < 1 || message.content[0]?.type !== 'text' || typeof message.content[0].text !== 'string') continue
+      const digest = createHash('sha256').update(JSON.stringify(stableProgressValue(message.content))).digest('hex')
+      results.push({ seq: event.seq, digest })
+    }
+  }
+  return results
+}
+
+export function progressTruncationMadeProgress(events, truncated) {
+  let boundary = -1
+  for (const event of events) {
+    if (event.type === 'user/message' && isMordeBudgetContinuationBaseMessage(event.data)) boundary = event.seq
+  }
+  const assistants = events.filter(event => event.seq > boundary && event.type === 'assistant/message')
+  const latest = assistants.at(-1)
+  if (!latest) return false
+  if (truncated.limit) {
+    const previous = assistants.slice(0, -1).findLast(event => {
+      const response = event.data?.message?.source?.replayState?.response
+      return response?.[truncated.limit] === true
+    })
+    if (!previous) return true
+    const results = progressToolResults(events, boundary, latest.seq)
+    const earlier = new Set(results.filter(result => result.seq < previous.seq).map(result => result.digest))
+    return results.some(result => result.seq > previous.seq && !earlier.has(result.digest))
+  }
+  const text = latest.data?.message?.content?.map(block => block.type === 'text' ? block.text : '').join('') ?? ''
+  const normalize = value => value.normalize('NFKC').replace(/\s+/gu, '').toLowerCase()
+  const current = normalize(text)
+  if (!current) return false
+  return !assistants.slice(0, -1).some(event => {
+    const previous = event.data?.message?.content?.filter(block => block.type === 'text').map(block => block.text).join('') ?? ''
+    const normalized = normalize(previous)
+    return normalized !== '' && normalized.includes(current)
+  })
 }
 
 function hasPendingMessageExcept(agent, messageID) {
   return [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => message?.id !== messageID)
 }
 
-export function recoveryToolCalls(events, tools) {
+export function recoveryToolCalls(events, tools, allowCompletedMainConversationHistory = false) {
   const allowed = new Map((tools ?? []).map(tool => [tool.name, tool]))
   const calls = new Map()
   let openTurn = null
@@ -734,12 +818,13 @@ export function recoveryToolCalls(events, tools) {
       for (const block of event.data.message.content) {
         if (block.type !== 'tool-call') continue
         const tool = allowed.get(block.name)
-        if (!ID.test(block.id) || !tool || typeof block.arguments !== 'string' || !Buffer.byteLength(block.arguments) || Buffer.byteLength(block.arguments) > 64 * 1024) {
+        const historicalOnly = !tool && allowCompletedMainConversationHistory && MAIN_CONVERSATION_TOOL_NAMES.has(block.name)
+        if (!ID.test(block.id) || (!tool && !historicalOnly) || typeof block.arguments !== 'string' || !Buffer.byteLength(block.arguments) || Buffer.byteLength(block.arguments) > 64 * 1024) {
           throw new Error('checkpointed dsh tool call is not currently authorized')
         }
         const args = JSON.parse(block.arguments)
         if (!isObject(args) || calls.has(block.id)) throw new Error('checkpointed dsh tool call identity is invalid')
-        calls.set(block.id, { id: block.id, name: block.name, definition: tool, arguments: block.arguments, args,
+        calls.set(block.id, { id: block.id, name: block.name, definition: tool, historicalOnly, arguments: block.arguments, args,
           currentTaskTurnMessageID,
           turn: event.data.turn, step: event.data.step, callSeq: undefined, resultText: undefined, resultImages: undefined,
           resultUnknown: false, deferredGate: undefined })
@@ -784,6 +869,7 @@ export function recoveryToolCalls(events, tools) {
     }
   }
   for (const call of calls.values()) {
+    if (call.historicalOnly && call.resultText === undefined) throw new Error('unfinished main conversation tool is no longer authorized')
     if (call.resultText === undefined && (openTurn !== call.turn || openStep !== call.step)) throw new Error('checkpointed dsh tool call is outside the open tail step')
   }
   const lastTurnEnd = events.findLast(event => event.type === 'turn/end')
@@ -872,9 +958,11 @@ function validMordeMCPCallParameters(schema) {
   const step = 'morde_plan_step_id'
   const revision = 'morde_plan_revision'
   const planned = Object.hasOwn(properties, step) || Object.hasOwn(properties, revision)
-  const expected = ['arguments', 'connector_id', 'tool_name', ...(planned ? [step, revision] : [])]
-  if (Object.keys(properties).length !== expected.length || schema.required.length !== expected.length ||
-      !expected.every(name => Object.hasOwn(properties, name) && schema.required.includes(name))) return false
+  const base = ['arguments', 'connector_id', 'tool_name']
+  const expected = [...base, ...(planned ? [step, revision] : [])]
+  if (Object.keys(properties).length !== expected.length ||
+      !expected.every(name => Object.hasOwn(properties, name)) ||
+      !base.every(name => schema.required.includes(name))) return false
   if (planned) {
     const planStep = properties[step]
     const planRevision = properties[revision]
@@ -882,11 +970,16 @@ function validMordeMCPCallParameters(schema) {
     if (!isObject(planStep) || !exactKeys(planStep, ['type', 'pattern', 'description']) ||
         planStep.type !== 'string' || planStep.pattern !== '^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$' ||
         typeof planStep.description !== 'string' ||
-        !isObject(planRevision) || !exactKeys(planRevision, ['type', 'enum', 'description']) ||
-        planRevision.type !== 'integer' || !Array.isArray(planRevision.enum) || planRevision.enum.length !== 1 ||
-        !Number.isSafeInteger(planRevision.enum[0]) || planRevision.enum[0] < 1 ||
+        !isObject(planRevision) || planRevision.type !== 'integer' ||
         typeof planRevision.description !== 'string') return false
-  }
+    const legacy = exactKeys(planRevision, ['type', 'enum', 'description']) &&
+      Array.isArray(planRevision.enum) && planRevision.enum.length === 1 &&
+      Number.isSafeInteger(planRevision.enum[0]) && planRevision.enum[0] >= 1 &&
+      schema.required.length === expected.length && schema.required.includes(step) && schema.required.includes(revision)
+    const stable = exactKeys(planRevision, ['type', 'minimum', 'description']) && planRevision.minimum === 1 &&
+      schema.required.length === base.length && !schema.required.includes(step) && !schema.required.includes(revision)
+    if (!legacy && !stable) return false
+  } else if (schema.required.length !== base.length) return false
   const argumentsSchema = properties.arguments
   if (!isObject(argumentsSchema) || argumentsSchema.type !== 'object' ||
       Object.keys(argumentsSchema).some(key => !['type', 'description', 'title'].includes(key)) ||
@@ -921,6 +1014,10 @@ function validTools(tools, allowMordeClarificationTools = false) {
     names.add(tool.name)
   }
   return true
+}
+
+function validMainConversationTools(tools) {
+  return Array.isArray(tools) && validTools(tools) && tools.every(tool => MAIN_CONVERSATION_TOOL_NAMES.has(tool.name))
 }
 
 function validWebResearchProfileTools(tools, allowParallel = false) {
@@ -1164,7 +1261,7 @@ export function validDelegateSelection(args) {
       Number.isSafeInteger(args.morde_plan_revision) && args.morde_plan_revision > 0)
 }
 
-function validDelegateArguments(args, appTools) {
+export function validDelegateArguments(args, appTools) {
   if (!validDelegateSelection(args)) return false
   const hasStep = Object.hasOwn(args, 'morde_plan_step_id')
   const delegate = appTools.find(tool => tool.name === DELEGATE_TOOL)
@@ -1173,6 +1270,9 @@ function validDelegateArguments(args, appTools) {
       typeof args.objective !== 'string' || !args.objective.trim() || Buffer.byteLength(args.objective) > MAX_DELEGATE_OBJECTIVE_BYTES ||
       (Object.hasOwn(args, 'run_in_background') && typeof args.run_in_background !== 'boolean') ||
       !Array.isArray(args.tool_names) || args.tool_names.length > 64) return false
+  if (args.tool_names.includes('morde_task_wait') && (args.run_in_background !== true || !hasStep ||
+      args.title.trim().startsWith('[consult]') || !appTools.some(tool => tool.name === 'morde_task_plan_step_complete') ||
+      !delegate?.parameters?.properties?.tool_names?.items?.enum?.includes('morde_task_wait'))) return false
   const available = new Set(appTools.map(tool => tool.name).filter(name => !isClarificationToolName(name) && name !== DELEGATE_TOOL && !JOB_TOOLS.has(name)))
   const names = new Set()
   return args.tool_names.every(name => typeof name === 'string' && TOOL_NAME.test(name) &&
@@ -1654,6 +1754,8 @@ export function validStart(frame) {
   if (frame.context_role === 'main_conversation') return validMainConversationStart(frame)
   const coordinator = frame.context_role === 'coordinator'
   const taskValidationReview = frame.context_role === 'task_validation_review'
+  if (frame.progress_contract_version !== undefined &&
+      (frame.progress_contract_version !== 1 || coordinator || taskValidationReview)) return false
   if ((coordinator || taskValidationReview) && Object.hasOwn(frame, 'harness_binding')) return false
   if (!coordinator && !taskValidationReview && Object.hasOwn(frame, 'harness_binding') && frame.harness_binding !== undefined &&
       !validHarnessBinding(frame, frame.harness_binding) && !validHarnessBindingSummary(frame.harness_binding)) return false
@@ -1772,7 +1874,7 @@ function validMainConversationStart(frame) {
   const allowed = [
     'type', 'version', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'message_id', 'authorization_version', 'model', 'tools',
     'system_prompt', 'initial_message', 'resume', 'checkpoint_through_seq', 'checkpoint_sha256', 'max_tokens',
-    'context_window_tokens',
+    'context_window_tokens', 'progress_contract_version',
   ]
   const required = ['type', 'version', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'message_id', 'authorization_version', 'model',
     'tools', 'system_prompt', 'initial_message', 'resume']
@@ -1785,7 +1887,8 @@ function validMainConversationStart(frame) {
       !/^m[a-z0-9]{7}$/.test(frame.message_id ?? '') || !Number.isSafeInteger(frame.generation) || frame.generation < 1 ||
       !Number.isSafeInteger(frame.authorization_version) || frame.authorization_version < 1 ||
       typeof frame.model !== 'string' || !frame.model.trim() || Buffer.byteLength(frame.model) > 256 ||
-      !Array.isArray(frame.tools) || frame.tools.length !== 0 ||
+      !validMainConversationTools(frame.tools) ||
+      frame.progress_contract_version !== undefined && frame.progress_contract_version !== 1 ||
       typeof frame.system_prompt !== 'string' || !frame.system_prompt.trim() || !frame.system_prompt.isWellFormed() ||
       frame.system_prompt.includes('\0') || Buffer.byteLength(frame.system_prompt, 'utf8') > 64 * 1024 ||
       typeof frame.resume !== 'boolean') return false
@@ -2472,7 +2575,16 @@ export class DurableSession {
 
   async reconcileTools(context, tools, signal) {
     if (!this.restored || this.recoveryReady) throw new Error('session recovery is unavailable')
-    const history = recoveryToolCalls(this.restored.events, tools)
+    const history = recoveryToolCalls(this.restored.events, tools, this.identity.context_role === 'main_conversation')
+    let currentMainTurn = null
+    if (this.identity.context_role === 'main_conversation') {
+      let turn = null
+      for (const event of this.restored.events) {
+        if (event.type === 'turn/start') turn = event.data?.turn
+        if (event.type === 'user/message' && event.data?.id === this.start.message_id) currentMainTurn = turn
+        if (event.type === 'turn/end' && event.data?.turn === turn) turn = null
+      }
+    }
     this.rebuildGateState(history)
     const missingCalls = history.calls.filter(call => call.callSeq === undefined)
     const missingStarts = missingCalls.map(call => ({
@@ -2488,6 +2600,16 @@ export class DurableSession {
     let retrySource
     for (const call of history.calls) {
       signal?.throwIfAborted()
+      if (this.identity.context_role === 'main_conversation') {
+        // Earlier turns are already in the encrypted session. Do not replay
+        // them under the current message's route identity. Only an unfinished
+        // call in this accepted turn can be reconciled by the Turn broker.
+        if (currentMainTurn === null || call.turn !== currentMainTurn) {
+          if (call.resultText === undefined) throw new Error('previous main conversation tool result is unavailable')
+          continue
+        }
+        if (call.historicalOnly) throw new Error('current main conversation tool is no longer authorized')
+      }
       const retry = this.start.step_retry
       if (retry && call.id === retry.source_call_id) {
         if (retrySource || call.name !== retry.tool_name || call.callSeq === undefined || call.resultText === undefined ||
@@ -2534,7 +2656,9 @@ export class DurableSession {
       } else {
         const result = await this.runActivity('tool', call.id, signal, (onWaiting, onTimeout) =>
           this.ipc.toolCall(this.identity, this.through, call.id, call.name, call.args, signal,
-            { recovering: true, currentTaskTurnMessageID: call.currentTaskTurnMessageID, onWaiting, onTimeout }))
+            { recovering: true, currentTaskTurnMessageID: call.currentTaskTurnMessageID,
+              allowDurableWait: this.depth > 0 && call.name === 'morde_task_wait' && call.definition?.wait_capable === true,
+              onWaiting, onTimeout }))
         if (result === RECOVERY_TOOL_SUPERSEDED) {
           supersededDuringRecovery = true
         } else {
@@ -3142,7 +3266,9 @@ export async function runAgent(ipc, frame) {
         }
       })
       const signedBudget = sessionDurable.start.model_budget_admission === true
-      if (signedBudget || (!coordinator && !mainConversation && !taskValidationReview && sessionDurable === durable)) {
+      const progressContract = sessionDurable.start.progress_contract_version === 1
+      if (signedBudget || (!coordinator && !mainConversation && !taskValidationReview && sessionDurable === durable) ||
+          (progressContract && !coordinator && !taskValidationReview)) {
         agentCtx.on('agent/pre-step', async ({ agent: subject, messages }, next) => {
           if (subject === agent && currentMordeBudgetContinuation(messages) && agent.inbox.hasPending) {
             return { kind: 'reject' }
@@ -3152,10 +3278,11 @@ export async function runAgent(ipc, frame) {
         agentCtx.on('agent/turn-stopping', async ({ agent: subject, signal }) => {
           if (subject !== agent || signal.aborted || sessionDurable.superseded || sessionDurable.terminalFailureReason ||
               agent.inbox.hasPending) return
-          const truncated = latestMordeTaskTextTruncation(observedSessionEvents, agent)
+          const truncated = latestMordeTaskTextTruncation(observedSessionEvents, agent, progressContract)
           if (!truncated) return
           const continuationCount = mordeBudgetContinuationCount(observedSessionEvents)
-          if (continuationCount >= (signedBudget && !truncated.limit ? MAX_MORDE_BUDGET_TEXT_CONTINUATIONS : 1)) {
+          if (progressContract ? !progressTruncationMadeProgress(observedSessionEvents, truncated)
+            : continuationCount >= (signedBudget && !truncated.limit ? MAX_MORDE_BUDGET_TEXT_CONTINUATIONS : 1)) {
             state.failed = true
             state.modelFailureCode = 'MODEL_OUTPUT_LIMIT'
             return
@@ -3164,9 +3291,9 @@ export async function runAgent(ipc, frame) {
             content: [{ type: 'text', text: truncated.limit === 'morde_task_tool_truncated'
               ? 'The previous tool call was cut off by the model output limit and did not execute. Continue using the recorded results of completed actions. Do not repeat completed actions. Split any remaining work into smaller tool calls instead of regenerating the whole operation.'
               : truncated.limit ? 'The previous generation reached the model output limit without an answer. Use the existing verified results, do not repeat completed actions, and continue with one concise answer or smaller remaining steps.'
-              : signedBudget ? 'The preceding assistant message is a partial answer stopped by its output-token limit. Continue from where it ended without repeating existing text. Complete the remaining requested sections and requirements. If nothing remains, say so briefly.'
+              : signedBudget || progressContract ? 'The preceding assistant message is a partial answer stopped by its output-token limit. Continue from where it ended without repeating existing text. Complete the remaining requested sections and requirements. If nothing remains, say so briefly.'
               : 'The preceding assistant message stopped at its output-token limit. Use it as context, but give one complete standalone answer, not only the remainder. Retain the earlier valid findings and requested sections and be concise enough to finish within the available output.' }],
-            source: { kind: 'plugin', plugin: MORDE_BUDGET_CONTINUATION_PLUGIN,
+            source: { kind: 'plugin', plugin: progressContract ? MORDE_PROGRESS_CONTINUATION_PLUGIN : MORDE_BUDGET_CONTINUATION_PLUGIN,
               call_id: truncated.callID, ordinal: continuationCount + 1 },
           })
           agent.followup(message)
@@ -3286,10 +3413,10 @@ export async function runAgent(ipc, frame) {
           // The Worker applies its repeat limit at admission using original
           // calls and results. Persist the call before sending it for admission.
           await sessionDurable.flush(agent.session)
-        } else if (sessionDurable === durable && !coordinator && !mainConversation && !taskValidationReview &&
+        } else if (!coordinator && !mainConversation && !taskValidationReview &&
             sessionDurable.start.tools?.some(tool => tool.name === exec.name && tool.wait_capable === true)) {
-          // External waits release the Task lease, so their exact open DSH call
-          // must be durable before the broker can register and commit the wait.
+          // A root or authorized child wait can suspend work. Its exact open
+          // call must be checkpointed before the Broker can register a wait.
           await sessionDurable.flush(agent.session)
         }
         return { kind: 'allow' }
@@ -3342,7 +3469,9 @@ export async function runAgent(ipc, frame) {
                 const currentTaskTurnMessageID = sessionDurable.currentTaskTurnMessageIDs.get(exec.callId) ?? ''
                 try {
                   const result = await ipc.toolCall(sessionDurable.identity, sessionDurable.through, exec.callId, tool.name, args, exec.signal,
-                    { currentTaskTurnMessageID, onWaiting, onTimeout })
+                    { currentTaskTurnMessageID,
+                      allowDurableWait: sessionDurable.depth > 0 && tool.name === 'morde_task_wait' && tool.wait_capable === true,
+                      onWaiting, onTimeout })
                   if (result.status === 'deferred') {
                     if (!validMordeMCPToolResult(result)) throw new Error('deferred tool result is invalid')
                     if (result.call_id !== exec.callId || result.tool_name !== tool.name ||
@@ -3440,10 +3569,14 @@ export async function runAgent(ipc, frame) {
   }
 
   async function runChildSession(child, callID, argumentsValue, parentAgent, signal, job) {
+    const delegatedStep = Object.hasOwn(argumentsValue, 'morde_plan_step_id')
+      ? `\n\nFor authorized tool calls in this delegated step, use morde_plan_step_id=${argumentsValue.morde_plan_step_id} and morde_plan_revision=${argumentsValue.morde_plan_revision}. These identifiers apply only to this assigned step; the server verifies each call.`
+      : ''
     const childStart = {
       type: 'start', version: 1, ...child.identity, task_revision: frame.task_revision, model: frame.model, tools: child.tools,
       ...(frame.model_budget_admission === true ? { model_budget_admission: true } : {}),
-      ...(child.through < 0 ? { prompt: `# ${argumentsValue.title}\n\n${argumentsValue.objective}` } : {
+      ...(frame.progress_contract_version === 1 ? { progress_contract_version: 1 } : {}),
+      ...(child.through < 0 ? { prompt: `# ${argumentsValue.title}\n\n${argumentsValue.objective}${delegatedStep}` } : {
         resume: true, checkpoint_through_seq: child.through, checkpoint_sha256: child.digest,
       }),
     }
@@ -3785,9 +3918,13 @@ export async function runAgent(ipc, frame) {
       if (options.provider !== 'morde' || options.model !== frame.model) {
         throw new Error('model route is not authorized')
       }
-      if (sessionDurable.identity.context_role === 'main_conversation' &&
-          ((options.tools ?? []).length !== 0 || options.purpose !== undefined && options.purpose !== 'compaction')) {
-        throw new Error('main conversation model request is not text-only')
+      if (sessionDurable.identity.context_role === 'main_conversation') {
+        const expected = options.purpose === 'compaction' ? [] : sessionDurable.start.tools
+        const names = (options.tools ?? []).map(tool => tool?.name)
+        if (options.purpose !== undefined && options.purpose !== 'compaction' || names.length !== expected.length ||
+            new Set(names).size !== names.length || names.some(name => !expected.some(tool => tool.name === name))) {
+          throw new Error('main conversation model tools are not authorized')
+        }
       }
       if (sessionDurable.identity.context_role === 'coordinator' &&
           (sessionDurable.identity.purpose === 'compaction' ? options.purpose !== 'compaction' : options.purpose !== undefined)) {
@@ -4183,10 +4320,10 @@ export async function runAgent(ipc, frame) {
       } else if (revisionMessages.length === 0 && !budgetContinuationAlreadyQueued && !budgetContinuationWasRestored &&
           (!recovery.completed || (durable.recoveryHasInbox && agent.inbox.hasPending))) {
         agent.followup(createUserMessage({
-          content: [{ type: 'text', text: frame.model_recovery
+          content: [{ type: 'text', text: mainConversation ? MAIN_CONVERSATION_RECOVERY_INSTRUCTION : frame.model_recovery
             ? 'Continue the existing task from the last verified checkpoint. Use the recorded results and keep completed tool actions unchanged.'
             : 'Continue the existing task from the last verified checkpoint. Do not repeat completed tool actions; use their recorded results. Process any user message already queued in the session inbox.' + harnessPendingVerificationText(frame) }],
-          source: { kind: 'plugin', plugin: frame.model_recovery ? 'morde-model-recovery' : 'morde-context' },
+          source: { kind: 'plugin', plugin: mainConversation ? 'morde-main-conversation-recovery' : frame.model_recovery ? 'morde-model-recovery' : 'morde-context' },
         }))
         await agent.whenIdle()
         if (!await ctx.sessions.flush(agent.session)) throw new Error('checkpoint listener unavailable')
@@ -4349,7 +4486,9 @@ function coordinatorSettled(identity, agent, durable) {
   return { type: 'coordinator_settled', ...identity, through_seq: durable.through, result }
 }
 
-function mainConversationSettled(identity, frame, agent, durable) {
+const MAIN_CONVERSATION_RECOVERY_INSTRUCTION = 'Continue this user message from the last verified checkpoint. Use the recorded tool results and do not repeat completed actions.'
+
+export function mainConversationSettled(identity, frame, agent, durable) {
   const events = agent.session.snapshotEvents()
   const userEvents = events.filter(event => event.type === 'user/message' && event.data?.id === frame.message_id)
   if (userEvents.length !== 1 || !sameDeliveredMessage(userEvents[0].data, frame.message_id,
@@ -4368,18 +4507,95 @@ function mainConversationSettled(identity, frame, agent, durable) {
     if (event.type === 'turn/end' && event.data?.turn === activeTurn) activeTurn = undefined
   }
   if (!Number.isSafeInteger(turn)) throw new Error('main conversation user message has no DSH turn')
-  const end = events.find(event => event.type === 'turn/end' && event.data?.turn === turn && event.seq > userEvent.seq)
-  if (!end || end.data?.reason?.kind !== 'completed') throw new Error('main conversation message turn is not complete')
-  const turnEvents = events.filter(event => event.data?.turn === turn && event.seq <= end.seq)
-  if (turnEvents.some(event => event.type === 'tool/call' || event.type === 'tool/result')) {
+  let startIndex = events.indexOf(userEvent)
+  const matchedTurns = []
+  const fragments = []
+  let terminalAssistant
+  for (;;) {
+    const endIndex = events.findIndex((event, index) => index > startIndex && event.type === 'turn/end' && event.data?.turn === turn)
+    if (endIndex < 0) throw new Error('main conversation message turn is not complete')
+    const end = events[endIndex]
+    const turnEvents = events.slice(startIndex, endIndex + 1).filter(event => event.data?.turn === turn)
+    if (fragments.length && turnEvents.some(event => event.type === 'tool/call' || event.type === 'tool/result')) {
+      throw new Error('a partial main conversation response cannot be combined with later tool activity')
+    }
+    matchedTurns.push(...turnEvents)
+    const assistant = turnEvents.findLast(event => event.type === 'assistant/message' && event.data?.message?.role === 'assistant')
+    const replay = assistant?.data?.message?.source?.replayState
+    const partialCallID = mordeTaskTextTruncationCallID(replay)
+    const outputLimit = replay?.response?.morde_task_tool_truncated === true || replay?.response?.morde_task_empty_output_limit === true
+    const limitCallID = outputLimit && typeof replay?.response?.morde_task_call_id === 'string' && ID.test(replay.response.morde_task_call_id)
+      ? replay.response.morde_task_call_id : ''
+    const progressContinuation = frame.progress_contract_version === 1 && end.data?.reason?.kind === 'max-tokens' && (partialCallID || limitCallID)
+    if (progressContinuation && partialCallID) {
+      const content = assistant?.data?.message?.content
+      if (!Array.isArray(content) || content.length === 0 || content.some(block => block?.type !== 'text' || typeof block.text !== 'string')) {
+        throw new Error('main conversation partial response is invalid')
+      }
+      fragments.push(content.map(block => block.text).join(''))
+    }
+    if (end.data?.reason?.kind === 'completed' && !progressContinuation) {
+      terminalAssistant = assistant
+      break
+    }
+    if (!progressContinuation && (frame.resume !== true || end.data?.reason?.kind !== 'interrupted')) {
+      throw new Error('main conversation message turn is not complete')
+    }
+    const nextIndex = events.findIndex((event, index) => index > endIndex && event.type === 'turn/start')
+    if (nextIndex < 0 || events.slice(endIndex + 1, nextIndex).some(event => event.type === 'user/message')) {
+      throw new Error('main conversation recovery continuation is unavailable')
+    }
+    const next = events[nextIndex]
+    const nextEndIndex = events.findIndex((event, index) => index > nextIndex && event.type === 'turn/end' && event.data?.turn === next.data?.turn)
+    if (!Number.isSafeInteger(next.data?.turn) || nextEndIndex < 0) throw new Error('main conversation recovery continuation is incomplete')
+    const messages = events.slice(nextIndex + 1, nextEndIndex).filter(event => event.type === 'user/message')
+    const recovery = messages[0]?.data
+    const recoveryMatches = progressContinuation
+      ? recovery?.source?.kind === 'plugin' && recovery.source.plugin === MORDE_PROGRESS_CONTINUATION_PLUGIN &&
+        mordeBudgetContinuationOrdinal(recovery) > 0 && recovery.source.call_id === (partialCallID || limitCallID)
+      : recovery?.source?.kind === 'plugin' && recovery.source.plugin === 'morde-main-conversation-recovery' &&
+        Array.isArray(recovery.content) && recovery.content.length === 1 && recovery.content[0]?.type === 'text' &&
+        recovery.content[0].text === MAIN_CONVERSATION_RECOVERY_INSTRUCTION
+    if (messages.length !== 1 || !recoveryMatches) {
+      throw new Error('main conversation recovery continuation is not bound to this message')
+    }
+    turn = next.data.turn
+    startIndex = nextIndex
+  }
+  if (frame.tools.length === 0 && matchedTurns.some(event => event.type === 'tool/call' || event.type === 'tool/result')) {
     throw new Error('main conversation turn contains tool activity')
   }
-  const assistant = turnEvents.findLast(event => event.type === 'assistant/message' && event.data?.message?.role === 'assistant')
-  const content = assistant?.data?.message?.content
+  const content = terminalAssistant?.data?.message?.content
   if (!Array.isArray(content) || content.some(block => block?.type !== 'text' || typeof block.text !== 'string')) {
     throw new Error('main conversation response is not text-only')
   }
-  const result = content.map(block => block.text).join('')
+  const finalText = content.map(block => block.text).join('')
+  const normalizedFinal = finalText.normalize('NFKC').replace(/\s+/gu, '').toLowerCase()
+  if (fragments.length && normalizedFinal && fragments.some(fragment => fragment.normalize('NFKC').replace(/\s+/gu, '').toLowerCase() === normalizedFinal)) {
+    throw new Error('main conversation continuation repeated an earlier fragment')
+  }
+  const pieces = [...fragments, finalText]
+  if (frame.progress_contract_version === 1) {
+    const hash = createHash('sha256')
+    let bytes = 0
+    let hasText = false
+    for (const piece of pieces) {
+      if (!piece.isWellFormed() || piece.includes('\0')) throw new Error('main conversation response is invalid')
+      bytes += Buffer.byteLength(piece, 'utf8')
+      if (!Number.isSafeInteger(bytes)) throw new Error('main conversation response size overflow')
+      hasText ||= piece.trim() !== ''
+      hash.update(piece, 'utf8')
+    }
+    if (!hasText) throw new Error('main conversation response is empty')
+    // Large answers are reconstructed from verified checkpoint pages by the
+    // server; never place the accumulated output in one IPC frame.
+    if (bytes > 16 * 1024) {
+      return { type: 'main_conversation_settled', ...identity, message_id: frame.message_id,
+        authorization_version: frame.authorization_version, through_seq: durable.through,
+        result_bytes: bytes, result_sha256: hash.digest('hex') }
+    }
+  }
+  const result = pieces.join('')
   if (!result.trim() || Buffer.byteLength(result, 'utf8') > MAX_TOOL_OUTPUT_BYTES) {
     throw new Error('main conversation response is empty or exceeds its output limit')
   }

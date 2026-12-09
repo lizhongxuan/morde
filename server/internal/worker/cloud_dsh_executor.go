@@ -879,16 +879,33 @@ func cloudDSHDelegateTool(available []app.AgentToolDefinition) app.AgentToolDefi
 	return cloudDSHDelegateToolDefinition(available, true)
 }
 
+// cloudDSHDelegateToolWithChildWait is selected only after the Worker has the
+// durable child-wait lifecycle. The Broker catalog must contain the v1 plan
+// completion capability; the Store still enforces each individual admission.
+func cloudDSHDelegateToolWithChildWait(available []app.AgentToolDefinition) app.AgentToolDefinition {
+	return cloudDSHDelegateToolDefinition(available, true, true)
+}
+
 // cloudDSHLegacyDelegateTool reconstructs the pre-consult schema so sessions
 // whose DSH checkpoints pin that definition can still be restored safely.
 func cloudDSHLegacyDelegateTool(available []app.AgentToolDefinition) app.AgentToolDefinition {
 	return cloudDSHDelegateToolDefinition(available, false)
 }
 
-func cloudDSHDelegateToolDefinition(available []app.AgentToolDefinition, includeConsultDescription bool) app.AgentToolDefinition {
+func cloudDSHDelegateToolDefinition(available []app.AgentToolDefinition, includeConsultDescription bool, enableChildWait ...bool) app.AgentToolDefinition {
+	allowWait := len(enableChildWait) == 1 && enableChildWait[0]
+	if allowWait {
+		strictPlan, hasWait := false, false
+		for _, tool := range available {
+			strictPlan = strictPlan || tool.Name == "morde_task_plan_step_complete"
+			hasWait = hasWait || tool.Name == app.CloudDSHTaskWaitToolName && tool.WaitCapable
+		}
+		allowWait = strictPlan && hasWait
+	}
 	toolNames := make([]string, 0, len(available))
 	for _, tool := range available {
-		if tool.Name != cloudDSHDelegateToolName && tool.Name != cloudDSHConsultModeMarker && tool.Name != "ask_user" && !tool.WaitCapable &&
+		childWait := allowWait && tool.Name == app.CloudDSHTaskWaitToolName && tool.WaitCapable
+		if tool.Name != cloudDSHDelegateToolName && tool.Name != cloudDSHConsultModeMarker && tool.Name != "ask_user" && (!tool.WaitCapable || childWait) &&
 			tool.Name != app.CloudDSHPlanVerificationToolName {
 			toolNames = append(toolNames, tool.Name)
 		}
@@ -909,6 +926,9 @@ func cloudDSHDelegateToolDefinition(available []app.AgentToolDefinition, include
 	description := "Delegate a bounded task to a resumable child Agent with a selected subset of the current Task tools."
 	if includeConsultDescription {
 		description += " For a read-only consultation, prefix title with the exact marker [consult] followed by a space (for example, [consult] Review API design). The server checks the selected tools against a read-only allowlist and makes the consult Agent a leaf without delegation or job controls. Titles without that marker retain normal work behavior."
+	}
+	if allowWait {
+		description += " A child using morde_task_wait must be a background work delegation bound to one current plan step."
 	}
 	return app.AgentToolDefinition{ModelTool: app.ModelTool{Name: cloudDSHDelegateToolName, Description: description,
 		Parameters: parameters}}
@@ -1044,6 +1064,21 @@ func validateCloudDSHDelegateArguments(raw []byte, parentDefinitions []app.Agent
 			if !cloudDSHConsultToolAllowed(definition) {
 				return cloudDSHDelegateArguments{}, nil, errors.New("consult child Agent requested a tool outside the read-only allowlist")
 			}
+		}
+	}
+	for _, definition := range definitions {
+		if definition.WaitCapable && definition.Name != app.CloudDSHTaskWaitToolName {
+			return cloudDSHDelegateArguments{}, nil, errors.New("child Agent requested an unsupported wait-capable tool")
+		}
+		if definition.Name != app.CloudDSHTaskWaitToolName {
+			continue
+		}
+		strictPlan := false
+		for _, parent := range parentDefinitions {
+			strictPlan = strictPlan || parent.Name == "morde_task_plan_step_complete"
+		}
+		if !strictPlan || !definition.WaitCapable || arguments.Mode != "work" || !arguments.RunInBackground {
+			return cloudDSHDelegateArguments{}, nil, errors.New("child wait requires a background delegated plan step")
 		}
 	}
 	sort.Slice(definitions, func(i, j int) bool { return definitions[i].Name < definitions[j].Name })
@@ -1287,6 +1322,11 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 			retErr = errors.Join(retErr, errors.New("dsh process-tree stop is unconfirmed"))
 			return
 		}
+		var waitPending cloudDSHPlanStepWaitReleasePending
+		if errors.As(retErr, &waitPending) {
+			retErr = releaseCloudDSHPlanStepWaitsAfterStop(ctx, e.options.Children, waitPending)
+			return
+		}
 		if freshAgent {
 			retErr = e.reportCloudDSHFreshStartupFailure(ctx, value, retErr)
 		}
@@ -1407,6 +1447,26 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 		return nil
 	}
 	return err
+}
+
+// Call only after the Account Runtime confirmed the exact Task process stopped.
+// The Store repeats the active fence and all-waits/no-independent-work checks.
+func releaseCloudDSHPlanStepWaitsAfterStop(ctx context.Context, children any, pending cloudDSHPlanStepWaitReleasePending) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	releaser, ok := children.(interface {
+		ReleasePlanChildWaits(context.Context, app.TaskPlanStepWaitRelease) error
+	})
+	if !ok {
+		return errors.Join(errCloudDSHBackgroundResultPending, errors.New("plan step wait release is unavailable"))
+	}
+	releaseCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := releaser.ReleasePlanChildWaits(releaseCtx, pending.release); err != nil {
+		return errors.Join(errCloudDSHBackgroundResultPending, err)
+	}
+	return nil
 }
 
 func validCloudDSHStepRetryForTask(value task.Task, now time.Time) bool {

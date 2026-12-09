@@ -175,9 +175,9 @@ func (s *Store) LoginClient(ctx context.Context, requested identity.ClientInstal
 		if err := validateIssuedClientTokens(installation, issued); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE tokens SET revoked_at=COALESCE(revoked_at,now())
+		if err := revokeTokensWithPrivacyRecordInTx(ctx, tx, requested.OwnerID, `UPDATE tokens SET revoked_at=COALESCE(revoked_at,now())
   WHERE client_installation_id=$1 AND revoked_at IS NULL
-    AND NOT (kind='client' AND scopes=ARRAY['schedule:read','schedule:manage']::text[] AND expires_at IS NOT NULL AND expires_at>clock_timestamp())`, installation.ID); err != nil {
+    AND NOT (kind='client' AND scopes=ARRAY['schedule:read','schedule:manage']::text[] AND expires_at IS NOT NULL AND expires_at>clock_timestamp()) RETURNING id`, installation.ID); err != nil {
 			return fmt.Errorf("rotate client credentials: %w", err)
 		}
 		if err := cancelWorkspaceSyncSessions(ctx, tx, requested.OwnerID, installation.ID, "", false); err != nil {
@@ -367,8 +367,8 @@ func (s *Store) RevokeClientInstallation(ctx context.Context, id, ownerID, ip st
 		if _, err := stopTasksForAuthorization(ctx, tx, ownerID, "", id); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE tokens SET revoked_at=COALESCE(revoked_at,now())
-  WHERE client_installation_id=$1 AND revoked_at IS NULL`, id); err != nil {
+		if err := revokeTokensWithPrivacyRecordInTx(ctx, tx, ownerID, `UPDATE tokens SET revoked_at=COALESCE(revoked_at,now())
+  WHERE client_installation_id=$1 AND revoked_at IS NULL RETURNING id`, id); err != nil {
 			return fmt.Errorf("revoke client credentials: %w", err)
 		}
 		if err := revokeWorkspaceSyncDevicesForInstallation(ctx, tx, ownerID, id); err != nil {

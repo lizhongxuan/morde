@@ -42,6 +42,12 @@ func TestConversationExecutionVersionMigrationKeepsAcceptedVersions(t *testing.T
 	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_message_routes SET state='routed' WHERE message_id=$1`, routed.ID); err != nil {
 		t.Fatal(err)
 	}
+	// These fixtures stand in for messages accepted by the old binary before
+	// the tools-enabled contract existed, not live new-contract messages.
+	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_message_routes SET main_agent_tools_enabled=false
+WHERE message_id IN ($1,$2,$3)`, processing.Message.ID, pending.ID, routed.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	provider, closeProvider, err := newMigrationProvider(f.store.pool)
 	if err != nil {
@@ -106,6 +112,11 @@ FROM service_identity WHERE singleton=true`, legacy.OwnerID, legacy.ActorID, leg
 		t.Fatal(err)
 	}
 	assertRoute(legacy.ID, "pending", 1)
+	// New code reads later migration columns; bring those back after creating
+	// the old-binary receipt so its replay uses the actual current schema.
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("restore current schema: %v", err)
+	}
 	legacyReplay, replayed, err := f.store.AcceptConversationMessage(ctx, app.ConversationMessageReceipt{
 		Message: conversation.Message{ID: mustID(t, domain.NewMessageID), OwnerID: f.ownerID, ActorID: f.ownerID,
 			ConversationID: f.conversation.ID, Role: conversation.RoleUser, Content: legacyClientID},
@@ -178,6 +189,10 @@ func TestConversationExecutionVersionMigrationKeepsInFlightModelRecovery(t *test
 	case <-time.After(10 * time.Second):
 		t.Fatal("old model call did not reach provider")
 	}
+	// The simulated call was accepted by a binary predating this flag.
+	if _, err := store.pool.Exec(ctx, `UPDATE conversation_message_routes SET main_agent_tools_enabled=false WHERE message_id=$1`, oldClaim.Message.ID); err != nil {
+		t.Fatal(err)
+	}
 	provider, closeProvider, err := newMigrationProvider(store.pool)
 	if err != nil {
 		t.Fatal(err)
@@ -188,6 +203,9 @@ func TestConversationExecutionVersionMigrationKeepsInFlightModelRecovery(t *test
 	}
 	if _, err := provider.UpTo(ctx, 342); err != nil {
 		t.Fatalf("apply main Agent migration: %v", err)
+	}
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("restore current schema: %v", err)
 	}
 	if _, found, err := store.ClaimConversationRoute(ctx, "cutover-before-expiry", time.Minute); err != nil || found {
 		t.Fatalf("live legacy lease was reclaimed: found=%t err=%v", found, err)

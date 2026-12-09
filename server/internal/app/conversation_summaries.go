@@ -41,6 +41,7 @@ type ConversationSummaryIdentity struct {
 	ScopeID              string
 	AuthorizationVersion int64
 	ScopeVersion         int64
+	MainAgentGeneration  int64 `json:"-"`
 }
 
 type ConversationSummaryHead struct {
@@ -207,7 +208,7 @@ func ConversationMainAgentCompactionScopeForClaim(claim ConversationRouteClaim, 
 	}
 	identity.ScopeKind = ConversationSummaryMainAgentScope
 	identity.ScopeID = sessionID
-	identity.ScopeVersion = 0
+	identity.ScopeVersion = mainAgent.Generation
 	return identity, nil
 }
 
@@ -228,8 +229,8 @@ func ConversationSummaryIdentityMatchesClaim(identity, claimIdentity Conversatio
 	case ConversationSummaryMainAgentScope:
 		mainAgent := ConversationMainAgentIdentityForClaim(ConversationRouteClaim{ServiceInstanceID: claimIdentity.ServiceInstanceID,
 			Message: conversation.Message{OwnerID: claimIdentity.OwnerID, ActorID: claimIdentity.ActorID,
-				ConversationID: claimIdentity.ConversationID}})
-		return identity.ScopeVersion == 0 && identity.ScopeID == mainAgent.SessionID
+				ConversationID: claimIdentity.ConversationID}, MainAgentSessionGeneration: claimIdentity.MainAgentGeneration})
+		return identity.ScopeVersion == mainAgent.Generation && identity.ScopeID == mainAgent.SessionID
 	default:
 		return false
 	}
@@ -249,6 +250,7 @@ func ConversationSummaryScopeForClaim(claim ConversationRouteClaim) (Conversatio
 	identity := ConversationSummaryIdentity{
 		ServiceInstanceID: claim.ServiceInstanceID, OwnerID: claim.Message.OwnerID, ActorID: claim.Message.ActorID,
 		ConversationID: claim.Message.ConversationID, AuthorizationVersion: claim.Authorization.Version,
+		MainAgentGeneration: ConversationMainAgentIdentityForClaim(claim).Generation,
 	}
 	if claim.Input.ProjectID == "" {
 		if identity.ActorID != identity.OwnerID {
@@ -569,7 +571,7 @@ func validConversationSummaryIdentity(value ConversationSummaryIdentity) bool {
 	if value.ScopeKind == ConversationSummaryProjectScope {
 		return project.ValidID(value.ScopeID) && value.ScopeVersion > 0
 	}
-	return value.ScopeKind == ConversationSummaryMainAgentScope && conversationMainAgentIDPattern.MatchString(value.ScopeID) && value.ScopeVersion == 0
+	return value.ScopeKind == ConversationSummaryMainAgentScope && conversationMainAgentIDPattern.MatchString(value.ScopeID) && value.ScopeVersion > 0
 }
 
 func sameConversationSummarySources(left, right []ConversationSummarySource) bool {

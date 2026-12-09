@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
@@ -42,6 +44,28 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 		EngineVersion: value.EngineVersion, ProfileVersion: value.ProfileVersion}
 	var admission app.AgentToolCallAdmission
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		// Recovery may reconcile a provably dispatched call, or a child that
+		// already exists under this exact delegate identity. A merely reserved
+		// call still needs the same gate as a fresh dispatch.
+		reconciling := false
+		if recovering {
+			var err error
+			reconciling, err = taskSubmissionSourceCallWasDispatched(ctx, tx, call, operationKey)
+			if err != nil {
+				return err
+			}
+			if !reconciling && call.Name == "dsh_delegate" {
+				_, reconciling, err = agentToolCallDurableState(ctx, tx, value, rootSessionID, operationKey, call)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if !reconciling {
+			if err := lockTaskDispatchPrivacyInTx(ctx, tx, value.TaskID, value.OwnerID, value.InitiatorID); err != nil {
+				return err
+			}
+		}
 		current, err := lockAuthorizedAgentTask(ctx, tx, fence)
 		if err != nil {
 			return err
@@ -210,6 +234,42 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 		return nil
 	})
 	return admission, err
+}
+
+// Share-lock the conversation before Task row locks so a newly dispatched
+// model/tool call cannot race a privacy revocation. Only the exact Task's
+// persisted inherited context (or its own block fact) can block that Task.
+// NOWAIT avoids reverse-order deadlocks with callers holding Workspace locks.
+func lockTaskConversationPrivacyInTx(ctx context.Context, tx pgx.Tx, taskID, ownerID, actorID string) (bool, error) {
+	if _, err := lockTaskInitiatorInTx(ctx, tx, taskID, ownerID, actorID); err != nil {
+		return false, err
+	}
+	var conversationID string
+	err := tx.QueryRow(ctx, `SELECT c.id FROM tasks t JOIN conversations c ON c.id=t.conversation_id AND c.owner_id=t.owner_id
+WHERE t.id=$1 AND t.owner_id=$2 AND t.initiator_id=$3 FOR SHARE OF c NOWAIT`, taskID, ownerID, actorID).Scan(&conversationID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, domain.NewError(domain.CodeUnauthenticated, "task conversation is unavailable")
+	}
+	var postgresErr *pgconn.PgError
+	if errors.As(err, &postgresErr) && postgresErr.Code == "55P03" {
+		return false, domain.NewError(domain.CodeConflict, "task conversation is being updated")
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock task conversation for dispatch: %w", err)
+	}
+	reason, err := taskConversationDeliveryBlockedReason(ctx, tx, taskID, ownerID)
+	return reason != "", err
+}
+
+func lockTaskDispatchPrivacyInTx(ctx context.Context, tx pgx.Tx, taskID, ownerID, actorID string) error {
+	blocked, err := lockTaskConversationPrivacyInTx(ctx, tx, taskID, ownerID, actorID)
+	if err != nil {
+		return err
+	}
+	if blocked {
+		return domain.NewError(domain.CodeConflict, "task conversation requires a fresh conversation before further work")
+	}
+	return nil
 }
 
 type taskAgentToolResourceClaimRow struct {
@@ -551,9 +611,19 @@ func agentToolCallDurableState(ctx context.Context, tx pgx.Tx, value app.ModelTa
 			return false, false, err
 		}
 	}
+	if call.Name == "morde_task_plan_update" && !durable && value.AgentSessionID == rootSessionID {
+		durable, err = taskPlanUpdateCallWasSettled(ctx, tx, value, rootSessionID, operationKey, call)
+		if err != nil {
+			return false, false, err
+		}
+	}
 	if call.Name == "dsh_delegate" {
+		digest, err := agentDelegateRequestHash(call.Arguments)
+		if err != nil {
+			return false, false, domain.NewError(domain.CodeInvalidState, "delegated Agent call arguments are invalid")
+		}
 		rows, err := tx.Query(ctx, `SELECT spawn_key,request_hash FROM task_agent_sessions
-WHERE task_id=$1 AND owner_id=$2 AND parent_session_id=$3`, value.TaskID, value.OwnerID, value.AgentSessionID)
+WHERE task_id=$1 AND owner_id=$2 AND parent_session_id=$3 AND task_revision=$4`, value.TaskID, value.OwnerID, value.AgentSessionID, value.TaskRevision)
 		if err != nil {
 			return false, false, fmt.Errorf("read durable delegated Agent session: %w", err)
 		}
@@ -570,7 +640,6 @@ WHERE task_id=$1 AND owner_id=$2 AND parent_session_id=$3`, value.TaskID, value.
 			if spawnKey != call.CallID {
 				continue
 			}
-			digest := sha256.Sum256([]byte(call.Arguments))
 			if !bytes.Equal(digest[:], requestHash) {
 				rows.Close()
 				return false, false, domain.NewError(domain.CodeIdempotencyConflict, "delegated Agent call changed its arguments")
@@ -604,6 +673,106 @@ WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3`, value.TaskID, value.Owne
 		}
 	}
 	return prepared, durable, nil
+}
+
+// Child creation stores the ordinary delegate payload together with optional
+// plan selectors in a structured hash. Reconstruct that same identity for
+// admission recovery; a changed step, revision or business argument cannot
+// reuse the prior child.
+func agentDelegateRequestHash(arguments string) ([32]byte, error) {
+	var fields map[string]json.RawMessage
+	if len(arguments) == 0 || len(arguments) > 64<<10 || json.Unmarshal([]byte(arguments), &fields) != nil || fields == nil {
+		return [32]byte{}, errors.New("delegation arguments are invalid")
+	}
+	stepRaw, hasStep := fields["morde_plan_step_id"]
+	revisionRaw, hasRevision := fields["morde_plan_revision"]
+	if !hasStep && !hasRevision {
+		return sha256.Sum256([]byte(arguments)), nil
+	}
+	var stepID string
+	var planRevision int64
+	if !hasStep || !hasRevision || json.Unmarshal(stepRaw, &stepID) != nil || json.Unmarshal(revisionRaw, &planRevision) != nil ||
+		stepID == "" || planRevision < 1 {
+		return [32]byte{}, errors.New("delegation plan identity is invalid")
+	}
+	delete(fields, "morde_plan_step_id")
+	delete(fields, "morde_plan_revision")
+	business, err := json.Marshal(fields)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	identity, err := json.Marshal(struct {
+		Arguments    json.RawMessage `json:"arguments"`
+		PlanStepID   string          `json:"morde_plan_step_id"`
+		PlanRevision int64           `json:"morde_plan_revision"`
+	}{Arguments: business, PlanStepID: stepID, PlanRevision: planRevision})
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(identity), nil
+}
+
+// A plan update is a local, persisted operation with its own exact receipt,
+// not a generic indication that an arbitrary tool was safe to replay. Only
+// the original successful call in this unchanged Task/plan may advance a
+// root admission after a proven stop and replacement Agent generation.
+func taskPlanUpdateCallWasSettled(ctx context.Context, tx pgx.Tx, value app.ModelTaskFence,
+	rootSessionID, operationKey string, call app.ModelToolCall) (bool, error) {
+	digest, err := app.AgentToolCallRequestDigest(call)
+	if err != nil {
+		return false, err
+	}
+	var payload []byte
+	var oldInstance string
+	var oldGeneration, oldThrough int64
+	err = tx.QueryRow(ctx, `SELECT event.payload,admission.agent_instance_id,admission.agent_generation,admission.through_sequence
+FROM task_agent_tool_call_admissions admission
+JOIN task_agent_tool_call_usage usage ON usage.task_id=admission.task_id AND usage.owner_id=admission.owner_id
+ AND usage.operation_key=admission.operation_key
+JOIN tasks t ON t.id=admission.task_id AND t.owner_id=admission.owner_id
+JOIN task_events event ON event.task_id=t.id AND event.event_type='task.plan'
+JOIN task_steps step ON step.task_id=t.id AND step.id=event.payload->>'step_id'
+JOIN task_agent_checkpoints checkpoint ON checkpoint.task_id=t.id AND checkpoint.owner_id=t.owner_id
+ AND checkpoint.agent_session_id=$3 AND checkpoint.agent_root_session_id=$3
+ AND checkpoint.through_seq=t.checkpoint_through_seq AND checkpoint.digest=t.checkpoint_digest
+WHERE admission.task_id=$1 AND admission.owner_id=$2 AND admission.operation_key=$4
+ AND admission.root_session_id=$3 AND admission.call_session_id=$3 AND admission.agent_generation<$5
+ AND admission.through_sequence<=$6 AND admission.root_through_sequence=admission.through_sequence
+ AND usage.task_revision=$7 AND usage.agent_session_id=$3 AND usage.request_digest=$8 AND usage.state='settled'
+ AND t.current_revision=$7 AND t.desired_revision=$7 AND t.checkpoint_through_seq=$6
+ AND checkpoint.auth_version=$9 AND checkpoint.engine_version=$10 AND checkpoint.profile_version=$11
+ AND event.payload #>> '{detail,tool}'='morde_task_plan_update' AND event.payload #>> '{detail,call_id}'=$12
+ AND event.payload #>> '{detail,agent_session_id}'=$3 AND event.payload #>> '{detail,authorization_version}'=$9::text
+ AND event.payload #>> '{plan,task_revision}'=$7::text AND event.payload->>'sequence'=step.sequence::text
+ AND step.agent_session_id=$3 AND step.task_revision=$7 AND step.tool_call_key=$12
+ AND step.tool_name='morde_task_plan_update' AND step.request_digest=$8 AND step.status='succeeded'
+ORDER BY event.sequence LIMIT 1`, value.TaskID, value.OwnerID, rootSessionID, operationKey, value.AgentGeneration,
+		value.ThroughSequence, value.TaskRevision, digest[:], value.AuthorizationVersion, value.EngineVersion, value.ProfileVersion,
+		call.CallID).Scan(&payload, &oldInstance, &oldGeneration, &oldThrough)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("find persisted task plan recovery receipt: %w", err)
+	}
+	old, err := lockAgentInstance(ctx, tx, value.TaskID, value.OwnerID, oldGeneration)
+	if err != nil {
+		return false, err
+	}
+	if old.State != "stopped" || !validAgentStopEvidence(old) || old.Fence.AgentInstanceID != oldInstance ||
+		old.Fence.AgentSessionID != rootSessionID || old.Fence.AuthorizationVersion != value.AuthorizationVersion ||
+		old.Fence.EngineVersion != value.EngineVersion || old.Fence.ProfileVersion != value.ProfileVersion || oldThrough > value.ThroughSequence {
+		return false, nil
+	}
+	plan, err := app.ReadCloudDSHTaskPlanReceipt(payload, value.TaskID, value.OwnerID, rootSessionID, call.CallID)
+	if err != nil || plan.TaskRevision != value.TaskRevision {
+		return false, nil
+	}
+	current, err := latestTaskPlan(ctx, tx, value.TaskID, value.TaskRevision)
+	if err != nil {
+		return false, err
+	}
+	return current != nil && reflect.DeepEqual(*current, plan), nil
 }
 
 func agentToolAdmissionIdentifier(value string) bool {

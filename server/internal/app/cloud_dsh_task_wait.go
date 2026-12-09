@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -44,6 +45,19 @@ type cloudDSHTaskWaitArguments struct {
 	ExpiryAction          string   `json:"expiry_action"`
 }
 
+type cloudDSHTaskChildWaitSource struct {
+	Kind      task.TaskWaitEventSourceKind `json:"kind"`
+	ID        string                       `json:"id"`
+	EventType string                       `json:"event_type"`
+}
+
+type cloudDSHTaskChildWaitArguments struct {
+	Wait        cloudDSHTaskWaitArguments
+	WakeSources []cloudDSHTaskChildWaitSource
+}
+
+var cloudDSHTaskChildWaitSourceID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
+
 func CloudDSHTaskWaitDefinition() AgentToolDefinition {
 	parameters := json.RawMessage(`{"type":"object","properties":{"blocked_requirement_ids":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string","minLength":1,"maxLength":128},"uniqueItems":true},"resource_ids":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":128},"uniqueItems":true},"wake_event_types":{"type":"array","minItems":1,"maxItems":5,"items":{"type":"string","enum":["connector_state_changed","device_online","external_confirmation","resource_changed","workspace_changed"]},"uniqueItems":true},"recheck_after_seconds":{"type":"integer","minimum":0,"maximum":604800},"expires_after_seconds":{"type":"integer","minimum":60,"maximum":604800},"expiry_action":{"type":"string","enum":["resume","pause"]}},"required":["blocked_requirement_ids","wake_event_types","expires_after_seconds","expiry_action"],"additionalProperties":false}`)
 	return AgentToolDefinition{ModelTool: ModelTool{
@@ -51,6 +65,35 @@ func CloudDSHTaskWaitDefinition() AgentToolDefinition {
 		Description: "Wait only when every remaining requirement is blocked by an external condition and no independent work can continue. Bind the wait to the exact blocked requirement IDs and relevant resources. The task can resume on a matching event or scheduled recheck while the user is offline.",
 		Parameters:  parameters,
 	}, WaitCapable: true}
+}
+
+// CloudDSHTaskChildWaitDefinition is opt-in for strict DAG child sessions.
+// Historical root-session checkpoints retain CloudDSHTaskWaitDefinition.
+func CloudDSHTaskChildWaitDefinition() AgentToolDefinition {
+	definition := CloudDSHTaskWaitDefinition()
+	var schema map[string]any
+	if json.Unmarshal(definition.Parameters, &schema) != nil {
+		return AgentToolDefinition{}
+	}
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return AgentToolDefinition{}
+	}
+	properties["wake_sources"] = map[string]any{
+		"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true,
+		"items": map[string]any{"type": "object", "properties": map[string]any{
+			"kind":       map[string]any{"type": "string", "enum": []string{"webhook", "app", "monitor", "schedule"}},
+			"id":         map[string]any{"type": "string", "minLength": 1, "maxLength": 128, "pattern": `^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`},
+			"event_type": map[string]any{"type": "string", "enum": []string{"connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed"}},
+		}, "required": []string{"kind", "id", "event_type"}, "additionalProperties": false},
+	}
+	encoded, err := json.Marshal(schema)
+	if err != nil {
+		return AgentToolDefinition{}
+	}
+	definition.Parameters = encoded
+	definition.Description = "For a delegated child step, provide existing authorized wake_sources or a positive recheck_after_seconds. Each source event_type must also be listed in wake_event_types. Other independent work may continue. For the root Task wait, omit wake_sources. Do not invent source identities. An event or timer only asks you to re-examine the condition; it is not evidence the condition is satisfied."
+	return definition
 }
 
 // CloudDSHLegacyTaskWaitToolDefinition reproduces the catalog pinned by older checkpoints.
@@ -95,6 +138,59 @@ func parseCloudDSHTaskWaitArguments(raw string) (cloudDSHTaskWaitArguments, erro
 		}
 	}
 	return result, nil
+}
+
+func parseCloudDSHTaskChildWaitArguments(raw string) (cloudDSHTaskChildWaitArguments, error) {
+	validated, err := validateAgentToolArguments(raw)
+	if err != nil {
+		return cloudDSHTaskChildWaitArguments{}, domain.InvalidArgument("tool_call.arguments", "child wait arguments are invalid")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(validated, &fields); err != nil {
+		return cloudDSHTaskChildWaitArguments{}, domain.InvalidArgument("tool_call.arguments", "child wait arguments are invalid")
+	}
+	sourceJSON, present := fields["wake_sources"]
+	delete(fields, "wake_sources")
+	base, err := json.Marshal(fields)
+	if err != nil {
+		return cloudDSHTaskChildWaitArguments{}, domain.InvalidArgument("tool_call.arguments", "child wait arguments are invalid")
+	}
+	wait, err := parseCloudDSHTaskWaitArguments(string(base))
+	if err != nil {
+		return cloudDSHTaskChildWaitArguments{}, err
+	}
+	var sources []cloudDSHTaskChildWaitSource
+	if present {
+		if bytes.Equal(bytes.TrimSpace(sourceJSON), []byte("null")) {
+			return cloudDSHTaskChildWaitArguments{}, domain.InvalidArgument("tool_call.arguments", "child wait sources are invalid")
+		}
+		decoder := json.NewDecoder(bytes.NewReader(sourceJSON))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&sources); err != nil || len(sources) == 0 || len(sources) > 8 {
+			return cloudDSHTaskChildWaitArguments{}, domain.InvalidArgument("tool_call.arguments", "child wait sources are invalid")
+		}
+	}
+	if len(sources) == 0 && (wait.RecheckAfterSeconds == nil || *wait.RecheckAfterSeconds <= 0) {
+		return cloudDSHTaskChildWaitArguments{}, domain.InvalidArgument("tool_call.arguments", "child wait needs an authorized wake source or scheduled recheck")
+	}
+	eventTypes := make(map[string]bool, len(wait.WakeEventTypes))
+	for _, value := range wait.WakeEventTypes {
+		if eventTypes[value] {
+			return cloudDSHTaskChildWaitArguments{}, domain.InvalidArgument("tool_call.arguments", "child wait event types are duplicated")
+		}
+		eventTypes[value] = true
+	}
+	seen := make(map[cloudDSHTaskChildWaitSource]bool, len(sources))
+	for _, source := range sources {
+		allowedKind := source.Kind == task.TaskWaitEventSourceWebhook || source.Kind == task.TaskWaitEventSourceApp ||
+			source.Kind == task.TaskWaitEventSourceMonitor || source.Kind == task.TaskWaitEventSourceSchedule
+		if !allowedKind || !cloudDSHTaskChildWaitSourceID.MatchString(source.ID) ||
+			!eventTypes[source.EventType] || seen[source] {
+			return cloudDSHTaskChildWaitArguments{}, domain.InvalidArgument("tool_call.arguments", "child wait source is invalid or duplicated")
+		}
+		seen[source] = true
+	}
+	return cloudDSHTaskChildWaitArguments{Wait: wait, WakeSources: sources}, nil
 }
 
 // CloudDSHTaskWaitPlanBlocksRequirements checks the plan criteria for releasing

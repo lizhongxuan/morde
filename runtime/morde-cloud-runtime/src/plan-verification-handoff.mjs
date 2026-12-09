@@ -26,14 +26,14 @@ export function planVerificationHandoff(events, calls, taskRevision) {
   const plan = resultObject(planCall?.resultText)
   if (!plan || plan.task_revision !== taskRevision || !Number.isSafeInteger(plan.revision) || plan.revision < 1 ||
       !plan.fix_plan || typeof plan.fix_plan !== 'object' ||
-      !Array.isArray(plan.steps) || plan.steps.length > 32) return null
+      !Array.isArray(plan.steps) || plan.steps.length > 64) return null
   const checks = plan.steps.filter(step => step?.verification_check?.basis === 'required').map(step => step.id)
   if (checks.length === 0 || !checks.every(id => typeof id === 'string' && CHECK_ID.test(id)) ||
       new Set(checks).size !== checks.length) return null
   const inspection = calls.findLast(c => c.name === PLAN_VERIFICATION_TOOL && c.callSeq > planCall.callSeq)
   const observed = resultObject(inspection?.resultText)
   if (observed && observed.task_revision === taskRevision && observed.plan_revision === plan.revision &&
-      observed.requirement_set_confirmed === true && Array.isArray(observed.checks) && observed.checks.length <= 32 &&
+      observed.requirement_set_confirmed === true && Array.isArray(observed.checks) && observed.checks.length <= 64 &&
       checks.every(id => observed.checks.some(c => c?.check_id === id && c.observation === 'pass' && c.runner_scope_proven === true))) return null
 
   return 'Before delivering, use the current repair plan verification tool to inspect any unverified checks. ' +

@@ -71,6 +71,9 @@ func (s *TaskWaitEventIngress) Record(ctx context.Context, request TaskWaitEvent
 }
 
 func validateTaskWaitEventIngressRequest(request TaskWaitEventIngressRequest) error {
+	if request.SourceKind == task.TaskWaitEventSourceTimer {
+		return domain.NewError(domain.CodeForbidden, "timer events are managed by the server")
+	}
 	event := task.TaskWaitEvent{
 		TaskID: request.TaskID, OwnerID: request.OwnerID, TaskRevision: request.TaskRevision,
 		TaskAuthorizationVersion: 1, WaitSequence: request.WaitSequence, EventID: request.EventID,

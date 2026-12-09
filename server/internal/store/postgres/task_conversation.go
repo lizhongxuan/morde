@@ -68,6 +68,9 @@ VALUES ($1, $2, $3, $4, $5)`, value.ID, value.OwnerID, nullableText(value.HostID
 		if err != nil {
 			return fmt.Errorf("create conversation: %w", err)
 		}
+		if err := ensureConversationDefaultBotInTx(ctx, tx, value.ID, value.OwnerID); err != nil {
+			return err
+		}
 		if err := recordAccountObjectChanges(ctx, tx, accountObjectChange{
 			OwnerID: value.OwnerID, ObjectType: "conversation", ObjectID: value.ID, Operation: "upsert", MutationID: key.Key,
 		}); err != nil {
@@ -139,6 +142,9 @@ func (s *Store) createProjectConversation(ctx context.Context, actorID string, v
 		if _, err := tx.Exec(ctx, `INSERT INTO conversations (id, owner_id, project_id, host_id, title, model_id)
 VALUES ($1, $2, $3, NULL, $4, $5)`, value.ID, value.OwnerID, value.ProjectID, value.Title, value.ModelID); err != nil {
 			return fmt.Errorf("create project conversation: %w", err)
+		}
+		if err := ensureConversationDefaultBotInTx(ctx, tx, value.ID, value.OwnerID); err != nil {
+			return err
 		}
 		if err := recordAccountObjectChanges(ctx, tx, accountObjectChange{
 			OwnerID: actorID, ObjectType: "conversation", ObjectID: value.ID, Operation: "upsert", MutationID: key.Key,
@@ -353,6 +359,9 @@ func (s *Store) EnsureMainConversation(ctx context.Context, value conversation.C
 				return err
 			}
 		}
+		if err := ensureConversationDefaultBotInTx(ctx, tx, conversationID, value.OwnerID); err != nil {
+			return err
+		}
 		result = conversation.MainConversation{Status: conversation.MainConversationReady, ConversationID: conversationID, Version: 1}
 		if _, err := tx.Exec(ctx, `INSERT INTO account_main_conversations (service_instance_id,owner_id,conversation_id,version)
 VALUES ($1::uuid,$2,$3,$4)`, serviceInstanceID, value.OwnerID, conversationID, result.Version); err != nil {
@@ -435,6 +444,22 @@ func lockConversationOwnerInTx(ctx context.Context, tx pgx.Tx, ownerID string) e
 	}
 	if err != nil {
 		return fmt.Errorf("lock conversation owner: %w", err)
+	}
+	return nil
+}
+
+// Any caller which already holds an owner SHARE lock must take this lock
+// before that authorization read if it may subsequently insert a conversation.
+// It matches the insert trigger while staying compatible with foreign-key
+// KEY SHARE locks held by other transactions for this account.
+func lockConversationOwnerForInsertInTx(ctx context.Context, tx pgx.Tx, ownerID string) error {
+	var id string
+	err := tx.QueryRow(ctx, `SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE`, ownerID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeUnauthenticated, "conversation owner is unavailable")
+	}
+	if err != nil {
+		return fmt.Errorf("lock conversation owner for insert: %w", err)
 	}
 	return nil
 }
@@ -714,6 +739,9 @@ ORDER BY m.sequence DESC`, ownerID, conversationID, before, limit+1)
 	if err := s.attachConversationResultSources(ctx, ownerID, conversationID, items); err != nil {
 		return app.MessagePage{}, err
 	}
+	if err := s.hidePrivacyBlockedTaskMessages(ctx, ownerID, ownerID, conversationID, items); err != nil {
+		return app.MessagePage{}, err
+	}
 	pageResult := app.MessagePage{Items: items}
 	if int32(len(items)) > limit {
 		pageResult.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(items[limit-1].Sequence, 10)))
@@ -894,12 +922,99 @@ ORDER BY m.sequence DESC`, projectID, actorID, conversationID, before, limit+1)
 	if err := s.attachConversationResultSources(ctx, actorID, conversationID, items); err != nil {
 		return app.MessagePage{}, err
 	}
+	ownerID := ""
+	if len(items) > 0 {
+		ownerID = items[0].OwnerID
+	}
+	if err := s.hidePrivacyBlockedTaskMessages(ctx, actorID, ownerID, conversationID, items); err != nil {
+		return app.MessagePage{}, err
+	}
 	result := app.MessagePage{Items: items}
 	if int32(len(items)) > limit {
 		result.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(items[limit-1].Sequence, 10)))
 		result.Items = items[:limit]
 	}
 	return result, nil
+}
+
+// hidePrivacyBlockedTaskMessages runs after attachment and source projection,
+// so neither an older output nor a combined reply can reintroduce blocked
+// content. A combined reply is hidden if any of its sources is blocked.
+func (s *Store) hidePrivacyBlockedTaskMessages(ctx context.Context, actorID, ownerID, conversationID string, items []conversation.Message) error {
+	messageIDs := make([]string, 0, len(items))
+	for _, item := range items {
+		if item.Role == conversation.RoleAssistant {
+			messageIDs = append(messageIDs, item.ID)
+		}
+	}
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	query := `WITH refs AS (
+ SELECT m.id AS message_id,m.task_id FROM conversation_messages m
+ WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.role='assistant' AND m.id=ANY($3::text[]) AND m.task_id IS NOT NULL
+ UNION
+ SELECT o.object_id,o.task_id FROM task_assistant_output_records o
+ WHERE o.owner_id=$1 AND o.conversation_id=$2 AND o.output_kind='assistant_message' AND o.object_id=ANY($3::text[])
+ UNION
+ SELECT p.message_id,p.task_id FROM task_outcome_publication_slots p
+ WHERE p.owner_id=$1 AND p.conversation_id=$2 AND p.message_id=ANY($3::text[])
+ UNION
+ SELECT b.published_message_id,source.task_id FROM conversation_result_batches b
+ JOIN conversation_result_sources source ON source.batch_message_id=b.message_id
+  AND source.owner_id=b.owner_id AND source.conversation_id=b.conversation_id
+ WHERE b.owner_id=$1 AND b.conversation_id=$2 AND b.state='published' AND source.state='published'
+  AND b.published_message_id=ANY($3::text[])
+)
+SELECT DISTINCT refs.message_id,t.id FROM refs JOIN tasks t ON t.id=refs.task_id
+ WHERE t.owner_id=$1 AND t.conversation_id=$2`
+	rows, err := s.pool.Query(ctx, query, ownerID, conversationID, messageIDs)
+	if err != nil {
+		return fmt.Errorf("check conversation task privacy: %w", err)
+	}
+	byMessage := make(map[string][]string)
+	taskIDs := make([]string, 0)
+	for rows.Next() {
+		var messageID, taskID string
+		if err := rows.Scan(&messageID, &taskID); err != nil {
+			rows.Close()
+			return fmt.Errorf("read conversation task privacy: %w", err)
+		}
+		byMessage[messageID] = append(byMessage[messageID], taskID)
+		taskIDs = append(taskIDs, taskID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("read conversation task privacy rows: %w", err)
+	}
+	rows.Close()
+	blocked, err := s.confirmTaskConversationPrivacyReads(ctx, actorID, taskIDs)
+	if err != nil {
+		return err
+	}
+	for index := range items {
+		item := &items[index]
+		if item.Role != conversation.RoleAssistant {
+			continue
+		}
+		hidden := false
+		for _, taskID := range byMessage[item.ID] {
+			if blocked[taskID] != "" {
+				hidden = true
+				break
+			}
+		}
+		if !hidden {
+			continue
+		}
+		item.Content = "会话因隐私设置变化而中断，部分任务内容暂不可查看。请新建空白会话并重新描述你的请求。"
+		item.AttachmentIDs = nil
+		item.Sources = nil
+		item.OutputStatus = ""
+		item.OutputTaskRevision = nil
+		item.OutputResultEventSequence = nil
+	}
+	return nil
 }
 
 func conversationToolActivity(toolName, taskStatus, stepStatus string, dispatched, unknown bool) *conversation.ToolActivity {
@@ -1093,6 +1208,9 @@ func (s *Store) ListConversationTasks(ctx context.Context, actorID, projectID, c
 	if err != nil {
 		return app.TaskPage{}, fmt.Errorf("list conversation tasks: %w", err)
 	}
+	if err := s.populateConversationTaskPrivacy(ctx, actorID, items); err != nil {
+		return app.TaskPage{}, err
+	}
 	result := app.TaskPage{Items: items, K2Projections: k2Projections, PendingCountsByHostID: pendingCountsByHostID}
 	if view == app.ConversationTaskViewPanel {
 		result.NextCursor = nextConversationTaskPanelCursor(items, limit)
@@ -1103,6 +1221,28 @@ func (s *Store) ListConversationTasks(ctx context.Context, actorID, projectID, c
 		result.Items = items[:limit]
 	}
 	return result, nil
+}
+
+func (s *Store) populateConversationTaskPrivacy(ctx context.Context, actorID string, items []task.Task) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.ID)
+	}
+	blocked, err := s.confirmTaskConversationPrivacyReads(ctx, actorID, ids)
+	if err != nil {
+		return err
+	}
+	for index := range items {
+		if reason := blocked[items[index].ID]; reason != "" {
+			items[index].ConversationDeliveryBlockedReason = reason
+			items[index].Result = ""
+			items[index].WaitingReason = "privacy_context_reset_required"
+		}
+	}
+	return nil
 }
 
 func conversationTaskPagination(page app.PageRequest, view app.ConversationTaskView) (int32, pgtype.Timestamptz, string, int32, error) {
@@ -1752,6 +1892,9 @@ func insertTask(ctx context.Context, tx pgx.Tx, value task.Task, eventSequence i
 	if executionEpoch < 1 {
 		return missingExecutionGateError()
 	}
+	if value.ProgressContractVersion < 0 || value.ProgressContractVersion > 1 {
+		return domain.InvalidArgument("progress_contract", "Task progress contract is invalid")
+	}
 	if value.WorkspaceID != "" {
 		if value.ProjectID == "" {
 			value.WorkspaceOwnerID = value.InitiatorID
@@ -1769,9 +1912,9 @@ INSERT INTO tasks (
   budget_active_seconds, budget_tool_calls, budget_model_tokens, usage_active_seconds, usage_tool_calls,
   usage_model_tokens, lease_owner, lease_version, lease_expires_at, event_seq, current_step, result, waiting_reason, finished_at, execution_epoch, application_id,
   auth_client_installation_id, execution_location, workspace_id, input_revision, workspace_checkpoint_revision, context_digest, auth_version, auth_expires_at,
-  file_delivery_intent, project_id, initiator_id, workspace_owner_id, workspace_project_resource_version, display_title
+  file_delivery_intent, project_id, initiator_id, workspace_owner_id, workspace_project_resource_version, display_title, progress_contract_version
 ) VALUES (
-  $1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::text[], '{}'::text[]),$11,$12,$13,$14,$15,$16,'',0,NULL,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37
+  $1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::text[], '{}'::text[]),$11,$12,$13,$14,$15,$16,'',0,NULL,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38
 )`, value.ID, value.OwnerID, value.ConversationID, nullableText(value.HostID), value.ModelID, value.Objective,
 		string(value.Status), value.Authorization.Kind, value.Authorization.TokenID, value.Authorization.Scopes,
 		value.Budget.ActiveSeconds, value.Budget.ToolCalls, value.Budget.ModelTokens,
@@ -1780,9 +1923,12 @@ INSERT INTO tasks (
 		nullableText(value.Authorization.ClientInstallationID), value.ExecutionLocation, nullableText(value.WorkspaceID),
 		value.InputRevision, value.WorkspaceCheckpointRevision, value.ContextDigest, value.Authorization.Version, value.Authorization.ExpiresAt,
 		string(value.FileDeliveryIntent), nullableText(value.ProjectID), value.InitiatorID,
-		nullableText(value.WorkspaceOwnerID), value.WorkspaceProjectResourceVersion, value.DisplayTitle)
+		nullableText(value.WorkspaceOwnerID), value.WorkspaceProjectResourceVersion, value.DisplayTitle, value.ProgressContractVersion)
 	if err != nil {
 		return fmt.Errorf("insert task: %w", err)
+	}
+	if err := bindTaskBotInTx(ctx, tx, value); err != nil {
+		return err
 	}
 	if err := insertTaskBudgetScope(ctx, tx, value); err != nil {
 		return err

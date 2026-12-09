@@ -35,7 +35,8 @@ func taskDomain(row sqlcgen.Task) task.Task {
 	desiredRevision := row.DesiredRevision
 	return task.Task{
 		ID: row.ID, OwnerID: row.OwnerID, ProjectID: row.ProjectID.String, InitiatorID: row.InitiatorID,
-		ConversationID: row.ConversationID, HostID: row.HostID.String,
+		ProgressContractVersion: row.ProgressContractVersion,
+		ConversationID:          row.ConversationID, HostID: row.HostID.String,
 		ExecutionLocation: row.ExecutionLocation, WorkspaceID: row.WorkspaceID.String,
 		WorkspaceOwnerID: row.WorkspaceOwnerID.String, WorkspaceProjectResourceVersion: int64Pointer(row.WorkspaceProjectResourceVersion),
 		InputRevision: int64Pointer(row.InputRevision), WorkspaceCheckpointRevision: int64Pointer(row.WorkspaceCheckpointRevision),

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router';
 import { ApiError, requestFetch } from '../api/client';
@@ -13,7 +13,7 @@ import type { MessageVariantOutboxEntry } from '../app/use-message-variant-outbo
 import { buildMessageVariantTimeline, createMessageVariant, maxMessageVariantScalars, messageVariantActionLabel, messageVariantContentTooLong } from '../app/message-variants';
 import type { MessageVariantAction, VersionableMessage } from '../app/message-variants';
 import { needsMessageUpload, uploadMessage } from '../app/message-upload';
-import { deliveryStatusText, routingFailureText, routingStatusText } from '../app/message-status';
+import { deliveryStatusText, routingFailureText, routingStatusText, taskConversationPrivacyBlocked, taskConversationPrivacyBlockedText } from '../app/message-status';
 import { clearProcessingRetryKey, processingRetryKey, retryEligibilityNeedsRefresh } from '../app/message-processing-retry';
 import type { MessageOutboxEntry } from '../app/use-message-outbox';
 import type { PendingConversationMessage } from '../app/message-outbox';
@@ -157,7 +157,8 @@ function showReadLoading(query: { isPending: boolean; isError: boolean; error: u
 
 function isUnlinkedProjectRetryFailure(message: ProjectConversationMessage): boolean {
   return message.role === 'user' && message.routing_status === 'failed' && !message.task_id
-    && !message.related_task_id && !message.duplicate_of_message_id;
+    && !message.related_task_id && !message.duplicate_of_message_id && message.routing_failure_reason !== 'partial_reply_interrupted'
+    && message.routing_failure_reason !== 'privacy_context_reset_required';
 }
 
 function retryEligibilityReasonText(reason: string): string {
@@ -422,7 +423,7 @@ function UserProjects() {
   const projectConversationTaskQueries = useQueries({ queries: projectConversationTaskIDs.map((id) => ({
     queryKey: ['project-conversation-task', id], queryFn: () => portalApi.task(id), enabled: Boolean(projectID && selectedProjectConversation), retry: false,
     refetchInterval: (query: { state: { data: Awaited<ReturnType<typeof portalApi.task>> | undefined } }) =>
-      query.state.data && !['completed', 'failed', 'cancelled'].includes(query.state.data.status) ? 1500 : false,
+      query.state.data ? ['completed', 'failed', 'cancelled'].includes(query.state.data.status) ? 5000 : 1500 : false,
   })) });
   const projectConversationTaskQueriesByID = new Map(projectConversationTaskIDs.map((id, index) => [id, projectConversationTaskQueries[index]]));
   useNetworkReadNotice([
@@ -449,6 +450,42 @@ function UserProjects() {
   }
   const projectConversationMessages = [...projectMessagesByID.values()].sort((left, right) =>
     left.sequence - right.sequence || left.created_at.localeCompare(right.created_at) || left.id.localeCompare(right.id));
+  const projectPrivacyScope = JSON.stringify([user?.id, projectTaskCapabilitiesQuery.data?.service_instance_id, projectID, selectedProjectConversation?.id]);
+  const [projectPrivacyEvidence, setProjectPrivacyEvidence] = useState({ scope: '', ids: [] as string[] });
+  const blockedProjectTaskIDs = new Set([
+    ...(projectPrivacyEvidence.scope === projectPrivacyScope ? projectPrivacyEvidence.ids : []),
+    ...[...tasks, ...projectConversationTaskQueries.flatMap((query) => query.data ? [query.data] : [])]
+      .filter((task) => task.conversation_id === selectedProjectConversation?.id && taskConversationPrivacyBlocked(task)).map((task) => task.id),
+  ]);
+  const blockedProjectTaskSignature = [...blockedProjectTaskIDs].sort().join(',');
+  if (projectPrivacyEvidence.scope !== projectPrivacyScope || projectPrivacyEvidence.ids.join(',') !== blockedProjectTaskSignature) {
+    setProjectPrivacyEvidence({ scope: projectPrivacyScope, ids: blockedProjectTaskSignature ? blockedProjectTaskSignature.split(',') : [] });
+  }
+  const projectPrivacyGuardKey = blockedProjectTaskSignature
+    ? JSON.stringify([user?.id, projectID, selectedProjectConversation?.id, blockedProjectTaskSignature]) : '';
+  const [projectPrivacyCheckedKey, setProjectPrivacyCheckedKey] = useState('');
+  const projectPrivacyRefreshPending = Boolean(projectPrivacyGuardKey && projectPrivacyCheckedKey !== projectPrivacyGuardKey);
+  const refetchProjectPrivacyMessages = projectConversationMessagesQuery.refetch;
+  useEffect(() => {
+    if (!projectPrivacyGuardKey || !selectedProjectConversation?.id) return;
+    let active = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const queryKey = ['project-conversation-messages', projectID, selectedProjectConversation.id] as const;
+    const refresh = () => {
+      void queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false })
+        .then(() => refetchProjectPrivacyMessages({ cancelRefetch: true }))
+        .then((result) => {
+          if (!active) return;
+          if (result.isSuccess) setProjectPrivacyCheckedKey(projectPrivacyGuardKey);
+          else retry = setTimeout(refresh, 5_000);
+        })
+        .catch(() => { if (active) retry = setTimeout(refresh, 5_000); });
+    };
+    refresh();
+    return () => { active = false; if (retry) clearTimeout(retry); };
+  }, [projectID, projectPrivacyGuardKey, queryClient, refetchProjectPrivacyMessages, selectedProjectConversation?.id]);
+  const projectRequiresPrivacyReset = blockedProjectTaskIDs.size > 0 || projectConversationMessages.some((message) =>
+    message.routing_failure_reason === 'partial_reply_interrupted' || message.routing_failure_reason === 'privacy_context_reset_required');
   const selectedVariantMap = new Map(Object.entries(selectedMessageVariantVersions).map(([groupID, version]) => [groupID, version]));
   const projectVariantTimeline = buildMessageVariantTimeline(projectConversationMessages as ProjectVersionableMessage[], selectedVariantMap);
   const visibleProjectConversationMessages = projectVariantTimeline.items;
@@ -461,7 +498,7 @@ function UserProjects() {
     ? projectConversationTaskQueries.flatMap((query): FinalConversationDelivery[] => {
       const task = query.isError ? null : query.data;
       const revision = task?.current_revision;
-      if (!task || task.initiator_id !== user?.id || task.conversation_id !== selectedProjectConversation.id ||
+      if (!task || blockedProjectTaskIDs.has(task.id) || task.initiator_id !== user?.id || task.conversation_id !== selectedProjectConversation.id ||
           typeof revision !== 'number' || (task.desired_revision != null && task.desired_revision !== revision) ||
           task.result_message_pending) return [];
       const message = visibleProjectConversationMessages.reduce<ProjectConversationMessage | undefined>((latest, row) => {
@@ -666,6 +703,10 @@ function UserProjects() {
   const submitProjectConversationFork = async () => {
     const target = projectConversationForkConfirmation;
     if (!target) return;
+    if (projectRequiresPrivacyReset) {
+      setProjectConversationForkError('请新建空白会话并重新描述请求。');
+      return;
+    }
     const scope = projectConversationForkActionScope(target);
     if (projectConversationForksInFlight.current.has(scope)) return;
     if (user?.id !== target.actorID || project?.id !== target.projectID ||
@@ -903,6 +944,10 @@ function UserProjects() {
 
   const sendProjectVariantOperation = async (entry: MessageVariantOutboxEntry): Promise<boolean> => {
     const key = entry.operation.input.idempotencyKey;
+    if (projectRequiresPrivacyReset) {
+      setNotice({ kind: 'error', message: '请新建空白会话并重新描述请求。' });
+      return false;
+    }
     if (sendingVariantOperationKeys.current.has(key)) return false;
     sendingVariantOperationKeys.current.add(key);
     try {
@@ -956,6 +1001,10 @@ function UserProjects() {
   const startProjectVariantOperation = async (groupID: string, messageID: string, action: MessageVariantAction, contentValue?: string) => {
     const group = projectVariantTimeline.groups.get(groupID);
     const serviceInstanceID = projectTaskCapabilitiesQuery.data?.service_instance_id;
+    if (projectRequiresPrivacyReset) {
+      setNotice({ kind: 'error', message: '请新建空白会话并重新描述请求。' });
+      return false;
+    }
     if (!project || !selectedProjectConversation || !group || !user?.id || !serviceInstanceID || !currentMember || currentMember.role === 'viewer') {
       setNotice({ kind: 'error', message: '项目成员或服务身份尚未确认，无法执行此操作。' });
       return false;
@@ -1457,7 +1506,7 @@ function UserProjects() {
                         const variantGroup = variantGroupID ? projectVariantTimeline.groups.get(variantGroupID) : undefined;
                         const selectedVariantVersion = variantGroup ? selectedMessageVariantVersions[variantGroup.id] ?? variantGroup.latestVersion : 1;
                         const selectedVariant = variantGroup?.versions.get(selectedVariantVersion);
-                        const projectForkTarget = project && selectedProjectConversation && user?.id && projectTaskCapabilitiesQuery.data?.service_instance_id &&
+                        const projectForkTarget = !projectRequiresPrivacyReset && project && selectedProjectConversation && user?.id && projectTaskCapabilitiesQuery.data?.service_instance_id &&
                           canOperateProjectConversation && message.conversation_id === selectedProjectConversation.id &&
                           message.delivery_status === 'applied' && message.message_kind !== 'task_progress' && message.message_kind !== 'task_start_plan' &&
                           message.output_status !== 'streaming' && message.output_status !== 'interrupted' && variantGroupID &&
@@ -1473,8 +1522,8 @@ function UserProjects() {
                             serviceInstanceID: projectTaskCapabilitiesQuery.data.service_instance_id,
                           } satisfies ProjectConversationForkTarget : null;
                         const selectedVariantUser = variantGroup?.versions.get(selectedVariantVersion)?.messages.find((candidate) => candidate.role === 'user') as ProjectVersionableMessage | undefined;
-                        const canOperateVariant = currentMember?.role !== 'viewer' && selectedVariantUser?.actor_id === user?.id;
-                        const groupOperations = variantGroup ? variantOutbox.entries.filter((entry) => entry.operation.input.projectID === project.id &&
+                        const canOperateVariant = !projectRequiresPrivacyReset && currentMember?.role !== 'viewer' && selectedVariantUser?.actor_id === user?.id;
+                        const groupOperations = variantGroup && !projectRequiresPrivacyReset ? variantOutbox.entries.filter((entry) => entry.operation.input.projectID === project.id &&
                           entry.operation.input.conversationID === message.conversation_id &&
                           (entry.operation.input.messageID === variantGroup.id || variantGroup.messageIDs.has(entry.operation.input.messageID))) : [];
                         const editingThisMessage = editingMessageVariant?.messageID === message.id;
@@ -1510,14 +1559,15 @@ function UserProjects() {
                         const canRetryProjectMessage = retryCandidate && projectRetryCapabilityReady && !retryAccepted
                           && retryEligibilityQuery?.isSuccess === true && !retryEligibilityQuery.isFetching
                           && retryEligibilityAllowsDispatch(retryEligibilityQuery.data);
-                        const taskStatus = task?.status ? projectTaskStatusLabels[task.status] : '状态待确认';
+                        const taskStatus = taskID && blockedProjectTaskIDs.has(taskID) ? '对话交付已中断'
+                          : task?.status ? projectTaskStatusLabels[task.status] : '状态待确认';
                         const messageStatus = message.duplicate_of_message_id
                           ? `重复请求 · 原消息 ${message.duplicate_of_message_id}${message.related_task_id
                             ? ` · 关联任务${message.related_task_id} · ${taskStatus}` : ''}`
                             : message.message_kind === 'task_progress' ? '进展'
                               : message.role === 'user' ? retryAcceptedStatus ?? retryEligibilityStatus ?? (message.delivery_status === 'applied' ? deliveryStatusText('applied') : null)
                             : routingStatusText(message.routing_status) ?? deliveryStatusText(message.delivery_status);
-                        const canEditThisMessage = message.role === 'user' && message.actor_id === user?.id && currentMember && currentMember.role !== 'viewer' && !editingThisMessage;
+                        const canEditThisMessage = !projectRequiresPrivacyReset && message.role === 'user' && message.actor_id === user?.id && currentMember && currentMember.role !== 'viewer' && !editingThisMessage;
                         const hasVariantControls = Boolean(projectForkTarget || variantGroup && (
                           (message.role === 'user' && (variantGroup.versions.size > 1 || Boolean(canEditThisMessage))) ||
                           (message.role === 'assistant' && message.message_kind !== 'task_progress' && canOperateVariant && ((message.content.trim() && message.output_status !== 'streaming') || message.output_status === 'interrupted'))
@@ -1525,6 +1575,8 @@ function UserProjects() {
                         const projectForkScope = projectForkTarget ? projectConversationForkActionScope(projectForkTarget) : null;
                         const projectForkRetryAvailable = Boolean(projectForkScope && projectConversationForkRetryScope === projectForkScope);
                         const sources = message.role === 'assistant' ? message.sources ?? [] : [];
+                        const blockedTaskMessage = message.role === 'assistant' && Boolean(projectPrivacyRefreshPending || (taskID && blockedProjectTaskIDs.has(taskID)) ||
+                          sources.some((source) => blockedProjectTaskIDs.has(source.task_id)));
                         const sourceContentMatches = sources.length > 0 && sources.every((source) => source.content.length > 0) &&
                           sources.map((source) => source.content).join('\n\n') === message.content;
                         return <article id={`project-conversation-message-${encodeURIComponent(message.id)}`} className={`project-message project-message-${message.role}${message.message_kind === 'task_progress' ? ' project-message-progress' : ''}`} aria-label={message.message_kind === 'task_progress' ? '项目任务进展' : '项目对话消息'} tabIndex={-1}>
@@ -1554,7 +1606,8 @@ function UserProjects() {
                               <button type="submit" className="button button-small button-primary" disabled={!editingMessageVariant.content.trim() || messageVariantContentTooLong(editingMessageVariant.content) || groupOperations.some((entry) => entry.operation.status === 'sending')}>创建新版本</button>
                               <button type="button" className="button button-small button-secondary" onClick={() => setEditingMessageVariant(null)}>取消</button>
                             </div>
-                          </form> : sourceContentMatches ? <div className="chat-message-source-list">
+                          </form> : blockedTaskMessage ? <p role="status">{taskConversationPrivacyBlockedText}</p>
+                            : sourceContentMatches ? <div className="chat-message-source-list">
                             {sources.map((source) => {
                               const sourceMessage = projectConversationMessages.find((candidate) => candidate.id === source.user_message_id);
                               const prompt = sourceMessage?.content.trim().replace(/\s+/g, ' ');
@@ -1588,15 +1641,15 @@ function UserProjects() {
                               </span>)}
                             </div>}
                           </>}
-                            {message.role === 'assistant' && message.message_kind !== 'task_progress' && message.output_status !== 'streaming' && message.output_status !== 'interrupted' &&
+                            {message.role === 'assistant' && !blockedTaskMessage && message.message_kind !== 'task_progress' && message.output_status !== 'streaming' && message.output_status !== 'interrupted' &&
                             <AssistantReplySpeech text={message.content} sessionKey={`project:${project.id}:conversation:${message.conversation_id}`} />}
-                          {message.attachment_ids?.length ? <p className="muted">附件 · {message.attachment_ids.length}
+                          {!blockedTaskMessage && message.attachment_ids?.length ? <p className="muted">附件 · {message.attachment_ids.length}
                             {message.attachment_ids.map((attachmentID, index) => <span key={attachmentID}> · <a
                               href={`/api/projects/${encodeURIComponent(project.id)}/conversations/${encodeURIComponent(message.conversation_id)}/messages/${encodeURIComponent(message.id)}/attachments-by-id/${encodeURIComponent(attachmentID)}/content`}
                               download>下载附件 {index + 1}</a></span>)}
                           </p> : null}
-                          {message.output_status === 'streaming' && <small role="status">正在生成…</small>}
-                          {message.output_status === 'interrupted' && <small role="status">回复已中断</small>}
+                          {!blockedTaskMessage && message.output_status === 'streaming' && <small role="status">正在生成…</small>}
+                          {!blockedTaskMessage && message.output_status === 'interrupted' && <small role="status">回复已中断</small>}
                           {hasVariantControls && variantGroup && <div className="message-variant-controls" aria-label="项目消息版本操作">
                             {message.role === 'user' && variantGroup.versions.size > 1 && <label className="message-variant-picker">版本
                               <select aria-label="选择项目消息版本" value={selectedVariantVersion} onChange={(event) => setSelectedMessageVariantVersions((current) => ({
@@ -1627,7 +1680,9 @@ function UserProjects() {
                             {(entry.operation.status === 'unknown' || entry.operation.status === 'pending') && <button type="button" className="button button-small button-secondary"
                               disabled={groupOperations.some((item) => item.operation.status === 'sending')} onClick={() => void sendProjectVariantOperation(entry)}>核对并重试</button>}
                           </div>)}
-                          {message.role === 'user' && message.routing_status === 'failed' && message.routing_failure_reason === 'message_too_long' &&
+                          {message.role === 'user' && message.routing_status === 'failed' &&
+                            (message.routing_failure_reason === 'message_too_long' || message.routing_failure_reason === 'partial_reply_interrupted' ||
+                              message.routing_failure_reason === 'privacy_context_reset_required') &&
                             <p role="alert" className="muted">{routingFailureText(message.routing_failure_reason)}</p>}
                           {repeatPause ? <p role="status" className="notice notice-info">{repeatPause.summary}</p>
                             : message.task_id && <p className="muted" title={`任务编号 ${message.task_id}`}>任务 · {taskStatus}

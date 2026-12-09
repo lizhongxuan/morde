@@ -139,7 +139,7 @@ func TestMainAgentCompactionScopeIsBoundToStableConversationSession(t *testing.T
 	mainAgent := ConversationMainAgentIdentityForClaim(claim)
 	identity, err := ConversationMainAgentCompactionScopeForClaim(claim, mainAgent.SessionID)
 	if err != nil || identity.ScopeKind != ConversationSummaryMainAgentScope || identity.ScopeID != mainAgent.SessionID ||
-		identity.ScopeVersion != 0 {
+		identity.ScopeVersion != mainAgent.Generation {
 		t.Fatalf("main Agent compaction scope = %+v, %v", identity, err)
 	}
 	claim.Message.ID = "m2345678"
@@ -160,6 +160,22 @@ func TestMainAgentCompactionScopeIsBoundToStableConversationSession(t *testing.T
 	}
 	if !ConversationSummaryIdentityMatchesClaim(identity, base) {
 		t.Fatal("main Agent compaction scope did not match its authorized conversation")
+	}
+	rotated := claim
+	rotated.MainAgentSessionGeneration = mainAgent.Generation + 1
+	rotatedIdentity := ConversationMainAgentIdentityForClaim(rotated)
+	rotatedScope, err := ConversationMainAgentCompactionScopeForClaim(rotated, rotatedIdentity.SessionID)
+	if err != nil || rotatedIdentity.AgentID != mainAgent.AgentID || rotatedIdentity.Generation != 2 ||
+		rotatedIdentity.SessionID == mainAgent.SessionID || rotatedScope.ScopeVersion != rotatedIdentity.Generation {
+		t.Fatalf("privacy rotation did not create a separate stable session: identity=%+v scope=%+v err=%v",
+			rotatedIdentity, rotatedScope, err)
+	}
+	rotatedBase, err := ConversationSummaryScopeForClaim(rotated)
+	if err != nil || !ConversationSummaryIdentityMatchesClaim(rotatedScope, rotatedBase) {
+		t.Fatalf("rotated compaction scope did not match its claim: %+v err=%v", rotatedBase, err)
+	}
+	if ConversationSummaryIdentityMatchesClaim(identity, rotatedBase) {
+		t.Fatal("an old-generation compaction scope matched a rotated claim")
 	}
 	identity.ScopeID = "main_session_forged"
 	if ConversationSummaryIdentityMatchesClaim(identity, base) {

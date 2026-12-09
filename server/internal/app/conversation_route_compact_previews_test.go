@@ -170,3 +170,23 @@ func TestMainAgentRoutePolicyIsCompactAndRetainsCoreDecisions(t *testing.T) {
 		t.Fatalf("main-Agent policy is not materially smaller: main=%d full=%d", len(main.Instructions), len(full.Instructions))
 	}
 }
+
+func TestMainAgentPublicLookupPolicyDoesNotForceTask(t *testing.T) {
+	value := ConversationRouteContext{ActorID: "u1234567", Content: "请搜索今天的公开新闻并注明来源。"}
+	main, err := ConversationRouteMainAgentModelRequest(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := ConversationRouteModelRequest(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(main.Instructions, "Public searches and page reads can use available Turn tools without creating a Task") ||
+		!strings.Contains(main.Instructions, "Do not use action tool") || strings.Contains(main.Instructions, "server-promoted to a restricted DSH Task") ||
+		strings.Contains(main.Instructions, "public search/page reading; project/file inspection or changes") {
+		t.Fatalf("main Agent still forces public lookup through Task: %s", main.Instructions)
+	}
+	if !strings.Contains(legacy.Instructions, "server-promoted to a restricted DSH Task") {
+		t.Fatal("legacy routing instructions changed")
+	}
+}

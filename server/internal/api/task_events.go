@@ -34,6 +34,7 @@ func (h *api) streamTaskEvents(service TaskService) gin.HandlerFunc {
 			return
 		}
 		events, err := service.ListEvents(c.Request.Context(), principal, id, after, 100)
+		events = redactBlockedConversationTaskEvents(events)
 		if after > 0 {
 			result := "resumed"
 			if err != nil {
@@ -111,6 +112,7 @@ func (h *api) streamTaskEvents(service TaskService) gin.HandlerFunc {
 				flusher.Flush()
 			case <-poll.C:
 				newEvents, err := service.ListEvents(c.Request.Context(), principal, id, last, 100)
+				newEvents = redactBlockedConversationTaskEvents(newEvents)
 				if err != nil {
 					if domain.CodeOf(err) == domain.CodeEventCursorExpired && newEvents.CurrentSequence > last {
 						if writeErr := writeTaskSnapshotRequired(c.Writer, newEvents.CurrentSequence); writeErr == nil {
@@ -243,6 +245,7 @@ func (h *api) streamTaskEventsMultiplex(service TaskService) gin.HandlerFunc {
 		pages := make(map[string]app.TaskEventPage, len(ids))
 		for _, id := range ids {
 			page, err := service.ListEvents(c.Request.Context(), principal, id, cursors[id], 100)
+			page = redactBlockedConversationTaskEvents(page)
 			if domain.CodeOf(err) == domain.CodeEventCursorExpired {
 				page.Items = nil
 			}
@@ -287,6 +290,9 @@ func (h *api) streamTaskEventsMultiplex(service TaskService) gin.HandlerFunc {
 		}
 		advanceMultiplexedTaskCursors(pages, cursors)
 		flusher.Flush()
+		if updates == nil && multiplexedTasksAreTerminal(pages, cursors) {
+			return
+		}
 
 		poll := time.NewTicker(multiplexedTaskEventPollInterval)
 		keepalive := time.NewTicker(15 * time.Second)
@@ -317,6 +323,7 @@ func (h *api) streamTaskEventsMultiplex(service TaskService) gin.HandlerFunc {
 				pages = make(map[string]app.TaskEventPage, len(ids))
 				for _, id := range ids {
 					page, err := service.ListEvents(c.Request.Context(), principal, id, cursors[id], 100)
+					page = redactBlockedConversationTaskEvents(page)
 					if domain.CodeOf(err) == domain.CodeEventCursorExpired {
 						page.Items = nil
 					}
@@ -349,6 +356,20 @@ func (h *api) streamTaskEventsMultiplex(service TaskService) gin.HandlerFunc {
 			}
 		}
 	}
+}
+
+// A blocked conversation must not replay historical result, step or message
+// bodies through SSE. Keep event identities and sequences so clients can
+// advance their cursors and refresh the separately redacted Task projection.
+func redactBlockedConversationTaskEvents(page app.TaskEventPage) app.TaskEventPage {
+	if page.ConversationDeliveryBlockedReason != "privacy_context_blocked" || len(page.Items) == 0 {
+		return page
+	}
+	page.Items = append([]task.Event(nil), page.Items...)
+	for index := range page.Items {
+		page.Items[index].Payload = json.RawMessage(`{}`)
+	}
+	return page
 }
 
 func multiplexedEventsNeedSnapshot(pages map[string]app.TaskEventPage, cursors map[string]int64) bool {

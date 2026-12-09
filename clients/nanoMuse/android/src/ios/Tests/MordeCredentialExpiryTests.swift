@@ -328,6 +328,14 @@ enum MordeCredentialExpiryTests {
         precondition(MordeCredentialExpiry.validCredential("secret", expiresAt: futureString, now: now) == "secret")
         precondition(MordeCredentialExpiry.status(expiresAt: "invalid", now: now) == nil)
         precondition(MordeTaskStatusPresentation.label(status: "queued") == "排队中")
+        precondition(MordeTaskStatusPresentation.label(status: "queued", waitingReason: "external_conditions") == "等待外部条件")
+        precondition(MordeTaskStatusPresentation.label(status: "queued", waitingReason: "plan_step_waits") == "等待步骤条件")
+        precondition(MordeTaskStatusPresentation.localizationKey(status: "queued", waitingReason: "plan_step_waits") == "Waiting for step conditions")
+        precondition(MordeTaskStatusPresentation.localizationKey(status: "queued", waitingReason: "plan_step_waits", attentionReason: "step_wait_source_changed") == "Waiting source needs attention")
+        precondition(MordeTaskStatusPresentation.localizationKey(status: "queued", attentionReason: "step_wait_authorization_changed") == "Task authorization needs attention")
+        precondition(MordeTaskStatusPresentation.localizationKey(status: "queued", attentionReason: "step_wait_deadline_reached") == "Waiting deadline reached")
+        precondition(MordeTaskStatusPresentation.label(status: "completed", attentionReason: "step_wait_source_changed") == "已完成")
+        precondition(MordeTaskEventSnapshotPolicy.requiresRefresh(type: "task.wait"))
         precondition(MordeTaskStatusPresentation.label(status: "running") == "运行中")
         precondition(MordeTaskStatusPresentation.label(status: "waiting_user", waitingReason: "approval_required") == "等你审批")
         precondition(MordeTaskStatusPresentation.label(status: "waiting_user", waitingReason: "clarification_required") == "等待你补充信息")
@@ -1186,7 +1194,13 @@ enum MordeCredentialExpiryTests {
         precondition(MordeRoutingPresentation.failureLocalizationKey("routing_action_unavailable") == "Unable to update the task")
         precondition(MordeRoutingPresentation.failureLocalizationKey("message_too_long") ==
             "Message and context exceed the model input limit; the original is retained. Shorten and send again.")
+        precondition(MordeRoutingPresentation.failureLocalizationKey("partial_reply_interrupted") ==
+            "The reply was interrupted and may be incomplete. Start a new empty conversation and describe your request again.")
+        precondition(MordeRoutingPresentation.failureLocalizationKey("privacy_context_reset_required") ==
+            "This conversation cannot continue. Start a new empty conversation and describe your request again.")
         precondition(!MordeRoutingPresentation.canRetryProcessing("message_too_long"))
+        precondition(!MordeRoutingPresentation.canRetryProcessing("partial_reply_interrupted"))
+        precondition(!MordeRoutingPresentation.canRetryProcessing("privacy_context_reset_required"))
         precondition(MordeRoutingPresentation.canRetryProcessing("model_unavailable"))
         precondition(MordeRoutingPresentation.canRetryProcessing(taskID: nil, relatedTaskID: nil,
             duplicateOfMessageID: nil, routingStatus: "failed", failureReason: "model_unavailable"))

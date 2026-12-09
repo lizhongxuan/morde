@@ -90,8 +90,18 @@ func (s *Store) ConsumeTaskNotificationEvent(ctx context.Context, event notifica
 	}
 	consumed := false
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		var actorID string
+		if err := tx.QueryRow(ctx, `SELECT initiator_id FROM tasks WHERE id=$1 AND owner_id=$2`, event.TaskID, event.OwnerID).Scan(&actorID); errors.Is(err, pgx.ErrNoRows) {
+			return missingTaskError()
+		} else if err != nil {
+			return fmt.Errorf("read notification Task initiator: %w", err)
+		}
+		blocked, err := lockTaskConversationPrivacyInTx(ctx, tx, event.TaskID, event.OwnerID, actorID)
+		if err != nil {
+			return err
+		}
 		var currentStatus string
-		err := tx.QueryRow(ctx, `SELECT status FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, event.TaskID, event.OwnerID).Scan(&currentStatus)
+		err = tx.QueryRow(ctx, `SELECT status FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, event.TaskID, event.OwnerID).Scan(&currentStatus)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return missingTaskError()
 		}
@@ -140,7 +150,7 @@ WHERE task_id=$1 AND actionable`, event.TaskID); err != nil {
 				return fmt.Errorf("close handled task notifications: %w", err)
 			}
 		}
-		if value != nil {
+		if value != nil && !blocked {
 			active := false
 			if value.Actionable && task.Status(currentStatus) == task.StatusWaitingUser {
 				active, err = activeNotificationRequest(ctx, tx, *value)
@@ -167,6 +177,11 @@ ON CONFLICT (task_id,event_sequence) DO NOTHING`, value.ID, value.OwnerID, value
 				if err := commitNotificationDeliverySequence(ctx, tx, value.OwnerID, deliverySequence); err != nil {
 					return fmt.Errorf("commit notification delivery sequence: %w", err)
 				}
+			}
+		}
+		if blocked && value != nil {
+			if _, err := markTaskConversationDeliveryBlockedInTx(ctx, tx, event.TaskID, event.OwnerID); err != nil {
+				return err
 			}
 		}
 		consumed = true

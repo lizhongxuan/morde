@@ -94,8 +94,17 @@ func (s *Store) CreateConversationFork(ctx context.Context, command app.CreateCo
 	var result app.ConversationForkRecord
 	var replayed bool
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		serviceID := command.ServiceInstanceID
 		if command.ServiceInstanceID != "" {
 			if err := requireConversationServiceInstance(ctx, tx, command.ServiceInstanceID); err != nil {
+				return err
+			}
+		} else if err := tx.QueryRow(ctx, `SELECT instance_id::text FROM service_identity WHERE singleton=true FOR SHARE`).Scan(&serviceID); err != nil {
+			return fmt.Errorf("read fork service identity: %w", err)
+		}
+		if command.Source.ProjectID == "" {
+			// Match main-conversation selection's owner -> conversation order.
+			if err := lockConversationOwnerForInsertInTx(ctx, tx, actorID); err != nil {
 				return err
 			}
 		}
@@ -105,6 +114,16 @@ func (s *Store) CreateConversationFork(ctx context.Context, command app.CreateCo
 		}
 		if lockedSource.OwnerID != command.Source.OwnerID || lockedSource.ProjectID != command.Source.ProjectID {
 			return domain.NewError(domain.CodeConflict, "source conversation changed")
+		}
+		blocked, err := conversationPrivacyContextBlockedInTx(ctx, tx, app.ConversationRouteClaim{
+			ServiceInstanceID: serviceID, Message: conversation.Message{OwnerID: command.Source.OwnerID,
+				ActorID: actorID, ConversationID: command.Source.ID},
+		})
+		if err != nil {
+			return err
+		}
+		if blocked {
+			return domain.NewError(domain.CodeConflict, "conversation requires a new privacy context")
 		}
 		stored, replay, err := reserveIdempotency(ctx, tx, command.Idempotency, command.Branch.ID, "")
 		if err != nil {
@@ -146,6 +165,9 @@ func (s *Store) CreateConversationFork(ctx context.Context, command app.CreateCo
 VALUES ($1,$2,NULLIF($3,''),NULL,$4,$5)`, command.Branch.ID, actorID, command.Branch.ProjectID,
 			command.Branch.Title, command.Branch.ModelID); err != nil {
 			return fmt.Errorf("create conversation fork: %w", err)
+		}
+		if err := bindForkConversationBotInTx(ctx, tx, command.Source.ID, command.Source.OwnerID, command.Branch.ID, actorID); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO conversation_forks
 (branch_conversation_id,branch_owner_id,project_id,source_conversation_id,source_owner_id,source_message_id,
@@ -239,7 +261,10 @@ func validateForkSnapshots(command app.CreateConversationForkStoreCommand) error
 
 func lockConversationForkSource(ctx context.Context, tx pgx.Tx, actorID, projectID, conversationID string) (conversation.Conversation, error) {
 	if projectID != "" {
-		if _, _, err := lockProjectForActorInTx(ctx, tx, actorID, projectID, project.RoleMember, false); err != nil {
+		// A fork inserts a conversation, whose owner lock conflicts with SHARE.
+		// Acquire the project/member/user locks exclusively in the existing
+		// project lock order instead of upgrading the user SHARE lock later.
+		if _, _, err := lockProjectForActorInTx(ctx, tx, actorID, projectID, project.RoleMember, true); err != nil {
 			return conversation.Conversation{}, err
 		}
 		return loadProjectConversationForActorInTx(ctx, tx, actorID, projectID, conversationID, true)

@@ -10631,7 +10631,7 @@ export interface components {
             /** @enum {string} */
             routing_status?: "pending" | "processing" | "cancel_requested" | "routed" | "waiting_user" | "waiting_adjustment" | "partial" | "cancelled" | "failed";
             /** @enum {string} */
-            routing_failure_reason?: "model_unavailable" | "runtime_unavailable" | "routing_context_unavailable" | "routing_action_unavailable" | "message_too_long";
+            routing_failure_reason?: "model_unavailable" | "runtime_unavailable" | "routing_context_unavailable" | "routing_action_unavailable" | "message_too_long" | "partial_reply_interrupted" | "privacy_context_reset_required";
             /** @description True only after the Main Agent chose to acknowledge this message and its associated background Task actually started. Clients cannot set this field. */
             agent_acknowledged?: boolean;
             tool_activity?: components["schemas"]["ConversationToolActivity"];
@@ -10736,7 +10736,7 @@ export interface components {
             /** @description Whether the saved source message currently passes the server retry gate. */
             retry_eligible: boolean;
             /** @enum {string} */
-            retry_reason: "retry_available" | "route_not_failed" | "task_already_created" | "message_too_long" | "reconciliation_required" | "route_processing" | "result_review_not_retryable" | "result_review_outcome_unknown" | "retry_limit_reached";
+            retry_reason: "retry_available" | "route_not_failed" | "task_already_created" | "message_too_long" | "partial_reply_interrupted" | "privacy_context_reset_required" | "reconciliation_required" | "route_processing" | "result_review_not_retryable" | "result_review_outcome_unknown" | "retry_limit_reached";
             /**
              * @description A previous personal model call has an unknown outcome. A new attempt is independent and does not prove the previous call settled.
              * @enum {string}
@@ -11050,6 +11050,11 @@ export interface components {
             /** @description Optional model-authored display label. Never used as the execution objective. */
             display_title?: string;
             status: components["schemas"]["TaskStatus"];
+            /**
+             * @description The Task result cannot be delivered to its original conversation because its privacy context was interrupted. This is independent of Task status; use a new empty conversation and do not display the old result in that conversation.
+             * @enum {string|null}
+             */
+            conversation_delivery_blocked_reason?: "privacy_context_blocked" | null;
             /** @description Safe Task wait/pause reason used for status presentation; clients should not infer a user action from the reason alone. */
             waiting_reason?: string | null;
             /** @description User priority for queued work; tasks waiting for 15 minutes or longer are promoted into an age-ordered fairness band. */
@@ -12120,7 +12125,7 @@ export interface components {
              * @description Safe category only; never a provider error
              * @enum {string}
              */
-            reason: "approval_required" | "clarification_required" | "recovery_scheduled" | "retry_available" | "execution_failed" | "outcome_unknown" | "unknown";
+            reason: "approval_required" | "clarification_required" | "recovery_scheduled" | "retry_available" | "execution_failed" | "outcome_unknown" | "step_wait_source_changed" | "step_wait_authorization_changed" | "step_wait_deadline_reached" | "unknown";
             /**
              * @description Null when no current authorized action exists.
              * @enum {string|null}
