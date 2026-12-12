@@ -122,7 +122,7 @@ func TestTaskModelDispatchRechecksBlockedConversationAndFailsFastOnLock(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer blockTx.Rollback(ctx)
+	defer func() { _ = blockTx.Rollback(ctx) }()
 	var conversationID string
 	if err := blockTx.QueryRow(ctx, `SELECT conversation_id FROM tasks WHERE id=$1`, fence.TaskID).Scan(&conversationID); err != nil {
 		t.Fatal(err)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
@@ -338,4 +339,201 @@ WHERE id=$1 AND task_id=$2 FOR SHARE`, old.executionID, fence.taskID).Scan(&stat
 		}
 	}
 	return true, nil
+}
+
+// taskPlanAttemptSafeToRetryInTx verifies that a previously failed Attempt has
+// no in-flight or unknown bound executions before allowing a new attempt_no.
+func taskPlanAttemptSafeToRetryInTx(ctx context.Context, tx pgx.Tx, fence taskPlanStepBindingFence,
+	planStepID, priorAttemptID string) (bool, string, error) {
+	bindings, err := loadTaskPlanStepAttemptBindings(ctx, tx, fence, planStepID, priorAttemptID)
+	if err != nil {
+		return false, "", err
+	}
+	for _, old := range bindings {
+		reason, err := taskPlanStepExecutionSettlementReason(ctx, tx, fence, old)
+		if err != nil {
+			return false, "", err
+		}
+		if reason == planStepReadinessUnknown || reason == planStepReadinessPending {
+			return false, reason, nil
+		}
+	}
+	return true, "", nil
+}
+
+// taskPlanAttemptUnDispatchedInTx confirms no bound execution of a prepared
+// Attempt has left the prepared state, so a replacement lease may safely adopt
+// the original Attempt without duplicating side effects.
+func taskPlanAttemptUnDispatchedInTx(ctx context.Context, tx pgx.Tx, fence taskPlanStepBindingFence,
+	planStepID, attemptID string) (bool, error) {
+	bindings, err := loadTaskPlanStepAttemptBindings(ctx, tx, fence, planStepID, attemptID)
+	if err != nil {
+		return false, err
+	}
+	if len(bindings) == 0 {
+		return true, nil
+	}
+	for _, old := range bindings {
+		if old.kind != planStepExecutionOperation {
+			return false, nil
+		}
+		var status string
+		err := tx.QueryRow(ctx, `SELECT status FROM task_operations WHERE id=$1 AND task_id=$2 FOR SHARE`,
+			old.executionID, fence.taskID).Scan(&status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("read prepared operation status for attempt adoption: %w", err)
+		}
+		if status != string(task.OperationPrepared) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// RecordLateTaskPlanAttemptReceipt backfills immutable reconciliation facts
+// onto an original historical Attempt identified by (task_id, attempt_id,
+// task_revision, plan_revision, agent_session_id, claim_call_id) without
+// requiring the Task's current revision or latest plan revision to still match.
+// It rejects conflicting receipt digests/identities and NEVER advances the
+// Task's current revision or enqueues downstream wakeups.
+func (s *Store) RecordLateTaskPlanAttemptReceipt(ctx context.Context,
+	receipt app.TaskPlanLateAttemptReceipt) (app.TaskPlanLateAttemptReceiptResult, error) {
+	if ctx == nil {
+		return app.TaskPlanLateAttemptReceiptResult{}, domain.InvalidArgument("task_plan_late_receipt", "context is required")
+	}
+	if err := receipt.Validate(); err != nil {
+		return app.TaskPlanLateAttemptReceiptResult{}, err
+	}
+	var result app.TaskPlanLateAttemptReceiptResult
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		var currentRevision, desiredRevision int64
+		var taskStatus string
+		if err := tx.QueryRow(ctx, `SELECT current_revision,desired_revision,status FROM tasks
+WHERE id=$1 AND owner_id=$2 FOR SHARE`, receipt.TaskID, receipt.OwnerID).Scan(
+			&currentRevision, &desiredRevision, &taskStatus); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return missingTaskError()
+			}
+			return fmt.Errorf("read task for late attempt receipt: %w", err)
+		}
+		var latestPlanRevision int64
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX((payload #>> '{plan,revision}')::bigint),0)
+FROM task_events WHERE task_id=$1 AND event_type='task.plan' AND payload #>> '{plan,task_revision}'=$2`,
+			receipt.TaskID, fmt.Sprint(currentRevision)).Scan(&latestPlanRevision); err != nil {
+			return fmt.Errorf("read latest plan revision for late receipt: %w", err)
+		}
+		stale := receipt.TaskRevision != currentRevision || desiredRevision != currentRevision ||
+			latestPlanRevision != receipt.PlanRevision || taskStatus != string(task.StatusRunning)
+
+		var storedStepID, storedState, storedVerificationState string
+		var storedReceiptID *string
+		var storedReceiptDigest []byte
+		var storedVerificationRev pgtype.Int8
+		err := tx.QueryRow(ctx, `SELECT plan_step_id,state,receipt_id,receipt_digest,verification_state,verification_workspace_revision
+FROM task_plan_node_attempts
+WHERE owner_id=$1 AND task_id=$2 AND attempt_id=$3 AND task_revision=$4 AND plan_revision=$5
+ AND agent_session_id=$6 AND claim_call_id=$7 FOR UPDATE`,
+			receipt.OwnerID, receipt.TaskID, receipt.AttemptID, receipt.TaskRevision, receipt.PlanRevision,
+			receipt.AgentSessionID, receipt.ClaimCallID).Scan(&storedStepID, &storedState, &storedReceiptID,
+			&storedReceiptDigest, &storedVerificationState, &storedVerificationRev)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.NewError(domain.CodeNotFound, "original task plan attempt not found")
+		}
+		if err != nil {
+			return fmt.Errorf("lock original task plan attempt for late receipt: %w", err)
+		}
+		if receipt.PlanStepID != "" && receipt.PlanStepID != storedStepID {
+			return domain.NewError(domain.CodeConflict, "late receipt plan step does not match original attempt")
+		}
+		targetVerificationState := receipt.VerificationState
+		if receipt.OutcomeState == app.TaskPlanAttemptSucceeded && targetVerificationState == "" {
+			targetVerificationState = "not_required"
+		}
+		if storedReceiptID != nil {
+			sameVerification := true
+			if receipt.OutcomeState == app.TaskPlanAttemptSucceeded {
+				sameVerification = storedVerificationState == targetVerificationState &&
+					((receipt.VerificationWorkspaceRevision == nil && !storedVerificationRev.Valid) ||
+						(receipt.VerificationWorkspaceRevision != nil && storedVerificationRev.Valid &&
+							*receipt.VerificationWorkspaceRevision == storedVerificationRev.Int64))
+			}
+			if *storedReceiptID == receipt.ReceiptID && bytes.Equal(storedReceiptDigest, receipt.ReceiptDigest) &&
+				storedState == string(receipt.OutcomeState) && sameVerification {
+				result = app.TaskPlanLateAttemptReceiptResult{
+					AttemptID: receipt.AttemptID, State: app.TaskPlanAttemptState(storedState),
+					Stale: stale, Replayed: true, WakeupQueued: false,
+				}
+				return nil
+			}
+			return domain.NewError(domain.CodeIdempotencyConflict, "late attempt receipt conflicts with recorded receipt")
+		}
+		var otherAttemptID string
+		err = tx.QueryRow(ctx, `SELECT attempt_id FROM task_plan_node_attempts
+WHERE task_id=$1 AND agent_session_id=$2 AND receipt_id=$3 FOR SHARE`,
+			receipt.TaskID, receipt.AgentSessionID, receipt.ReceiptID).Scan(&otherAttemptID)
+		if err == nil && otherAttemptID != receipt.AttemptID {
+			return domain.NewError(domain.CodeIdempotencyConflict, "late attempt receipt ID was reused by another attempt")
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("check duplicate late attempt receipt ID: %w", err)
+		}
+		switch receipt.OutcomeState {
+		case app.TaskPlanAttemptSucceeded:
+			var verificationRev pgtype.Int8
+			if receipt.VerificationWorkspaceRevision != nil {
+				verificationRev = pgtype.Int8{Int64: *receipt.VerificationWorkspaceRevision, Valid: true}
+			}
+			tag, err := tx.Exec(ctx, `UPDATE task_plan_node_attempts
+SET state='succeeded',receipt_id=$2,receipt_digest=$3,verification_state=$4,verification_workspace_revision=$5,
+    settled_at=clock_timestamp(),updated_at=clock_timestamp()
+WHERE attempt_id=$1 AND receipt_id IS NULL AND state IN ('prepared','running','unknown')`,
+				receipt.AttemptID, receipt.ReceiptID, receipt.ReceiptDigest, targetVerificationState, verificationRev)
+			if err != nil {
+				return fmt.Errorf("backfill late succeeded attempt receipt: %w", err)
+			}
+			if tag.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeConflict, "original attempt changed concurrently during late receipt backfill")
+			}
+		case app.TaskPlanAttemptFailed, app.TaskPlanAttemptCancelled:
+			tag, err := tx.Exec(ctx, `UPDATE task_plan_node_attempts
+SET state=$2,receipt_id=$3,receipt_digest=$4,settled_at=clock_timestamp(),updated_at=clock_timestamp()
+WHERE attempt_id=$1 AND receipt_id IS NULL AND state IN ('prepared','running','unknown')`,
+				receipt.AttemptID, string(receipt.OutcomeState), receipt.ReceiptID, receipt.ReceiptDigest)
+			if err != nil {
+				return fmt.Errorf("backfill late terminal attempt receipt: %w", err)
+			}
+			if tag.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeConflict, "original attempt changed concurrently during late receipt backfill")
+			}
+		case app.TaskPlanAttemptUnknown:
+			tag, err := tx.Exec(ctx, `UPDATE task_plan_node_attempts
+SET state='unknown',receipt_id=$2,receipt_digest=$3,updated_at=clock_timestamp()
+WHERE attempt_id=$1 AND receipt_id IS NULL AND state IN ('prepared','running','unknown')`,
+				receipt.AttemptID, receipt.ReceiptID, receipt.ReceiptDigest)
+			if err != nil {
+				return fmt.Errorf("backfill late unknown attempt receipt: %w", err)
+			}
+			if tag.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeConflict, "original attempt changed concurrently during late receipt backfill")
+			}
+		default:
+			return domain.InvalidArgument("task_plan_late_receipt", "late receipt outcome state is invalid")
+		}
+		// Never modify tasks.current_revision, ready_step_ids, or insert into
+		// task_plan_node_attempt_wakeups for late reconciliation backfills.
+		result = app.TaskPlanLateAttemptReceiptResult{
+			AttemptID: receipt.AttemptID, State: receipt.OutcomeState,
+			Stale: stale, Replayed: false, WakeupQueued: false,
+		}
+		return nil
+	})
+	return result, err
+}
+
+func (s *Store) RecordLateReceipt(ctx context.Context,
+	receipt app.TaskPlanLateAttemptReceipt) (app.TaskPlanLateAttemptReceiptResult, error) {
+	return s.RecordLateTaskPlanAttemptReceipt(ctx, receipt)
 }

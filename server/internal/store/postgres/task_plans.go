@@ -419,6 +419,9 @@ WHERE task_id=$1 AND event_type='task.plan' AND payload #>> '{plan,task_revision
 	if err := validateCloudDSHTaskPlanRebaseAgainstPrevious(commit.Plan, previousPlan); err != nil {
 		return task.Event{}, false, domain.NewError(domain.CodeInvalidState, "task plan requirement rebase does not match the persisted prior revision")
 	}
+	if err := validateCloudDSHTaskPlanStageContinuationInTx(ctx, tx, current, commit.Plan); err != nil {
+		return task.Event{}, false, err
+	}
 	return task.Event{}, false, nil
 }
 
@@ -878,14 +881,28 @@ func (s *Store) CheckCloudDSHTaskPlanStepReadiness(ctx context.Context, current 
 func taskPlanStepDependenciesReadyInTx(ctx context.Context, tx pgx.Tx, fence taskPlanStepBindingFence,
 	planStepID string) (bool, string, error) {
 	for _, dependencyID := range planStepDependencies(fence.plan, planStepID) {
-		if fence.dagContractVersion == 1 {
-			ready, reason, err := taskPlanCompletedNodeReadyInTx(ctx, tx, fence, dependencyID)
+		depFence := fence
+		if !planHasStep(fence.plan, dependencyID) {
+			if !planHasCarriedStep(fence.plan, dependencyID) {
+				return false, planStepReadinessStepMissing, nil
+			}
+			originFence, found, err := resolveCarriedPlanStepOriginInTx(ctx, tx, fence, dependencyID)
+			if err != nil {
+				return false, "", err
+			}
+			if !found {
+				return false, planStepReadinessStepMissing, nil
+			}
+			depFence = originFence
+		}
+		if depFence.dagContractVersion == 1 {
+			ready, reason, err := taskPlanCompletedNodeReadyInTx(ctx, tx, depFence, dependencyID)
 			if err != nil || !ready {
 				return ready, reason, err
 			}
 			continue
 		}
-		bindings, err := loadTaskPlanStepBindings(ctx, tx, fence, dependencyID)
+		bindings, err := loadTaskPlanStepBindings(ctx, tx, depFence, dependencyID)
 		if err != nil {
 			return false, "", err
 		}
@@ -893,10 +910,10 @@ func taskPlanStepDependenciesReadyInTx(ctx context.Context, tx pgx.Tx, fence tas
 			return false, planStepReadinessMissingBinding, nil
 		}
 		for _, binding := range bindings {
-			if binding.authorizationVersion != fence.authorizationVersion {
+			if binding.authorizationVersion != depFence.authorizationVersion {
 				return false, planStepReadinessAuthorization, nil
 			}
-			reason, err := taskPlanStepExecutionSettlementReason(ctx, tx, fence, binding)
+			reason, err := taskPlanStepExecutionSettlementReason(ctx, tx, depFence, binding)
 			if err != nil {
 				return false, "", err
 			}
@@ -906,6 +923,134 @@ func taskPlanStepDependenciesReadyInTx(ctx context.Context, tx pgx.Tx, fence tas
 		}
 	}
 	return true, "", nil
+}
+
+func planHasCarriedStep(plan task.Plan, stepID string) bool {
+	for _, id := range plan.CarriedStepIDs {
+		if id == stepID {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveCarriedPlanStepOriginInTx walks ContinuesPlanRevision backward within
+// the same Task revision to locate the originating stage revision that defines
+// carriedStepID as an executable step.
+func resolveCarriedPlanStepOriginInTx(ctx context.Context, tx pgx.Tx, fence taskPlanStepBindingFence,
+	carriedStepID string) (taskPlanStepBindingFence, bool, error) {
+	visited := make(map[int64]struct{}, task.MaxPlanStages)
+	cursor := fence.plan
+	cursorRevision := fence.planRevision
+	for depth := 0; depth < task.MaxPlanStages; depth++ {
+		if cursor.ContinuesPlanRevision < 1 || cursor.ContinuesPlanRevision >= cursorRevision {
+			return taskPlanStepBindingFence{}, false, nil
+		}
+		nextRevision := cursor.ContinuesPlanRevision
+		if _, seen := visited[nextRevision]; seen {
+			return taskPlanStepBindingFence{}, false, nil
+		}
+		visited[nextRevision] = struct{}{}
+		priorPlan, priorStepSeq, err := loadCloudDSHTaskPlanAtRevisionInTx(ctx, tx, fence.taskID, fence.ownerID,
+			fence.taskRevision, nextRevision, fence.agentSessionID, fence.authorizationVersion)
+		if err != nil {
+			if domain.CodeOf(err) == domain.CodeNotFound {
+				return taskPlanStepBindingFence{}, false, nil
+			}
+			return taskPlanStepBindingFence{}, false, err
+		}
+		if planHasStep(priorPlan, carriedStepID) {
+			origin := fence
+			origin.planRevision = priorPlan.Revision
+			origin.plan = priorPlan
+			origin.planStepID = carriedStepID
+			origin.planTaskStepSequence = priorStepSeq
+			return origin, true, nil
+		}
+		if !planHasCarriedStep(priorPlan, carriedStepID) {
+			return taskPlanStepBindingFence{}, false, nil
+		}
+		cursor = priorPlan
+		cursorRevision = priorPlan.Revision
+	}
+	return taskPlanStepBindingFence{}, false, nil
+}
+
+func validateCloudDSHTaskPlanStageContinuationInTx(ctx context.Context, tx pgx.Tx, current task.Task, plan task.Plan) error {
+	if plan.ContinuesPlanRevision == 0 {
+		return nil
+	}
+	if plan.StageIndex < 2 || plan.ContinuesPlanRevision >= plan.Revision {
+		return domain.InvalidArgument("task_plan.stage", "continued task plan stage metadata is invalid")
+	}
+	priorPlan, _, err := loadCloudDSHTaskPlanAtRevisionInTx(ctx, tx, current.ID, current.OwnerID,
+		plan.TaskRevision, plan.ContinuesPlanRevision, current.AgentSessionID, current.Authorization.Version)
+	if err != nil {
+		if domain.CodeOf(err) == domain.CodeNotFound {
+			return domain.NewError(domain.CodeConflict, "continued task plan revision not found")
+		}
+		return err
+	}
+	if priorPlan.StageIndex > 0 && plan.StageIndex <= priorPlan.StageIndex {
+		return domain.InvalidArgument("task_plan.stage", "continued task plan stage index must advance past prior stage")
+	}
+	var dagVersion int16
+	if err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT version FROM task_plan_dag_contracts
+WHERE task_id=$1 AND owner_id=$2),0)`, current.ID, current.OwnerID).Scan(&dagVersion); err != nil {
+		return fmt.Errorf("read task plan DAG contract for stage continuation: %w", err)
+	}
+	if dagVersion != 0 && dagVersion != 1 {
+		return domain.NewError(domain.CodeUnsupported, "task plan DAG contract version is unsupported")
+	}
+	baseFence := taskPlanStepBindingFence{
+		ownerID: current.OwnerID, taskID: current.ID, taskRevision: plan.TaskRevision,
+		planRevision: plan.Revision, authorizationVersion: current.Authorization.Version,
+		agentSessionID: current.AgentSessionID, agentInstanceID: current.AgentInstanceID,
+		agentGeneration: current.AgentGeneration, leaseOwner: current.Lease.Owner,
+		leaseVersion: current.Lease.Version, dagContractVersion: dagVersion, plan: plan,
+	}
+	for _, carriedID := range plan.CarriedStepIDs {
+		if !planHasStep(priorPlan, carriedID) && !planHasCarriedStep(priorPlan, carriedID) {
+			return domain.InvalidArgument("task_plan.carried_step_ids", "carried step ID does not exist in continued stage")
+		}
+		originFence, found, err := resolveCarriedPlanStepOriginInTx(ctx, tx, baseFence, carriedID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return domain.NewError(domain.CodeConflict, "carried step origin stage is unavailable")
+		}
+		if dagVersion == 1 {
+			ready, reason, err := taskPlanCompletedNodeReadyInTx(ctx, tx, originFence, carriedID)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				return taskPlanStepBindingConflict(reason)
+			}
+		} else {
+			bindings, err := loadTaskPlanStepBindings(ctx, tx, originFence, carriedID)
+			if err != nil {
+				return err
+			}
+			if len(bindings) == 0 {
+				return taskPlanStepBindingConflict(planStepReadinessMissingBinding)
+			}
+			for _, binding := range bindings {
+				if binding.authorizationVersion != originFence.authorizationVersion {
+					return taskPlanStepBindingConflict(planStepReadinessAuthorization)
+				}
+				reason, err := taskPlanStepExecutionSettlementReason(ctx, tx, originFence, binding)
+				if err != nil {
+					return err
+				}
+				if reason != "" {
+					return taskPlanStepBindingConflict(reason)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func validPlanStepIdentity(current task.Task, planRevision int64, planStepID string) bool {
@@ -1208,13 +1353,13 @@ func admitCloudDSHInternalFileEvidenceReadDispatchInTx(s *Store, ctx context.Con
 			continue
 		}
 		var binding taskPlanStepExecutionBinding
-		var planStepID string
-		err = tx.QueryRow(ctx, `SELECT plan_step_id,agent_session_id,call_id,tool_name,request_digest,authorization_version
+		var planStepID, attemptID string
+		err = tx.QueryRow(ctx, `SELECT plan_step_id,agent_session_id,call_id,tool_name,request_digest,authorization_version,COALESCE(attempt_id,'')
 FROM task_plan_step_execution_bindings
 WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND plan_revision=$4
  AND execution_kind=$5 AND execution_id=$6`, current.OwnerID, current.ID, *current.CurrentRevision, plan.Revision,
 			planStepExecutionOperation, sourceOperation.ID).Scan(&planStepID, &binding.agentSessionID, &binding.callID,
-			&binding.toolName, &binding.requestDigest, &binding.authorizationVersion)
+			&binding.toolName, &binding.requestDigest, &binding.authorizationVersion, &attemptID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return taskPlanStepBindingConflict(planStepReadinessEvidenceMissing)
 		}
@@ -1223,7 +1368,7 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND plan_revision=$4
 		}
 		binding.kind = planStepExecutionOperation
 		binding.executionID = sourceOperation.ID
-		if binding.agentSessionID != current.AgentSessionID || binding.callID != source.CallID ||
+		if binding.agentSessionID == "" || binding.callID != source.CallID ||
 			binding.toolName != "file_write" || binding.authorizationVersion != current.Authorization.Version ||
 			!bytes.Equal(binding.requestDigest, source.RequestHash) {
 			return taskPlanStepBindingConflict(planStepReadinessEvidenceMissing)
@@ -1236,6 +1381,11 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND plan_revision=$4
 		if blocked != "" {
 			return taskPlanStepBindingConflict(blocked)
 		}
+		if binding.agentSessionID != current.AgentSessionID {
+			if err := requireTaskPlanChildFileEvidenceActorInTx(ctx, tx, fence, planStepID, attemptID, binding); err != nil {
+				return err
+			}
+		}
 		if err := verifyTaskPlanStepExecutionSource(ctx, tx, fence, &binding); err != nil {
 			return err
 		}
@@ -1246,6 +1396,59 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND plan_revision=$4
 		if settlement != "" {
 			return taskPlanStepBindingConflict(settlement)
 		}
+	}
+	return nil
+}
+
+// requireTaskPlanChildFileEvidenceActorInTx verifies that a file_write source
+// bound to a non-root session belongs to an authorized delegated child session
+// of the current Task revision, plan step and active/completed Attempt.
+func requireTaskPlanChildFileEvidenceActorInTx(ctx context.Context, tx pgx.Tx, fence taskPlanStepBindingFence,
+	planStepID, attemptID string, binding taskPlanStepExecutionBinding) error {
+	if binding.agentSessionID == "" || binding.agentSessionID == fence.agentSessionID ||
+		(fence.dagContractVersion == 1 && attemptID == "") {
+		return taskPlanStepBindingConflict(planStepReadinessEvidenceMissing)
+	}
+	var allowed bool
+	if fence.dagContractVersion == 1 {
+		err := tx.QueryRow(ctx, `SELECT EXISTS (
+SELECT 1 FROM task_agent_sessions child
+JOIN task_steps child_step ON child_step.task_id=child.task_id AND child_step.id=child.step_id
+JOIN task_plan_step_execution_bindings delegated ON delegated.owner_id=child.owner_id AND delegated.task_id=child.task_id
+ AND delegated.execution_kind='child_session' AND delegated.execution_id=child.session_id
+JOIN task_plan_node_attempts attempt ON attempt.attempt_id=delegated.attempt_id
+WHERE child.task_id=$1 AND child.owner_id=$2 AND child.session_id=$3 AND child.parent_session_id=$4
+ AND child.task_revision=$5 AND child.cancel_requested_at IS NULL AND child.allowed_tools ? 'file_write'
+ AND child_step.status IN ('running','succeeded')
+ AND delegated.agent_session_id=$4 AND delegated.task_revision=$5 AND delegated.plan_revision=$6
+ AND delegated.plan_step_id=$7 AND delegated.authorization_version=$8 AND delegated.attempt_id=$9
+ AND attempt.owner_id=$2 AND attempt.task_id=$1 AND attempt.task_revision=$5 AND attempt.plan_revision=$6
+ AND attempt.plan_step_id=$7 AND attempt.agent_session_id=$4 AND attempt.authorization_version=$8
+ AND attempt.state IN ('prepared','running','succeeded'))`,
+			fence.taskID, fence.ownerID, binding.agentSessionID, fence.agentSessionID, fence.taskRevision,
+			fence.planRevision, planStepID, fence.authorizationVersion, attemptID).Scan(&allowed)
+		if err != nil {
+			return fmt.Errorf("verify child file evidence actor: %w", err)
+		}
+	} else {
+		err := tx.QueryRow(ctx, `SELECT EXISTS (
+SELECT 1 FROM task_agent_sessions child
+JOIN task_steps child_step ON child_step.task_id=child.task_id AND child_step.id=child.step_id
+JOIN task_plan_step_execution_bindings delegated ON delegated.owner_id=child.owner_id AND delegated.task_id=child.task_id
+ AND delegated.execution_kind='child_session' AND delegated.execution_id=child.session_id
+WHERE child.task_id=$1 AND child.owner_id=$2 AND child.session_id=$3 AND child.parent_session_id=$4
+ AND child.task_revision=$5 AND child.cancel_requested_at IS NULL AND child.allowed_tools ? 'file_write'
+ AND child_step.status IN ('running','succeeded')
+ AND delegated.agent_session_id=$4 AND delegated.task_revision=$5 AND delegated.plan_revision=$6
+ AND delegated.plan_step_id=$7 AND delegated.authorization_version=$8)`,
+			fence.taskID, fence.ownerID, binding.agentSessionID, fence.agentSessionID, fence.taskRevision,
+			fence.planRevision, planStepID, fence.authorizationVersion).Scan(&allowed)
+		if err != nil {
+			return fmt.Errorf("verify legacy child file evidence actor: %w", err)
+		}
+	}
+	if !allowed {
+		return taskPlanStepBindingConflict(planStepReadinessEvidenceMissing)
 	}
 	return nil
 }
@@ -1458,6 +1661,53 @@ FROM task_steps WHERE task_id=$1 AND id=$2`, taskID, event.StepID).Scan(&sequenc
 	if sequence != event.Sequence || stepAgentSessionID != event.Detail.AgentSessionID || stepTaskRevision != taskRevision ||
 		stepCallID != event.Detail.CallID || stepToolName != event.Detail.Tool || len(stepRequestDigest) != 32 {
 		return task.Plan{}, 0, domain.NewError(domain.CodeInvalidState, "stored task plan event step identity changed")
+	}
+	return event.Plan, sequence, nil
+}
+
+func loadCloudDSHTaskPlanAtRevisionInTx(ctx context.Context, tx pgx.Tx, taskID, ownerID string,
+	taskRevision, planRevision int64, agentSessionID string, authorizationVersion int64) (task.Plan, int64, error) {
+	if planRevision < 1 {
+		return task.Plan{}, 0, domain.InvalidArgument("task_plan", "plan revision must be positive")
+	}
+	var payload []byte
+	err := tx.QueryRow(ctx, `SELECT payload FROM task_events WHERE task_id=$1 AND event_type='task.plan'
+ AND payload #>> '{plan,task_revision}'=$2 AND payload #>> '{plan,revision}'=$3
+ORDER BY sequence DESC LIMIT 1`, taskID, fmt.Sprint(taskRevision), fmt.Sprint(planRevision)).Scan(&payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return task.Plan{}, 0, domain.NewError(domain.CodeNotFound, "task plan revision not found")
+	}
+	if err != nil {
+		return task.Plan{}, 0, fmt.Errorf("read task plan at revision %d: %w", planRevision, err)
+	}
+	var event appTaskPlanEvent
+	if len(payload) > 64<<10 || json.Unmarshal(payload, &event) != nil || event.Plan.Validate() != nil ||
+		event.StepID == "" || event.Sequence < 1 || event.TaskRevision != taskRevision ||
+		event.Plan.TaskRevision != taskRevision || event.PlanRevision != planRevision || event.Plan.Revision != planRevision {
+		return task.Plan{}, 0, domain.NewError(domain.CodeInvalidState, "stored task plan revision is invalid")
+	}
+	commit := app.CloudDSHTaskPlanCommit{TaskID: taskID, OwnerID: ownerID, AgentSessionID: event.Detail.AgentSessionID,
+		AuthorizationVersion: event.Detail.AuthorizationVersion, CallID: event.Detail.CallID, Plan: event.Plan,
+		FingerprintSHA256: event.Detail.FingerprintSHA256}
+	if event.Detail.Tool != "morde_task_plan_update" || event.Detail.AgentSessionID != agentSessionID ||
+		event.Detail.AuthorizationVersion != authorizationVersion ||
+		app.ValidateCloudDSHTaskPlanEventForStep(payload, commit, event.StepID, event.Sequence) != nil {
+		return task.Plan{}, 0, domain.NewError(domain.CodeInvalidState, "stored task plan revision event identity is invalid")
+	}
+	var sequence, stepTaskRevision int64
+	var stepAgentSessionID, stepCallID, stepToolName string
+	var stepRequestDigest []byte
+	if err := tx.QueryRow(ctx, `SELECT sequence,COALESCE(agent_session_id,''),COALESCE(task_revision,-1),
+COALESCE(tool_call_key,''),COALESCE(tool_name,''),COALESCE(request_digest,''::bytea)
+FROM task_steps WHERE task_id=$1 AND id=$2`, taskID, event.StepID).Scan(&sequence, &stepAgentSessionID,
+		&stepTaskRevision, &stepCallID, &stepToolName, &stepRequestDigest); errors.Is(err, pgx.ErrNoRows) {
+		return task.Plan{}, 0, domain.NewError(domain.CodeInvalidState, "stored task plan revision step event is missing")
+	} else if err != nil {
+		return task.Plan{}, 0, fmt.Errorf("read task plan revision step sequence: %w", err)
+	}
+	if sequence != event.Sequence || stepAgentSessionID != event.Detail.AgentSessionID || stepTaskRevision != taskRevision ||
+		stepCallID != event.Detail.CallID || stepToolName != event.Detail.Tool || len(stepRequestDigest) != 32 {
+		return task.Plan{}, 0, domain.NewError(domain.CodeInvalidState, "stored task plan revision step identity changed")
 	}
 	return event.Plan, sequence, nil
 }

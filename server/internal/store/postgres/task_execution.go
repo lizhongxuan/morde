@@ -3371,6 +3371,8 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 		fence.CheckpointThroughSequence > 1<<53-1 || len(fence.CheckpointDigest) != 32) {
 		return task.Event{}, domain.InvalidArgument("agent_completion_fence", "Task Agent completion fence is invalid")
 	}
+	failedOutcomeWithFence := progress.Status == task.StatusFailed &&
+		progress.Event.Type == "task.result" && progress.AgentCompletionFence != nil
 	if fence := progress.FreshStartupFence; fence != nil {
 		var source struct {
 			Detail struct {
@@ -3418,8 +3420,8 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 	if strings.TrimSpace(progress.Event.Type) == "" {
 		return task.Event{}, domain.InvalidArgument("event.type", "task event type is required")
 	}
-	if len(progress.Artifacts) > 0 && (progress.Status != task.StatusCompleted || progress.Event.Type != "task.result") {
-		return task.Event{}, domain.InvalidArgument("artifacts", "task artifacts may only be committed with task completion")
+	if len(progress.Artifacts) > 0 && ((progress.Status != task.StatusCompleted && !failedOutcomeWithFence) || progress.Event.Type != "task.result") {
+		return task.Event{}, domain.InvalidArgument("artifacts", "task artifacts may only be committed with task completion or fenced failure outcome")
 	}
 	toolStepIndex := 0
 	if progress.ToolCall != nil {
@@ -3595,10 +3597,10 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 			return task.Event{}, err
 		}
 	}
-	if progress.PublishResultMessage && (progress.Status != task.StatusCompleted || progress.Event.Type != "task.result" ||
+	if progress.PublishResultMessage && ((progress.Status != task.StatusCompleted && !failedOutcomeWithFence) || progress.Event.Type != "task.result" ||
 		progress.AssistantMessage != nil || !domain.ValidStepID(progress.CurrentStep) || strings.TrimSpace(progress.Result) == "" ||
 		len(progress.Result) > app.MaxAssistantMessageBytes || !utf8.ValidString(progress.Result) || strings.ContainsRune(progress.Result, '\x00')) {
-		return task.Event{}, domain.InvalidArgument("assistant_message", "completed task result is invalid")
+		return task.Event{}, domain.InvalidArgument("assistant_message", "published task result is invalid")
 	}
 	if message := progress.AssistantMessage; message != nil {
 		if message.Role != conversation.RoleAssistant || message.TaskID != progress.TaskID || message.OwnerID == "" ||
@@ -4463,7 +4465,7 @@ WHERE s.task_id=$1 AND s.parent_session_id IS NOT NULL AND st.status IN ('queued
 				return domain.NewError(domain.CodeInvalidState, "task has unsettled child Agent Sessions")
 			}
 		}
-		if progress.Status == task.StatusCompleted {
+		if progress.Status == task.StatusCompleted || (failedOutcomeWithFence && len(progress.Artifacts) > 0) {
 			if err := validateCompletedTaskArtifacts(ctx, tx, current.OwnerID, progress.TaskID); err != nil {
 				return err
 			}
@@ -4700,7 +4702,10 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending')`, clarific
 				return err
 			}
 		}
-		if progress.Status == task.StatusFailed || progress.Status == task.StatusCancelled {
+		publishFailedOutcome := failedOutcomeWithFence && progress.PublishResultMessage && !conversationDeliveryBlocked && !internalTool &&
+			strings.TrimSpace(progress.Result) != "" && len(progress.Result) <= app.MaxAssistantMessageBytes &&
+			utf8.ValidString(progress.Result) && !strings.ContainsRune(progress.Result, '\x00')
+		if (progress.Status == task.StatusFailed && !publishFailedOutcome) || progress.Status == task.StatusCancelled {
 			if err := enqueueTaskTerminalDeliveryInTx(ctx, tx, progress.TaskID, sequence, progress.Event.Type); err != nil {
 				return err
 			}
@@ -4786,21 +4791,23 @@ AND lease_expires_at > clock_timestamp() RETURNING event_seq`,
 		reviewableResult := !conversationDeliveryBlocked && !internalTool && progress.Status == task.StatusCompleted && progress.Event.Type == "task.result" &&
 			strings.TrimSpace(progress.Result) != "" && len(progress.Result) <= app.MaxAssistantMessageBytes &&
 			utf8.ValidString(progress.Result) && !strings.ContainsRune(progress.Result, '\x00')
-		if reviewableResult {
+		if reviewableResult || publishFailedOutcome {
 			if current.ExecutionLocation != "server" && progress.PublishResultMessage {
-				return domain.NewError(domain.CodeInvalidState, "completed assistant result requires server execution")
+				return domain.NewError(domain.CodeInvalidState, "published assistant result requires server execution")
 			}
 			if _, err := tx.Exec(ctx, `UPDATE task_events SET task_revision=$3,result_content_sha256=sha256(convert_to($4::text,'UTF8'))
 WHERE task_id=$1 AND sequence=$2 AND event_type='task.result'`, progress.TaskID, sequence, currentRevision, progress.Result); err != nil {
-				return fmt.Errorf("record completed Task revision: %w", err)
+				return fmt.Errorf("record terminal Task result revision: %w", err)
 			}
-			if err := enqueueTaskValidationReviewInTx(ctx, tx, current.OwnerID, progress.TaskID, currentRevision, sequence, progress.Result); err != nil {
-				return err
+			if reviewableResult {
+				if err := enqueueTaskValidationReviewInTx(ctx, tx, current.OwnerID, progress.TaskID, currentRevision, sequence, progress.Result); err != nil {
+					return err
+				}
 			}
 		}
-		if progress.PublishResultMessage && progress.Status == task.StatusCompleted && !conversationDeliveryBlocked {
+		if progress.PublishResultMessage && (progress.Status == task.StatusCompleted || failedOutcomeWithFence) && !conversationDeliveryBlocked {
 			if current.ExecutionLocation != "server" {
-				return domain.NewError(domain.CodeInvalidState, "completed assistant result requires server execution")
+				return domain.NewError(domain.CodeInvalidState, "published assistant result requires server execution")
 			}
 			var taskRevision int64
 			var automaticallyRouted bool
@@ -4808,7 +4815,7 @@ WHERE task_id=$1 AND sequence=$2 AND event_type='task.result'`, progress.TaskID,
  SELECT 1 FROM conversation_messages m JOIN conversation_message_routes r ON r.message_id=m.id
  WHERE m.task_id=$1 AND m.role='user' AND r.state='routed'
 ) FROM tasks WHERE id=$1`, progress.TaskID).Scan(&taskRevision, &automaticallyRouted); err != nil {
-				return fmt.Errorf("read completed Task revision: %w", err)
+				return fmt.Errorf("read terminal Task revision: %w", err)
 			}
 			var continuationOperationID string
 			if err := tx.QueryRow(ctx, `SELECT operation_id FROM conversation_message_variants
@@ -4818,7 +4825,7 @@ ORDER BY variant_version DESC LIMIT 1`, progress.TaskID).Scan(&continuationOpera
 			}
 			continuingVariant := continuationOperationID != ""
 			queued := false
-			if automaticallyRouted && !continuingVariant {
+			if progress.Status == task.StatusCompleted && automaticallyRouted && !continuingVariant {
 				var err error
 				queued, err = s.queueConversationResultInTx(ctx, tx, progress.TaskID, taskRevision, sequence, progress.Result, maxConversationResultWindow)
 				if err != nil {
@@ -4953,7 +4960,7 @@ WHERE id=$3 AND task_id=$4 AND conversation_id=$5 AND owner_id=$6 AND actor_id=$
 WHERE task_id=$1 AND message_id=$4 AND status='completed'`, progress.TaskID, taskRevision, sequence, messageID); err != nil {
 					return fmt.Errorf("record completed assistant result evidence: %w", err)
 				}
-				if reviewableResult {
+				if reviewableResult || publishFailedOutcome {
 					publication, err := claimTaskOutcomePublicationSlotInTx(ctx, tx, current.OwnerID, current.ID,
 						taskRevision, taskOutcomePublicationFinal, "task_result_event", strconv.FormatInt(sequence, 10), messageID, messageContent)
 					if err != nil {
@@ -6347,4 +6354,159 @@ func equalOperationHash(a, b []byte) bool {
 	return mismatch == 0
 }
 
+// RefreshTaskWorkspaceCheckpoint advances a running, leased Task's
+// workspace_checkpoint_revision to the Workspace's latest committed revision
+// when an independent Task or ordinary Turn has overwritten the Workspace.
+// Delivery and settlement still require fresh verification against the
+// refreshed revision; old verification evidence from before the overwrite
+// remains invalid.
+func (s *Store) RefreshTaskWorkspaceCheckpoint(ctx context.Context, ownerID, taskID, leaseOwner string, leaseVersion int64) (int64, bool, error) {
+	if s == nil || s.pool == nil || ctx == nil || !domain.ValidUserID(ownerID) || !domain.ValidTaskID(taskID) ||
+		strings.TrimSpace(leaseOwner) == "" || leaseVersion < 1 {
+		return 0, false, domain.InvalidArgument("workspace_checkpoint", "Task Workspace checkpoint refresh parameters are invalid")
+	}
+	var currentRevision int64
+	var refreshed bool
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		projectWorkspaceFence, err := lockProjectTaskWorkspaceFence(ctx, tx, taskID, false)
+		if err != nil {
+			return err
+		}
+		var lockedOwner, status, lockedLeaseOwner string
+		var lockedLeaseVersion, taskRevision, desiredRevision int64
+		var leaseActive bool
+		var hostID, workspaceID, workspaceOwnerID, projectID pgtype.Text
+		var initiatorID string
+		var inputRevision, checkpointRevision pgtype.Int8
+		err = tx.QueryRow(ctx, `SELECT owner_id, initiator_id, project_id, host_id, status, lease_owner, lease_version,
+COALESCE(lease_expires_at > clock_timestamp(), false), workspace_id, workspace_owner_id,
+input_revision, workspace_checkpoint_revision, current_revision, desired_revision
+FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, taskID, ownerID).Scan(
+			&lockedOwner, &initiatorID, &projectID, &hostID, &status, &lockedLeaseOwner, &lockedLeaseVersion,
+			&leaseActive, &workspaceID, &workspaceOwnerID, &inputRevision, &checkpointRevision,
+			&taskRevision, &desiredRevision)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return missingTaskError()
+		}
+		if err != nil {
+			return fmt.Errorf("lock Task for Workspace checkpoint refresh: %w", err)
+		}
+		if err := verifyProjectTaskWorkspaceFence(ctx, tx, taskID, projectWorkspaceFence); err != nil {
+			return err
+		}
+		if status != string(task.StatusRunning) || lockedLeaseOwner != leaseOwner || lockedLeaseVersion != leaseVersion ||
+			!leaseActive || taskRevision != desiredRevision {
+			return taskLeaseConflict()
+		}
+		if !workspaceID.Valid || !inputRevision.Valid || !checkpointRevision.Valid ||
+			inputRevision.Int64 < 0 || checkpointRevision.Int64 < inputRevision.Int64 {
+			return domain.NewError(domain.CodeWorkspaceConflict, "Task Workspace checkpoint is unavailable")
+		}
+		row, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: taskID, OwnerID: lockedOwner})
+		if err != nil {
+			return storeError("read Task authorization before Workspace checkpoint refresh", "task", err)
+		}
+		authorized, err := requireCurrentTaskAuthorization(ctx, tx, row)
+		if err != nil {
+			return err
+		}
+		if !authorized {
+			return domain.NewError(domain.CodeUnauthenticated, "Task authorization changed before Workspace checkpoint refresh")
+		}
+		if projectID.Valid && !projectWorkspaceAuthorizationPermit(ctx, row) {
+			return domain.NewError(domain.CodeForbidden, "project Workspace authorization changed before checkpoint refresh")
+		}
+		var pendingPublish bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_workspace_publish_receipts
+WHERE task_id=$1 AND state='pending')`, taskID).Scan(&pendingPublish); err != nil {
+			return fmt.Errorf("check pending Workspace publish before checkpoint refresh: %w", err)
+		}
+		if pendingPublish {
+			return domain.NewError(domain.CodeWorkspaceBusy, "an unresolved Workspace publish prevents checkpoint refresh")
+		}
+		if err := ensureNoPendingTaskWorkspacePublishOperation(ctx, tx, taskID); err != nil {
+			return err
+		}
+		expectedWorkspaceOwner := initiatorID
+		if projectID.Valid {
+			if !workspaceOwnerID.Valid {
+				return domain.NewError(domain.CodeWorkspaceConflict, "project Workspace owner is unavailable")
+			}
+			expectedWorkspaceOwner = workspaceOwnerID.String
+		}
+		var workspaceOwner, workspaceState string
+		var workspaceRevision int64
+		var workspaceDeleted bool
+		err = tx.QueryRow(ctx, `SELECT owner_id, revision, state, deleted_at IS NOT NULL
+FROM workspaces WHERE id=$1 FOR SHARE`, workspaceID.String).Scan(&workspaceOwner, &workspaceRevision, &workspaceState, &workspaceDeleted)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.NewError(domain.CodeWorkspaceConflict, "Workspace is unavailable for checkpoint refresh")
+		}
+		if err != nil {
+			return fmt.Errorf("read Workspace for checkpoint refresh: %w", err)
+		}
+		if workspaceOwner != expectedWorkspaceOwner || workspaceState != string(workspace.StateReady) || workspaceDeleted {
+			return domain.NewError(domain.CodeWorkspaceConflict, "Workspace is unavailable for checkpoint refresh")
+		}
+		if workspaceRevision < checkpointRevision.Int64 || workspaceRevision < inputRevision.Int64 {
+			return domain.NewError(domain.CodeWorkspaceConflict, "Workspace revision moved behind Task checkpoint")
+		}
+		if workspaceRevision == checkpointRevision.Int64 {
+			currentRevision = workspaceRevision
+			refreshed = false
+			return nil
+		}
+		if hostID.Valid {
+			var bindingOwner, bindingState, syncState string
+			var desiredBindingRevision, appliedBindingRevision int64
+			err = tx.QueryRow(ctx, `SELECT owner_id, state, sync_state, desired_revision, applied_revision
+FROM workspace_bindings WHERE host_id=$1 AND workspace_id=$2 FOR SHARE`, hostID.String, workspaceID.String).Scan(
+				&bindingOwner, &bindingState, &syncState, &desiredBindingRevision, &appliedBindingRevision)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.NewError(domain.CodeWorkspaceConflict, "Host Workspace binding is unavailable for checkpoint refresh")
+			}
+			if err != nil {
+				return fmt.Errorf("read Host Workspace binding for checkpoint refresh: %w", err)
+			}
+			if bindingOwner != expectedWorkspaceOwner || bindingState != string(workspace.BindingActive) ||
+				syncState != string(workspace.BindingSyncHealthy) ||
+				desiredBindingRevision < workspaceRevision || appliedBindingRevision < workspaceRevision {
+				return domain.NewError(domain.CodeWorkspaceBusy, "Host Workspace binding has not applied the latest Workspace revision yet")
+			}
+		}
+		update, err := tx.Exec(ctx, `UPDATE tasks SET workspace_checkpoint_revision=$2, updated_at=clock_timestamp()
+WHERE id=$1 AND workspace_checkpoint_revision=$3`, taskID, workspaceRevision, checkpointRevision.Int64)
+		if err != nil {
+			return fmt.Errorf("advance Task Workspace checkpoint: %w", err)
+		}
+		if update.RowsAffected() != 1 {
+			return domain.NewError(domain.CodeConflict, "Task Workspace checkpoint changed before refresh")
+		}
+		sequence, err := incrementTaskEventSequence(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		payload, err := json.Marshal(map[string]int64{
+			"previous_revision": checkpointRevision.Int64,
+			"current_revision":  workspaceRevision,
+		})
+		if err != nil {
+			return fmt.Errorf("encode Workspace checkpoint refresh event: %w", err)
+		}
+		if err := insertTaskEvent(ctx, tx, task.Event{
+			TaskID: taskID, Sequence: sequence, Type: "task.workspace_checkpoint_refreshed", Payload: payload,
+		}); err != nil {
+			return err
+		}
+		currentRevision = workspaceRevision
+		refreshed = true
+		return nil
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return currentRevision, refreshed, nil
+}
+
 var _ app.TaskStore = (*Store)(nil)
+var _ app.TaskWorkspaceCheckpointRefresher = (*Store)(nil)

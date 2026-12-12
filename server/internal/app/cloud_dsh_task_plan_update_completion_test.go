@@ -88,6 +88,21 @@ func TestTaskPlanStepCompletionRechecksSuccessfulCheckpoint(t *testing.T) {
 	}
 }
 
+func TestTaskPlanStepCompletionRejectsChildSessionWithForbidden(t *testing.T) {
+	base, broker, current := newBriefPlanBroker(t)
+	store := &planNodeSettlementTestStore{cloudDSHBrokerTaskStore: base, ready: true}
+	broker.store = store
+	call := briefPlanCall(current, "child-complete-attempt", `{"plan_revision":1,"step_id":"work"}`)
+	call.Name = cloudDSHTaskPlanStepCompleteToolName
+	call.TaskFence.AgentSessionID = "as_child_01"
+	if _, err := broker.executeTaskPlanStepComplete(context.Background(), current, call, false, nil); domain.CodeOf(err) != domain.CodeForbidden {
+		t.Fatalf("child step completion error = %v; want forbidden", err)
+	}
+	if store.calls != 0 {
+		t.Fatalf("child step completion reached settlement store %d times; want 0", store.calls)
+	}
+}
+
 func (s *planNodeSettlementTestStore) ReadTaskPlanDAGContract(context.Context, task.Task) (int16, error) {
 	return 1, nil
 }

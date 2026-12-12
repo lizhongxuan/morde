@@ -380,8 +380,8 @@ expires_at=clock_timestamp()-interval '1 hour' WHERE id=$1`, gate.ID); err != ni
 			}(i)
 		}
 		wg.Wait()
-		if !((errs[0] == nil && domain.CodeOf(errs[1]) == domain.CodeConflict) ||
-			(errs[1] == nil && domain.CodeOf(errs[0]) == domain.CodeConflict)) {
+		if (errs[0] != nil || domain.CodeOf(errs[1]) != domain.CodeConflict) &&
+			(errs[1] != nil || domain.CodeOf(errs[0]) != domain.CodeConflict) {
 			t.Fatalf("two concurrent different answers = %v", errs)
 		}
 		resumed := f.claimResumed(t)
@@ -454,7 +454,7 @@ func TestConversationTurnGateHostGrantRevocationSerializesAndCannotBeReused(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer other.Rollback(ctx)
+	defer func() { _ = other.Rollback(ctx) }()
 	if _, err := other.Exec(ctx, `SET LOCAL lock_timeout='150ms'`); err != nil {
 		t.Fatal(err)
 	}

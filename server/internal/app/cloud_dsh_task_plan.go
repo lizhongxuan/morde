@@ -26,8 +26,12 @@ type cloudDSHTaskPlanInput struct {
 	RequirementManifest *task.PlanVerificationRequirementManifest `json:"requirement_manifest,omitempty"`
 	RequirementRebase   *cloudDSHTaskPlanRequirementRebaseInput   `json:"requirement_rebase,omitempty"`
 	// FixPlan is optional: when present it marks the task as a bug fix.
-	FixPlan       *task.FixPlan           `json:"fix_plan,omitempty"`
-	ProductChange *task.ProductChangePlan `json:"product_change,omitempty"`
+	FixPlan               *task.FixPlan           `json:"fix_plan,omitempty"`
+	ProductChange         *task.ProductChangePlan `json:"product_change,omitempty"`
+	StageIndex            int                     `json:"stage_index,omitempty"`
+	StageTotal            int                     `json:"stage_total,omitempty"`
+	ContinuesPlanRevision int64                   `json:"continues_plan_revision,omitempty"`
+	CarriedStepIDs        []string                `json:"carried_step_ids,omitempty"`
 }
 
 type cloudDSHTaskPlanRequirementRebaseInput struct {
@@ -168,6 +172,14 @@ func cloudDSHTaskPlanParameters() json.RawMessage {
 		},
 		"required":             []string{"entry_point", "entry_point_evidence", "state_observations", "reversible_assumption", "reversal_plan", "material_decision", "delivery_impact", "design_review_only"},
 		"additionalProperties": false,
+	}
+	properties["stage_index"] = map[string]any{"type": "integer", "minimum": 1, "maximum": task.MaxPlanStages}
+	properties["stage_total"] = map[string]any{"type": "integer", "minimum": 1, "maximum": task.MaxPlanStages}
+	properties["continues_plan_revision"] = map[string]any{"type": "integer", "minimum": 1}
+	properties["carried_step_ids"] = map[string]any{
+		"type":     "array",
+		"maxItems": task.MaxPlanSteps,
+		"items":    map[string]any{"type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$"},
 	}
 	encoded, err := json.Marshal(schema)
 	if err != nil {
@@ -385,11 +397,14 @@ func (b *CloudDSHToolBroker) executeTaskPlan(ctx context.Context, claimed task.T
 	}
 	current := details.Task
 	if current.CurrentRevision == nil || current.AgentSessionID == "" || current.Authorization.Version < 1 ||
-		call.TaskFence == nil || call.TaskFence.AgentSessionID != current.AgentSessionID ||
+		call.TaskFence == nil || call.TaskFence.AgentSessionID == "" ||
 		current.Authorization.Version != claimed.Authorization.Version ||
 		(claimed.AgentSessionID != "" && current.AgentSessionID != claimed.AgentSessionID) ||
 		!sameCloudDSHAuthorization(current.Authorization, claimed.Authorization) {
 		return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "task plan authorization or revision changed")
+	}
+	if call.TaskFence.AgentSessionID != current.AgentSessionID {
+		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "child agent session cannot mutate parent task plan")
 	}
 	if err := b.authorizeSkillTask(ctx, current); err != nil {
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "task authorization does not allow plan updates")
@@ -406,9 +421,15 @@ func (b *CloudDSHToolBroker) executeTaskPlan(ctx context.Context, claimed task.T
 		}
 		return AgentToolResult{}, domain.InvalidArgument("task_plan.product_change", "design_review_only cannot be disabled in a new plan revision for the same Task revision")
 	}
+	var carriedStepIDs []string
+	if len(input.CarriedStepIDs) > 0 {
+		carriedStepIDs = append([]string(nil), input.CarriedStepIDs...)
+	}
 	plan := task.Plan{TaskRevision: *current.CurrentRevision, Goal: input.Goal, Scope: input.Scope,
 		VerificationMethod: input.VerificationMethod, CostEstimateState: "unknown", Steps: input.Steps,
-		RequirementManifest: input.RequirementManifest, FixPlan: input.FixPlan, ProductChange: input.ProductChange}
+		RequirementManifest: input.RequirementManifest, FixPlan: input.FixPlan, ProductChange: input.ProductChange,
+		StageIndex: input.StageIndex, StageTotal: input.StageTotal,
+		ContinuesPlanRevision: input.ContinuesPlanRevision, CarriedStepIDs: carriedStepIDs}
 	if plan.RequirementManifest == nil && !cloudDSHTaskPlanHasLegacyRequirementSource(plan) {
 		plan.RequirementManifest = &task.PlanVerificationRequirementManifest{Version: 1, Obligations: []task.PlanVerificationObligation{}}
 	}
@@ -463,7 +484,9 @@ func (b *CloudDSHToolBroker) executeTaskPlan(ctx context.Context, claimed task.T
 			replay.Goal != input.Goal || replay.Scope != input.Scope || replay.VerificationMethod != input.VerificationMethod ||
 			!reflect.DeepEqual(replay.Steps, plan.Steps) || !reflect.DeepEqual(replay.RequirementManifest, plan.RequirementManifest) ||
 			!reflect.DeepEqual(replay.RequirementRebase, plan.RequirementRebase) || !reflect.DeepEqual(replay.FixPlan, input.FixPlan) ||
-			!reflect.DeepEqual(replay.ProductChange, plan.ProductChange) {
+			!reflect.DeepEqual(replay.ProductChange, plan.ProductChange) ||
+			replay.StageIndex != plan.StageIndex || replay.StageTotal != plan.StageTotal ||
+			replay.ContinuesPlanRevision != plan.ContinuesPlanRevision || !reflect.DeepEqual(replay.CarriedStepIDs, plan.CarriedStepIDs) {
 			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "checkpointed task plan does not match its original call")
 		}
 		plan = replay
@@ -512,7 +535,9 @@ func (b *CloudDSHToolBroker) executeTaskPlan(ctx context.Context, claimed task.T
 			stored.Scope != input.Scope || stored.VerificationMethod != input.VerificationMethod || !reflect.DeepEqual(stored.Steps, plan.Steps) ||
 			!reflect.DeepEqual(stored.RequirementManifest, plan.RequirementManifest) ||
 			!reflect.DeepEqual(stored.RequirementRebase, plan.RequirementRebase) || !reflect.DeepEqual(stored.FixPlan, input.FixPlan) ||
-			!reflect.DeepEqual(stored.ProductChange, plan.ProductChange)) {
+			!reflect.DeepEqual(stored.ProductChange, plan.ProductChange) ||
+			stored.StageIndex != plan.StageIndex || stored.StageTotal != plan.StageTotal ||
+			stored.ContinuesPlanRevision != plan.ContinuesPlanRevision || !reflect.DeepEqual(stored.CarriedStepIDs, plan.CarriedStepIDs)) {
 			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "stored task plan replay receipt is invalid")
 		}
 		if err == nil {
@@ -1018,6 +1043,10 @@ func validCloudDSHTaskPlanCommit(value CloudDSHTaskPlanCommit) bool {
 		utf8.ValidString(value.AgentSessionID) && value.AuthorizationVersion > 0 && value.CallID != "" && len(value.CallID) <= 256 &&
 		utf8.ValidString(value.CallID) && value.Plan.Validate() == nil && len(value.FingerprintSHA256) == 64 &&
 		value.FingerprintSHA256 == cloudDSHTaskPlanFingerprint(value)
+}
+
+func CloudDSHTaskPlanFingerprint(value CloudDSHTaskPlanCommit) string {
+	return cloudDSHTaskPlanFingerprint(value)
 }
 
 func ValidCloudDSHTaskPlanCommit(value CloudDSHTaskPlanCommit) bool {

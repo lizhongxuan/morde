@@ -288,18 +288,18 @@ func (h *api) streamTaskEventsMultiplex(service TaskService) gin.HandlerFunc {
 				return
 			}
 		}
-		advanceMultiplexedTaskCursors(pages, cursors)
 		flusher.Flush()
 		if updates == nil && multiplexedTasksAreTerminal(pages, cursors) {
 			return
 		}
 
-		poll := time.NewTicker(multiplexedTaskEventPollInterval)
 		keepalive := time.NewTicker(15 * time.Second)
-		defer poll.Stop()
 		defer keepalive.Stop()
+		var poll *time.Ticker
 		var pollEvents <-chan time.Time
 		if len(ids) > 0 && !multiplexedTasksAreTerminal(pages, cursors) {
+			poll = time.NewTicker(multiplexedTaskEventPollInterval)
+			defer poll.Stop()
 			pollEvents = poll.C
 		}
 		for {
@@ -344,7 +344,6 @@ func (h *api) streamTaskEventsMultiplex(service TaskService) gin.HandlerFunc {
 				if err := writeMultiplexedTaskEvents(c.Writer, pages, cursors); err != nil {
 					return
 				}
-				advanceMultiplexedTaskCursors(pages, cursors)
 				flusher.Flush()
 				if multiplexedTasksAreTerminal(pages, cursors) {
 					if updates == nil {
@@ -424,14 +423,6 @@ func writeMultiplexedTaskSnapshots(writer gin.ResponseWriter, pages map[string]a
 		}
 	}
 	return nil
-}
-
-func advanceMultiplexedTaskCursors(pages map[string]app.TaskEventPage, cursors map[string]int64) {
-	for id, page := range pages {
-		if len(page.Items) > 0 {
-			cursors[id] = page.Items[len(page.Items)-1].Sequence
-		}
-	}
 }
 
 func multiplexedTasksAreTerminal(pages map[string]app.TaskEventPage, cursors map[string]int64) bool {

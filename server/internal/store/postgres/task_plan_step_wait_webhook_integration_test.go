@@ -172,7 +172,7 @@ func TestTaskPlanStepWaitWebhookRegistrationAndRevocationSerialize(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer blocker.Rollback(ctx)
+	defer func() { _ = blocker.Rollback(ctx) }()
 	var blockerPID int
 	if err := blocker.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&blockerPID); err != nil {
 		t.Fatal(err)
@@ -252,7 +252,7 @@ WHERE receipt_id=$1 AND task_id=$2 AND wait_seq=$3)`, accepted.receipt.ReceiptID
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer revoke.Rollback(ctx)
+	defer func() { _ = revoke.Rollback(ctx) }()
 	if err := revoke.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&blockerPID); err != nil {
 		t.Fatal(err)
 	}

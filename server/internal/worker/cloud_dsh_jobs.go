@@ -23,7 +23,7 @@ const cloudDSHJobOutputMaxBytes = 32 << 10
 const cloudDSHChildResultMaxBytes = 24 << 10
 const cloudDSHConsultModeMarker = "morde_consult_readonly_v1"
 
-const cloudDSHChildResultContract = `For each delegated child, ask it to finish with one compact JSON object: {"version":1,"outcome":"complete|partial|failed|cancelled|unknown","conclusion":"...","artifacts":[{"id":"a...","label":"..."}],"verification_evidence":[{"id":"...","label":"..."}],"gaps":[],"truncated":false,"sources_complete":true}. Keep long content out of the result; cite artifact/evidence IDs only. Use partial plus explicit gaps when any required source or check is missing. The sources_complete field is the child's coverage claim, not proof that a reference exists or the conclusion is correct; the parent must verify references and business claims before relying on them. The server adds the authorized Task, revision, child, parent, Step, and checkpoint identity. Do not include progress or reasoning in this final object.`
+const cloudDSHChildResultContract = `For each delegated child, ask it to finish with one compact JSON object: {"version":1,"outcome":"complete|partial|failed|cancelled|unknown","conclusion":"...","artifacts":[{"id":"a...","label":"..."}],"verification_evidence":[{"id":"...","label":"..."}],"gaps":[],"truncated":false,"sources_complete":true}. Within authorized scope, diagnose failing checks, repair, and re-run required verification before returning; never mutate the task plan or send routine progress, and wake the parent only on completion, unrecoverable failure, or a needed decision. Keep long content out of the result; cite artifact/evidence IDs only. Use partial plus explicit gaps when any required source or check is missing. The sources_complete field is the child's coverage claim, not proof that a reference exists or the conclusion is correct; the parent must verify references and business claims before relying on them. The server adds the authorized Task, revision, child, parent, Step, and checkpoint identity. Do not include progress or reasoning in this final object.`
 
 type cloudDSHPlanChildResultRecorder interface {
 	NeedsVerifiedTaskPlanChildResult(context.Context, app.AgentInstanceFence, app.AgentChildSession) (bool, error)
@@ -107,7 +107,9 @@ func cloudDSHChildToolDefinitions(parent []app.AgentToolDefinition, names []stri
 	}
 	byName := make(map[string]app.AgentToolDefinition, len(parent))
 	for _, definition := range parent {
-		if definition.Name == cloudDSHDelegateToolName || cloudDSHJobTool(definition.Name) || definition.Name == "ask_user" {
+		if definition.Name == cloudDSHDelegateToolName || definition.Name == cloudDSHConsultModeMarker || cloudDSHJobTool(definition.Name) ||
+			definition.Name == cloudDSHResultEvidenceToolName || definition.Name == "ask_user" ||
+			definition.Name == app.CloudDSHPlanVerificationToolName || cloudDSHPlanMutationTool(definition.Name) {
 			continue
 		}
 		byName[definition.Name] = definition

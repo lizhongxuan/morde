@@ -379,6 +379,105 @@ func (b *CloudDSHToolBroker) SetHistorySearchCursorSigning(serviceInstanceID str
 	return nil
 }
 
+type CloudDSHTaskOutcomeKind string
+
+const (
+	CloudDSHTaskOutcomeCompleted CloudDSHTaskOutcomeKind = "completed"
+	CloudDSHTaskOutcomePartial   CloudDSHTaskOutcomeKind = "partial"
+	CloudDSHTaskOutcomeFailed    CloudDSHTaskOutcomeKind = "failed"
+)
+
+const (
+	CloudDSHTerminalOutcomeSchema       = "morde.task_terminal_outcome.v1"
+	cloudDSHTerminalFailureReasonMaxLen = 1024
+)
+
+type CloudDSHTerminalOutcomeReport struct {
+	Schema           string                  `json:"schema"`
+	Outcome          CloudDSHTaskOutcomeKind `json:"outcome"`
+	FailureReason    string                  `json:"failure_reason"`
+	Summary          string                  `json:"summary"`
+	CompletedStepIDs []string                `json:"completed_step_ids,omitempty"`
+	BlockedStepIDs   []string                `json:"blocked_step_ids,omitempty"`
+	ArtifactIDs      []string                `json:"artifact_ids,omitempty"`
+}
+
+func ParseCloudDSHTerminalOutcomeReport(raw string) (CloudDSHTerminalOutcomeReport, bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return CloudDSHTerminalOutcomeReport{}, false, nil
+	}
+	var envelope struct {
+		Schema string `json:"schema"`
+	}
+	if json.Unmarshal([]byte(trimmed), &envelope) != nil || envelope.Schema != CloudDSHTerminalOutcomeSchema {
+		return CloudDSHTerminalOutcomeReport{}, false, nil
+	}
+	var report CloudDSHTerminalOutcomeReport
+	if err := decodeStrictRuntimeResult([]byte(trimmed), &report); err != nil {
+		return CloudDSHTerminalOutcomeReport{}, true, domain.InvalidArgument("dsh_completion.terminal_outcome", "terminal outcome report JSON is invalid")
+	}
+	if report.Outcome != CloudDSHTaskOutcomeFailed && report.Outcome != CloudDSHTaskOutcomePartial {
+		return CloudDSHTerminalOutcomeReport{}, true, domain.InvalidArgument("dsh_completion.outcome", "terminal outcome report must specify failed or partial")
+	}
+	report.FailureReason = strings.TrimSpace(report.FailureReason)
+	if report.FailureReason == "" || len(report.FailureReason) > cloudDSHTerminalFailureReasonMaxLen || !validUTF8(report.FailureReason) {
+		return CloudDSHTerminalOutcomeReport{}, true, domain.InvalidArgument("dsh_completion.failure_reason", "terminal outcome report requires a valid failure_reason")
+	}
+	report.Summary = strings.TrimSpace(report.Summary)
+	if report.Summary == "" || len(report.Summary) > agentUserVisibleResultBytes || !validUTF8(report.Summary) {
+		return CloudDSHTerminalOutcomeReport{}, true, domain.InvalidArgument("dsh_completion.summary", "terminal outcome report requires a valid summary")
+	}
+	completed, err := normalizeCloudDSHTerminalOutcomeIDs(report.CompletedStepIDs, false)
+	if err != nil {
+		return CloudDSHTerminalOutcomeReport{}, true, err
+	}
+	blocked, err := normalizeCloudDSHTerminalOutcomeIDs(report.BlockedStepIDs, false)
+	if err != nil {
+		return CloudDSHTerminalOutcomeReport{}, true, err
+	}
+	completedSet := make(map[string]struct{}, len(completed))
+	for _, id := range completed {
+		completedSet[id] = struct{}{}
+	}
+	for _, id := range blocked {
+		if _, overlap := completedSet[id]; overlap {
+			return CloudDSHTerminalOutcomeReport{}, true, domain.InvalidArgument("dsh_completion.blocked_step_ids", "step cannot be both completed and blocked")
+		}
+	}
+	artifacts, err := normalizeCloudDSHTerminalOutcomeIDs(report.ArtifactIDs, true)
+	if err != nil {
+		return CloudDSHTerminalOutcomeReport{}, true, err
+	}
+	report.CompletedStepIDs = completed
+	report.BlockedStepIDs = blocked
+	report.ArtifactIDs = artifacts
+	return report, true, nil
+}
+
+func normalizeCloudDSHTerminalOutcomeIDs(values []string, artifactIDs bool) ([]string, error) {
+	if len(values) > 64 {
+		return nil, domain.InvalidArgument("dsh_completion", "terminal outcome list exceeds limit")
+	}
+	normalized := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		value := strings.TrimSpace(raw)
+		if value == "" || len(value) > 128 || !validUTF8(value) {
+			return nil, domain.InvalidArgument("dsh_completion", "terminal outcome identifier is invalid")
+		}
+		if artifactIDs && !domain.ValidArtifactID(value) {
+			return nil, domain.InvalidArgument("dsh_completion.artifact_ids", "terminal outcome artifact_id is invalid")
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		normalized = append(normalized, value)
+	}
+	return normalized, nil
+}
+
 type CloudDSHTaskCompletion struct {
 	AgentInstanceID           string
 	AgentGeneration           int64
@@ -391,6 +490,10 @@ type CloudDSHTaskCompletion struct {
 	ValidationClaims          []TaskResultClaim
 	StreamMessageID           string
 	StreamTurnID              string
+	OutcomeKind               CloudDSHTaskOutcomeKind
+	FailureReason             string
+	CompletedStepIDs          []string
+	BlockedStepIDs            []string
 }
 
 func NewCloudDSHToolBroker(store CloudDSHToolBrokerStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider, mcpClient MCPConnectorToolClient, hubs ...*HubService) (*CloudDSHToolBroker, error) {
@@ -1422,6 +1525,57 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		completion.StreamMessageID != "" && (!domain.ValidMessageID(completion.StreamMessageID) || !domain.ValidStepID(completion.StreamTurnID)) {
 		return domain.InvalidArgument("dsh_completion", "cloud dsh completion evidence is invalid")
 	}
+	switch completion.OutcomeKind {
+	case "", CloudDSHTaskOutcomeCompleted:
+		if strings.TrimSpace(completion.FailureReason) != "" || len(completion.BlockedStepIDs) > 0 {
+			return domain.InvalidArgument("dsh_completion", "failed or partial task outcome cannot be committed as completed")
+		}
+		report, isReport, reportErr := ParseCloudDSHTerminalOutcomeReport(completion.Result)
+		if reportErr != nil {
+			return reportErr
+		}
+		if isReport {
+			if completion.OutcomeKind == CloudDSHTaskOutcomeCompleted {
+				return domain.InvalidArgument("dsh_completion", "failed or partial terminal outcome report cannot be committed as completed")
+			}
+			completion.OutcomeKind = report.Outcome
+			completion.FailureReason = report.FailureReason
+			completion.Result = report.Summary
+			completion.CompletedStepIDs = report.CompletedStepIDs
+			completion.BlockedStepIDs = report.BlockedStepIDs
+			completion.StreamMessageID, completion.StreamTurnID = "", ""
+		}
+	case CloudDSHTaskOutcomePartial, CloudDSHTaskOutcomeFailed:
+		completion.FailureReason = strings.TrimSpace(completion.FailureReason)
+		if completion.FailureReason == "" || len(completion.FailureReason) > cloudDSHTerminalFailureReasonMaxLen || !validUTF8(completion.FailureReason) {
+			return domain.InvalidArgument("dsh_completion.failure_reason", "failed or partial task outcome requires a valid failure_reason")
+		}
+		if strings.TrimSpace(completion.Result) == "" || !validUTF8(completion.Result) {
+			return domain.InvalidArgument("dsh_completion.result", "failed or partial task outcome requires a user-visible summary")
+		}
+		completedIDs, err := normalizeCloudDSHTerminalOutcomeIDs(completion.CompletedStepIDs, false)
+		if err != nil {
+			return err
+		}
+		blockedIDs, err := normalizeCloudDSHTerminalOutcomeIDs(completion.BlockedStepIDs, false)
+		if err != nil {
+			return err
+		}
+		completedSet := make(map[string]struct{}, len(completedIDs))
+		for _, id := range completedIDs {
+			completedSet[id] = struct{}{}
+		}
+		for _, id := range blockedIDs {
+			if _, overlap := completedSet[id]; overlap {
+				return domain.InvalidArgument("dsh_completion.blocked_step_ids", "step cannot be both completed and blocked")
+			}
+		}
+		completion.CompletedStepIDs = completedIDs
+		completion.BlockedStepIDs = blockedIDs
+		completion.ValidationClaims = nil
+	default:
+		return domain.InvalidArgument("dsh_completion.outcome_kind", "cloud dsh completion outcome_kind is invalid")
+	}
 	if len(completion.ValidationClaims) > 0 && ValidateTaskResultClaims(completion.Result, completion.ValidationClaims) != nil {
 		completion.ValidationClaims = nil
 	}
@@ -1516,6 +1670,9 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		useCloudDSHStreamResultStep(&step, details, completion)
 		return b.pauseCompletion(ctx, current, step, "output_verification_pending",
 			"The completion belongs to an older DSH checkpoint. Resume from the current checkpoint before delivering a result.")
+	}
+	if completion.OutcomeKind == CloudDSHTaskOutcomePartial || completion.OutcomeKind == CloudDSHTaskOutcomeFailed {
+		return b.completeFailureOrPartialOutcome(ctx, details, completion, completionFence)
 	}
 	fileIntent := current.FileDeliveryIntent
 	if current.HostID == "" {
@@ -1888,6 +2045,117 @@ func (b *CloudDSHToolBroker) completeWithRecordCapture(ctx context.Context, curr
 	}
 	b.captureCompletedTurn(ctx, current, result)
 	return nil
+}
+
+func (b *CloudDSHToolBroker) completeFailureOrPartialOutcome(ctx context.Context, details TaskDetails,
+	completion CloudDSHTaskCompletion, completionFence *TaskAgentCompletionFence) error {
+	current := details.Task
+	if completion.OutcomeKind != CloudDSHTaskOutcomePartial && completion.OutcomeKind != CloudDSHTaskOutcomeFailed {
+		return domain.InvalidArgument("dsh_completion.outcome_kind", "terminal failure outcome kind is invalid")
+	}
+	failureReason := strings.TrimSpace(completion.FailureReason)
+	if failureReason == "" || !validUTF8(failureReason) {
+		return domain.InvalidArgument("dsh_completion.failure_reason", "terminal failure outcome requires a failure reason")
+	}
+	if len(completion.Result) > agentUserVisibleResultBytes || strings.TrimSpace(completion.Result) == "" || !validUTF8(completion.Result) {
+		return domain.InvalidArgument("dsh_completion.result", "terminal failure outcome summary is invalid")
+	}
+	var artifacts []task.Artifact
+	preservedArtifactIDs := make([]string, 0)
+	seenArtifactIDs := make(map[string]struct{})
+	addArtifactID := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, exists := seenArtifactIDs[id]; exists {
+			return
+		}
+		seenArtifactIDs[id] = struct{}{}
+		preservedArtifactIDs = append(preservedArtifactIDs, id)
+	}
+	for _, existing := range details.Artifacts {
+		addArtifactID(existing.ID)
+	}
+	stepTitle := "Publish failed task outcome"
+	if completion.OutcomeKind == CloudDSHTaskOutcomePartial {
+		stepTitle = "Publish partial task outcome"
+	}
+	step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "result", task.StepFailed,
+		stepTitle, safeStepSummary(failureReason, "Task stopped before completing all steps."))
+	if err != nil {
+		return err
+	}
+	artifactsVerificationSkipped := false
+	if current.HostID == "" {
+		if cloudDSHHasHostToolHistory(completion.Inputs) {
+			return domain.NewError(domain.CodeInvalidState, "hostless dsh task contains computer tool history")
+		}
+		verifiedArtifacts, _, changedPaths, verifyErr := b.verifyHostlessWorkspaceToolHistory(ctx, current, completion.Inputs)
+		if verifyErr != nil {
+			artifactsVerificationSkipped = true
+		} else if len(minimalDiffOutOfScopeFiles(details.Plan, changedPaths)) == 0 && len(verifiedArtifacts) > 0 {
+			prepared, prepErr := prepareCloudDSHVerifiedArtifacts(details, step, verifiedArtifacts)
+			if prepErr != nil {
+				return prepErr
+			}
+			artifacts = prepared
+			for _, artifact := range artifacts {
+				addArtifactID(artifact.ID)
+			}
+		} else if len(minimalDiffOutOfScopeFiles(details.Plan, changedPaths)) > 0 {
+			artifactsVerificationSkipped = true
+		}
+	}
+	preservedStepIDs := make([]string, 0)
+	seenStepIDs := make(map[string]struct{})
+	for _, existing := range details.Steps {
+		if existing.Status == task.StepSucceeded && existing.ID != "" {
+			if _, exists := seenStepIDs[existing.ID]; !exists {
+				seenStepIDs[existing.ID] = struct{}{}
+				preservedStepIDs = append(preservedStepIDs, existing.ID)
+			}
+		}
+	}
+	completedStepIDs := completion.CompletedStepIDs
+	if completedStepIDs == nil {
+		completedStepIDs = make([]string, 0)
+	}
+	blockedStepIDs := completion.BlockedStepIDs
+	if blockedStepIDs == nil {
+		blockedStepIDs = make([]string, 0)
+	}
+	detail := map[string]any{
+		"source":                 "cloud_dsh",
+		"outcome_kind":           string(completion.OutcomeKind),
+		"failure_reason":         failureReason,
+		"completed_step_ids":     completedStepIDs,
+		"blocked_step_ids":       blockedStepIDs,
+		"preserved_step_ids":     preservedStepIDs,
+		"preserved_artifact_ids": preservedArtifactIDs,
+	}
+	if artifactsVerificationSkipped {
+		detail["artifacts_verification_skipped"] = true
+	}
+	usage := taskUsageForCommit(current.Usage)
+	payload, err := agentStepEvent(step, usage, detail)
+	if err != nil {
+		return err
+	}
+	_, err = b.store.CommitTaskProgress(ctx, TaskProgress{
+		TaskID:               current.ID,
+		LeaseOwner:           current.Lease.Owner,
+		LeaseVersion:         current.Lease.Version,
+		Status:               task.StatusFailed,
+		CurrentStep:          step.ID,
+		Result:               completion.Result,
+		Usage:                usage,
+		PublishResultMessage: true,
+		Steps:                []task.Step{step},
+		Artifacts:            artifacts,
+		AgentCompletionFence: completionFence,
+		Event:                task.Event{TaskID: current.ID, Type: "task.result", Payload: payload},
+	})
+	return err
 }
 
 func (b *CloudDSHToolBroker) captureCompletedTurn(ctx context.Context, current task.Task, result string) {

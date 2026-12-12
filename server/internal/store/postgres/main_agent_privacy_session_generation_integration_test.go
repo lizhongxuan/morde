@@ -74,7 +74,7 @@ func TestMainAgentPrivacyRevocationRotatesOnlyAffectedSessionGeneration(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer barrier.Rollback(ctx)
+	defer func() { _ = barrier.Rollback(ctx) }()
 	if _, err := barrier.Exec(ctx, `LOCK TABLE conversation_main_agent_checkpoint_heads IN SHARE MODE`); err != nil {
 		t.Fatal(err)
 	}

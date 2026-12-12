@@ -903,6 +903,10 @@ func conversationRouteActionLabel(decision app.ConversationRouteDecision) string
 		action = "update"
 	case app.ConversationRouteStatus:
 		action = "status"
+	case app.ConversationRoutePause:
+		action = "pause"
+	case app.ConversationRouteResume:
+		action = "resume"
 	case app.ConversationRouteStop:
 		action = "stop"
 	case app.ConversationRouteStopAll:
@@ -1186,6 +1190,25 @@ func safeConversationRouteDecision(value app.ConversationRouteContext, decision 
 		decision.Action != app.ConversationRouteTool && (decision.ToolName != "" || decision.ToolArguments != "") {
 		return clarify
 	}
+	if decision.ToolEvidenceCallID != "" {
+		switch decision.Action {
+		case app.ConversationRouteUpdate, app.ConversationRouteStatus, app.ConversationRouteStop,
+			app.ConversationRoutePause, app.ConversationRouteResume:
+			if decision.ExplicitNew || decision.TargetMessageID != "" || decision.Question != "" || decision.Reply != "" ||
+				len(decision.DependencyTaskIDs) != 0 || len(decision.AggregateMessageIDs) != 0 ||
+				decision.TaskTitle != "" || decision.AcceptancePlan != "" || decision.AgentToolProfile != "" ||
+				decision.ToolName != "" || decision.ToolArguments != "" {
+				return clarify
+			}
+			parsed := app.ParseMainConversationRouteDecisionForContext(decision.ModelOutput, value)
+			if !parsed.InvalidOutput && parsed.Action == decision.Action && parsed.TaskID == decision.TaskID &&
+				parsed.ExpectedRevision == decision.ExpectedRevision && parsed.ToolEvidenceCallID == decision.ToolEvidenceCallID &&
+				parsed.Acknowledge == decision.Acknowledge && parsed.FileDeliveryIntent == decision.FileDeliveryIntent {
+				return decision
+			}
+		}
+		return clarify
+	}
 	if (decision.Action == app.ConversationRouteStop || decision.Action == app.ConversationRouteStopAll) &&
 		!app.ValidConversationRouteStopDecision(value, decision) {
 		if value.ReferenceUnavailable {
@@ -1198,6 +1221,30 @@ func safeConversationRouteDecision(value app.ConversationRouteContext, decision 
 		}
 		return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
 			Question: "我无法安全确认要停止的任务，请重新说明停止范围。", ModelOutput: decision.ModelOutput}
+	}
+	if decision.Action == app.ConversationRoutePause && !app.ValidConversationRoutePauseDecision(value, decision) {
+		if value.ReferenceUnavailable {
+			return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+				Question: app.UnavailableRouteReferenceMessage, ModelOutput: decision.ModelOutput}
+		}
+		if value.PreviousMissing {
+			return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+				Question: "我无法确认这条消息依赖的上下文。请补充相关内容，或把请求完整重发。", ModelOutput: decision.ModelOutput}
+		}
+		return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+			Question: "我还不能确定要暂停哪个正在等待或执行的任务，请指出具体任务。", ModelOutput: decision.ModelOutput}
+	}
+	if decision.Action == app.ConversationRouteResume && !app.ValidConversationRouteResumeDecision(value, decision) {
+		if value.ReferenceUnavailable {
+			return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+				Question: app.UnavailableRouteReferenceMessage, ModelOutput: decision.ModelOutput}
+		}
+		if value.PreviousMissing {
+			return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+				Question: "我无法确认这条消息依赖的上下文。请补充相关内容，或把请求完整重发。", ModelOutput: decision.ModelOutput}
+		}
+		return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+			Question: "我还不能确定要继续哪个已暂停的任务，请指出具体任务。", ModelOutput: decision.ModelOutput}
 	}
 	if value.ContentTruncated && decision.Action != app.ConversationRouteNew && decision.Action != app.ConversationRouteClarify {
 		return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
@@ -1265,9 +1312,11 @@ func safeConversationRouteDecision(value app.ConversationRouteContext, decision 
 			!strings.ContainsRune(decision.Question, '\x00') && len([]rune(decision.Question)) <= 200 {
 			return decision
 		}
-	case app.ConversationRouteUpdate, app.ConversationRouteStatus, app.ConversationRouteStop:
+	case app.ConversationRouteUpdate, app.ConversationRouteStatus, app.ConversationRouteStop,
+		app.ConversationRoutePause, app.ConversationRouteResume:
 		if decision.Action != app.ConversationRouteUpdate && decision.Acknowledge || decision.ExplicitNew ||
-			decision.Question != "" || decision.Reply != "" || len(decision.AggregateMessageIDs) != 0 {
+			decision.Question != "" || decision.Reply != "" || len(decision.AggregateMessageIDs) != 0 ||
+			len(decision.DependencyTaskIDs) != 0 {
 			return clarify
 		}
 		if decision.Action == app.ConversationRouteStop && decision.TargetMessageID != "" {
@@ -1285,6 +1334,13 @@ func safeConversationRouteDecision(value app.ConversationRouteContext, decision 
 		}
 		for _, candidate := range value.Candidates {
 			if candidate.TaskID == decision.TaskID && candidate.InitiatorID == value.ActorID && candidate.Revision == decision.ExpectedRevision {
+				if decision.Action == app.ConversationRoutePause &&
+					candidate.Status != task.StatusQueued && candidate.Status != task.StatusRunning {
+					return clarify
+				}
+				if decision.Action == app.ConversationRouteResume && candidate.Status != task.StatusPaused {
+					return clarify
+				}
 				if value.ReferenceTaskID != "" && value.ReferenceTaskID != decision.TaskID {
 					return clarify
 				}

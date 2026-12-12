@@ -35,6 +35,10 @@ func (s *conversationTurnGateStoreStub) ListPendingConversationTurnGates(_ conte
 	return s.gates, s.err
 }
 
+func (s *conversationTurnGateStoreStub) PendingConversationTurnGateQuestion(context.Context, app.ConversationRouteClaim) (string, bool, error) {
+	return "", false, nil
+}
+
 func (s *conversationTurnGateStoreStub) CreateConversationTurnGate(context.Context, app.ConversationTurnGateCreate) (app.ConversationTurnGate, bool, error) {
 	return app.ConversationTurnGate{}, false, nil
 }

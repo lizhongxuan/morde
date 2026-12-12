@@ -413,6 +413,7 @@ func TestMainConversationControlWithoutToolEvidenceUsesIntentGuard(t *testing.T)
 	}{
 		{"status is not stop", "这个任务状态怎么样？", "stop", "running", "running", "waiting_user", 0},
 		{"pause is not cancel", "能不能帮我暂停这个任务？", "stop", "running", "running", "waiting_user", 0},
+		{"explicit pause", "能不能帮我暂停这个任务？", "pause", "running", "pausing", "routed", 0},
 		{"explicit stop", "请停止这个任务", "stop", "running", "cancelling", "routed", 0},
 		{"explicit resume", "请继续这个任务", "resume", "paused", "queued", "routed", 0},
 		{"explicit update", "请把任务的结果修改为 PDF", "update", "running", "pausing", "waiting_adjustment", 1},

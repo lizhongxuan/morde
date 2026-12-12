@@ -47,10 +47,13 @@ func (b *CloudDSHToolBroker) executeTaskPlanStepComplete(ctx context.Context, cl
 		return AgentToolResult{}, err
 	}
 	current := details.Task
-	if !validCloudDSHToolActivityFence(ctx, current, call) || call.TaskFence.AgentSessionID != current.AgentSessionID ||
+	if !validCloudDSHToolActivityFence(ctx, current, call) || current.AgentSessionID == "" ||
 		current.DesiredRevision == nil || current.CurrentRevision == nil || *current.DesiredRevision != *current.CurrentRevision ||
 		!sameCloudDSHAuthorization(current.Authorization, claimed.Authorization) {
 		return AgentToolResult{}, domain.NewError(domain.CodeConflict, "task or Agent changed before step completion")
+	}
+	if call.TaskFence.AgentSessionID != current.AgentSessionID {
+		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "only the main Task Agent session may settle task plan steps")
 	}
 	if err := b.authorizeSkillTask(ctx, current); err != nil {
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "task authorization does not allow step completion")

@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -19,7 +20,7 @@ func markTaskConversationDeliveryBlockedInTx(ctx context.Context, tx pgx.Tx, tas
 	var previousSequence int64
 	err := tx.QueryRow(ctx, `SELECT status,COALESCE(conversation_delivery_blocked_reason,''),event_seq
 FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE NOWAIT`, taskID, ownerID).Scan(&status, &reason, &previousSequence)
-	if err == pgx.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return false, domain.NewError(domain.CodeNotFound, "Task is unavailable")
 	}
 	if err != nil {

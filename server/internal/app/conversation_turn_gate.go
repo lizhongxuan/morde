@@ -372,7 +372,7 @@ func (s *ConversationTurnGateService) Respond(ctx context.Context, principal ide
 		}
 		stored.Ciphertext, err = s.sealer.SealWithAAD([]byte(response.Answer), aad)
 		if err != nil {
-			return ConversationTurnGate{}, false, errors.New("Turn answer could not be encrypted")
+			return ConversationTurnGate{}, false, errors.New("turn answer could not be encrypted")
 		}
 		digest := sha256.Sum256([]byte(response.Answer))
 		stored.Digest = digest[:]

@@ -140,7 +140,7 @@ WHERE message_id=$1 AND call_id=$2`, claim.Message.ID, toolCall.CallID).Scan(&en
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer tx.Rollback(ctx)
+		defer func() { _ = tx.Rollback(ctx) }()
 		return f.store.mainConversationToolResultInTx(ctx, tx, claim, toolCall.CallID, toolCall.Name)
 	}
 	if _, err := evidence(); domain.CodeOf(err) != domain.CodeConflict {

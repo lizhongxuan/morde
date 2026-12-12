@@ -19,10 +19,15 @@ import (
 // Agent and the durable results already bound to this attempt. The caller's
 // completion request does not itself prove that work or checks passed.
 func (s *Store) SettleTaskPlanNode(ctx context.Context, request app.TaskPlanNodeSettlement) (app.TaskPlanNodeSettlementResult, error) {
+	return s.settleTaskPlanNodeWithExpectedAttempt(ctx, request, "")
+}
+
+func (s *Store) settleTaskPlanNodeWithExpectedAttempt(ctx context.Context, request app.TaskPlanNodeSettlement,
+	expectedAttemptID string) (app.TaskPlanNodeSettlementResult, error) {
 	current := request.Task
 	if ctx == nil || !validPlanStepIdentity(current, request.PlanRevision, request.PlanStepID) ||
 		current.Authorization.Version < 1 || request.ReceiptID == "" || len(request.ReceiptID) > 256 ||
-		len(request.ReceiptDigest) != 32 {
+		len(request.ReceiptDigest) != 32 || (expectedAttemptID != "" && !app.ValidTaskPlanAttemptID(expectedAttemptID)) {
 		return app.TaskPlanNodeSettlementResult{}, domain.InvalidArgument("task_plan_attempt", "task plan completion identity is invalid")
 	}
 	references, err := taskPlanSettlementReferences(request)
@@ -62,6 +67,7 @@ FROM task_plan_node_attempts WHERE task_id=$1 AND agent_session_id=$2 AND receip
 			Scan(&previousRevision, &previousPlan, &previousStep, &previousAttempt, &previousState, &previousDigest, &previousReady)
 		if err == nil {
 			if previousRevision != fence.taskRevision || previousPlan != fence.planRevision || previousStep != request.PlanStepID ||
+				(expectedAttemptID != "" && previousAttempt != expectedAttemptID) ||
 				!bytes.Equal(previousDigest, request.ReceiptDigest) {
 				return domain.NewError(domain.CodeIdempotencyConflict, "task plan completion receipt changed")
 			}
@@ -116,6 +122,7 @@ FROM task_plan_node_settlement_rejections WHERE task_id=$1 AND agent_session_id=
 			return fmt.Errorf("start task plan settlement savepoint: %w", err)
 		}
 		defer func() { _ = attemptTx.Rollback(ctx) }()
+		attemptMismatch := false
 		settlementErr := func(tx pgx.Tx) error {
 			var attemptID, state, agentSessionID, agentInstanceID, leaseOwner string
 			var agentGeneration, leaseVersion, authorizationVersion int64
@@ -134,6 +141,10 @@ FROM task_plan_node_attempts WHERE owner_id=$1 AND task_id=$2 AND task_revision=
 			}
 			if err != nil {
 				return fmt.Errorf("read task plan attempt for settlement: %w", err)
+			}
+			if expectedAttemptID != "" && attemptID != expectedAttemptID {
+				attemptMismatch = true
+				return domain.NewError(domain.CodeConflict, "task plan attempt identity does not match latest attempt")
 			}
 			if state == "succeeded" {
 				if receiptID == nil || *receiptID != request.ReceiptID || !bytes.Equal(receiptDigest, request.ReceiptDigest) {
@@ -259,7 +270,7 @@ WHERE attempt_id=$1 AND state IN ('prepared','running','unknown')`, attemptID, r
 		if err := attemptTx.Rollback(ctx); err != nil {
 			return fmt.Errorf("roll back rejected task plan completion: %w", err)
 		}
-		if domain.CodeOf(settlementErr) != domain.CodeConflict {
+		if attemptMismatch || domain.CodeOf(settlementErr) != domain.CodeConflict {
 			return settlementErr
 		}
 		artifacts := request.ArtifactIDs
@@ -660,8 +671,45 @@ WHERE task_id=$1 AND owner_id=$2),0)`, current.ID, current.OwnerID).Scan(&versio
 	if plan == nil {
 		return nil
 	}
+	if plan.HasRemainingStages() {
+		failure := domain.NewError(domain.CodeConflict, "task plan still has remaining stages before completion")
+		failure.Details["reason"] = "plan_stages_incomplete"
+		return failure
+	}
 	if _, err := loadTaskDependencyResultsInTx(ctx, tx, current.ID, current.OwnerID); err != nil {
 		return err
+	}
+	if len(plan.CarriedStepIDs) > 0 && len(plan.Steps) > 0 {
+		baseFence, blocked, err := taskPlanStepBindingFenceInTx(ctx, tx, current, plan.Revision, plan.Steps[0].ID,
+			current.Authorization.Version, false)
+		if err != nil {
+			return err
+		}
+		if blocked != "" {
+			return taskPlanStepBindingConflict(blocked)
+		}
+		for _, carriedID := range plan.CarriedStepIDs {
+			originFence, found, err := resolveCarriedPlanStepOriginInTx(ctx, tx, baseFence, carriedID)
+			if err != nil {
+				return err
+			}
+			if !found {
+				failure := domain.NewError(domain.CodeConflict, "task plan has missing carried stage evidence")
+				failure.Details["reason"] = planStepReadinessStepMissing
+				failure.Details["plan_step_id"] = carriedID
+				return failure
+			}
+			ready, reason, err := taskPlanCompletedNodeReadyInTx(ctx, tx, originFence, carriedID)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				failure := domain.NewError(domain.CodeConflict, "task plan has stale or unverified carried stage work")
+				failure.Details["reason"] = reason
+				failure.Details["plan_step_id"] = carriedID
+				return failure
+			}
+		}
 	}
 	for _, step := range plan.Steps {
 		fence, blocked, err := taskPlanStepBindingFenceInTx(ctx, tx, current, plan.Revision, step.ID,
@@ -684,6 +732,197 @@ WHERE task_id=$1 AND owner_id=$2),0)`, current.ID, current.OwnerID).Scan(&versio
 		}
 	}
 	return nil
+}
+
+// settleTaskPlanNodeTerminalNonSuccess settles an active or reconciled Attempt
+// into explicit "failed" or "cancelled" state, verifying fences, receipt
+// idempotency and absence of unreconciled unknown side effects, and atomically
+// enqueues a downstream wakeup so the parent Task evaluates the failure.
+func (s *Store) settleTaskPlanNodeTerminalNonSuccess(ctx context.Context, current task.Task,
+	request app.DAGSettlementRequest) (app.DAGAttempt, error) {
+	if request.OutcomeState != app.TaskPlanAttemptFailed && request.OutcomeState != app.TaskPlanAttemptCancelled {
+		return app.DAGAttempt{}, domain.InvalidArgument("task_plan_attempt", "non-success settlement requires failed or cancelled outcome")
+	}
+	var settled app.DAGAttempt
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		workspaceFence, err := lockProjectTaskWorkspaceFence(ctx, tx, current.ID, false)
+		if err != nil {
+			return err
+		}
+		fence, blocked, err := taskPlanStepBindingFenceInTx(ctx, tx, current, request.Fence.PlanRevision, request.PlanStepID,
+			current.Authorization.Version, true)
+		if err != nil {
+			return err
+		}
+		if blocked != "" {
+			return taskPlanStepBindingConflict(blocked)
+		}
+		if err := verifyProjectTaskWorkspaceFence(ctx, tx, current.ID, workspaceFence); err != nil {
+			return err
+		}
+		if fence.dagContractVersion != 1 {
+			return domain.NewError(domain.CodeUnsupported, "task uses its original plan contract")
+		}
+
+		// Check receipt idempotency against attempts table first.
+		var prevTaskRev, prevPlanRev int64
+		var prevStep, prevAttemptID, prevState string
+		var prevDigest []byte
+		err = tx.QueryRow(ctx, `SELECT task_revision,plan_revision,plan_step_id,attempt_id,state,receipt_digest
+FROM task_plan_node_attempts WHERE task_id=$1 AND agent_session_id=$2 AND receipt_id=$3 FOR SHARE`,
+			fence.taskID, fence.agentSessionID, request.ReceiptID).
+			Scan(&prevTaskRev, &prevPlanRev, &prevStep, &prevAttemptID, &prevState, &prevDigest)
+		if err == nil {
+			if prevTaskRev != fence.taskRevision || prevPlanRev != fence.planRevision || prevStep != request.PlanStepID ||
+				(request.AttemptID != "" && prevAttemptID != request.AttemptID) ||
+				prevState != string(request.OutcomeState) || !bytes.Equal(prevDigest, request.ReceiptDigest) {
+				return domain.NewError(domain.CodeIdempotencyConflict, "task plan settlement receipt changed")
+			}
+			loaded, loadErr := loadDAGAttemptByIDInTx(ctx, tx, fence.ownerID, fence.taskID, prevAttemptID)
+			if loadErr != nil {
+				return loadErr
+			}
+			loaded.Replayed = true
+			settled = loaded
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("read task plan non-success settlement receipt: %w", err)
+		}
+
+		var rejectedExists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_plan_node_settlement_rejections
+WHERE task_id=$1 AND agent_session_id=$2 AND receipt_id=$3)`,
+			fence.taskID, fence.agentSessionID, request.ReceiptID).Scan(&rejectedExists); err != nil {
+			return fmt.Errorf("check settlement rejection ledger: %w", err)
+		}
+		if rejectedExists {
+			return domain.NewError(domain.CodeIdempotencyConflict, "task plan settlement receipt was already rejected")
+		}
+
+		var attemptID, state, agentSessionID, agentInstanceID, leaseOwner string
+		var agentGeneration, leaseVersion, authorizationVersion int64
+		var receiptID *string
+		var receiptDigest []byte
+		err = tx.QueryRow(ctx, `SELECT attempt_id,state,agent_session_id,agent_instance_id,agent_generation,
+lease_owner,lease_version,authorization_version,receipt_id,receipt_digest
+FROM task_plan_node_attempts WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3
+ AND plan_revision=$4 AND plan_step_id=$5 ORDER BY attempt_no DESC LIMIT 1 FOR UPDATE`,
+			fence.ownerID, fence.taskID, fence.taskRevision, fence.planRevision, request.PlanStepID).
+			Scan(&attemptID, &state, &agentSessionID, &agentInstanceID, &agentGeneration,
+				&leaseOwner, &leaseVersion, &authorizationVersion, &receiptID, &receiptDigest)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return taskPlanStepBindingConflict(planStepReadinessMissingBinding)
+		}
+		if err != nil {
+			return fmt.Errorf("read task plan attempt for non-success settlement: %w", err)
+		}
+		if request.AttemptID != "" && attemptID != request.AttemptID {
+			return domain.NewError(domain.CodeConflict, "task plan attempt identity does not match latest attempt")
+		}
+		if state == "succeeded" || state == "failed" || state == "cancelled" {
+			if state == string(request.OutcomeState) && receiptID != nil && *receiptID == request.ReceiptID &&
+				bytes.Equal(receiptDigest, request.ReceiptDigest) {
+				loaded, loadErr := loadDAGAttemptByIDInTx(ctx, tx, fence.ownerID, fence.taskID, attemptID)
+				if loadErr != nil {
+					return loadErr
+				}
+				loaded.Replayed = true
+				settled = loaded
+				return nil
+			}
+			return domain.NewError(domain.CodeIdempotencyConflict, "task plan attempt already settled differently")
+		}
+		if agentSessionID != fence.agentSessionID || authorizationVersion != fence.authorizationVersion {
+			return taskPlanStepBindingConflict(planStepReadinessAuthorization)
+		}
+		if agentInstanceID != fence.agentInstanceID || agentGeneration != fence.agentGeneration ||
+			leaseOwner != fence.leaseOwner || leaseVersion != fence.leaseVersion {
+			canAdopt := false
+			switch state {
+			case "prepared":
+				ok, checkErr := taskPlanAttemptUnDispatchedInTx(ctx, tx, fence, request.PlanStepID, attemptID)
+				if checkErr != nil {
+					return checkErr
+				}
+				canAdopt = ok
+			case "running":
+				// Allow replacement instance to settle a stopped prior instance
+				// only when the prior instance has valid stop evidence.
+				old, lockErr := lockAgentInstance(ctx, tx, fence.taskID, fence.ownerID, agentGeneration)
+				if lockErr == nil && old.State == "stopped" && validAgentStopEvidence(old) &&
+					old.Fence.AgentInstanceID == agentInstanceID && old.Fence.AgentSessionID == fence.agentSessionID &&
+					old.Fence.AuthorizationVersion == fence.authorizationVersion &&
+					old.Fence.LeaseOwner == leaseOwner && old.Fence.LeaseVersion == leaseVersion &&
+					agentGeneration < fence.agentGeneration {
+					canAdopt = true
+				}
+			}
+			if !canAdopt {
+				return taskPlanStepBindingConflict(planStepReadinessUnknown)
+			}
+			if _, err := tx.Exec(ctx, `UPDATE task_plan_node_attempts
+SET agent_instance_id=$2,agent_generation=$3,lease_owner=$4,lease_version=$5,updated_at=clock_timestamp()
+WHERE attempt_id=$1 AND state IN ('prepared','running')`,
+				attemptID, fence.agentInstanceID, fence.agentGeneration, fence.leaseOwner, fence.leaseVersion); err != nil {
+				return fmt.Errorf("adopt attempt for non-success settlement: %w", err)
+			}
+		}
+
+		bindings, err := loadTaskPlanStepAttemptBindings(ctx, tx, fence, request.PlanStepID, attemptID)
+		if err != nil {
+			return err
+		}
+		if state == "unknown" && len(bindings) == 0 {
+			// An unknown attempt without reconciled source bindings cannot be
+			// converted into confirmed failed/cancelled.
+			return taskPlanStepBindingConflict(planStepReadinessUnknown)
+		}
+		for _, binding := range bindings {
+			reason, err := taskPlanStepExecutionSettlementReason(ctx, tx, fence, binding)
+			if err != nil {
+				return err
+			}
+			if reason == planStepReadinessUnknown {
+				return taskPlanStepBindingConflict(planStepReadinessUnknown)
+			}
+			if reason == planStepReadinessPending {
+				if request.OutcomeState == app.TaskPlanAttemptCancelled && state == "prepared" {
+					// Undispatched prepared operations may be cancelled with the attempt.
+					ok, checkErr := taskPlanAttemptUnDispatchedInTx(ctx, tx, fence, request.PlanStepID, attemptID)
+					if checkErr != nil {
+						return checkErr
+					}
+					if ok {
+						continue
+					}
+				}
+				return taskPlanStepBindingConflict(planStepReadinessPending)
+			}
+		}
+
+		tag, err := tx.Exec(ctx, `UPDATE task_plan_node_attempts
+SET state=$2,receipt_id=$3,receipt_digest=$4,ready_step_ids='{}',
+    settled_at=clock_timestamp(),updated_at=clock_timestamp()
+WHERE attempt_id=$1 AND state IN ('prepared','running','unknown')`,
+			attemptID, string(request.OutcomeState), request.ReceiptID, request.ReceiptDigest)
+		if err != nil {
+			return fmt.Errorf("settle task plan attempt as %s: %w", request.OutcomeState, err)
+		}
+		if tag.RowsAffected() != 1 {
+			return domain.NewError(domain.CodeConflict, "task plan attempt changed concurrently during settlement")
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO task_plan_node_attempt_wakeups(attempt_id) VALUES($1) ON CONFLICT DO NOTHING`, attemptID); err != nil {
+			return fmt.Errorf("queue task plan settlement wakeup: %w", err)
+		}
+		loaded, err := loadDAGAttemptByIDInTx(ctx, tx, fence.ownerID, fence.taskID, attemptID)
+		if err != nil {
+			return err
+		}
+		settled = loaded
+		return nil
+	})
+	return settled, err
 }
 
 var _ app.TaskPlanNodeSettlementStore = (*Store)(nil)

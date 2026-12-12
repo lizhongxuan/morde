@@ -119,7 +119,7 @@ func ParseMainConversationCreateTaskCommand(claim ConversationRouteClaim, call M
 
 func conversationTaskHandoffToolResult(value ConversationTaskHandoffResult) (AgentToolResult, error) {
 	if !domain.ValidTaskID(value.TaskID) || value.Status != "waiting" {
-		return AgentToolResult{}, errors.New("Task handoff result is invalid")
+		return AgentToolResult{}, errors.New("task handoff result is invalid")
 	}
 	encoded, err := json.Marshal(value)
 	if err != nil {

@@ -162,7 +162,7 @@ VALUES ($1::uuid,$2,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,2,true,1)`, f.instanceID,
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer lockTx.Rollback(ctx)
+		defer func() { _ = lockTx.Rollback(ctx) }()
 		var locked string
 		if err := lockTx.QueryRow(ctx, `SELECT id FROM conversations WHERE id=$1 FOR UPDATE`, message.ConversationID).
 			Scan(&locked); err != nil {

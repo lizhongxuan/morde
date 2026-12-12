@@ -76,8 +76,7 @@ func StreamMainAgentLongReply(source io.Reader, sink func([]byte) error) (MainAg
 		if err != nil || colon != ':' {
 			return MainAgentReplyManifest{}, errors.New("main Agent reply field separator is invalid")
 		}
-		next, err = mainAgentJSONNonspace(reader)
-		if err != nil || reader.UnreadByte() != nil {
+		if _, err := mainAgentJSONNonspace(reader); err != nil || reader.UnreadByte() != nil {
 			return MainAgentReplyManifest{}, errors.New("main Agent reply value is unavailable")
 		}
 		switch key {
@@ -129,7 +128,7 @@ func StreamMainAgentLongReply(source io.Reader, sink func([]byte) error) (MainAg
 			return MainAgentReplyManifest{}, errors.New("main Agent reply field separator is invalid")
 		}
 	}
-	if next, err := mainAgentJSONNonspace(reader); err != io.EOF || next != 0 {
+	if next, err := mainAgentJSONNonspace(reader); !errors.Is(err, io.EOF) || next != 0 {
 		return MainAgentReplyManifest{}, errors.New("main Agent reply has trailing data")
 	}
 	if !seen["action"] || action != "reply" || !seen["reply"] || !hasText {

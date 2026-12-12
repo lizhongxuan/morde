@@ -87,7 +87,7 @@ func TestTaskStreamAndPrivacyBlockSerializeBeforePublishing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer blockTx.Rollback(ctx)
+	defer func() { _ = blockTx.Rollback(ctx) }()
 	if _, err := blockTx.Exec(ctx, `SELECT id FROM conversations WHERE id=$1 FOR UPDATE`, f.conversationID); err != nil {
 		t.Fatal(err)
 	}

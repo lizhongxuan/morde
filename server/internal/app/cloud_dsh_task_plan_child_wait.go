@@ -82,7 +82,7 @@ func (b *CloudDSHToolBroker) PrepareChildTaskWait(ctx context.Context, claimed t
 	recheckAt, expiresAt := cloudDSHTaskWaitExpiry(now, args)
 	sources := make([]TaskPlanStepWaitSourceRequest, 0, len(childArgs.WakeSources))
 	for _, source := range childArgs.WakeSources {
-		sources = append(sources, TaskPlanStepWaitSourceRequest{Kind: source.Kind, ID: source.ID, EventType: source.EventType})
+		sources = append(sources, TaskPlanStepWaitSourceRequest(source))
 	}
 	registration := TaskPlanStepWaitRegistration{
 		Fence: fence, PlanRevision: target.PlanRevision, PlanStepID: target.PlanStepID,

@@ -119,7 +119,7 @@ FOR EACH ROW EXECUTE FUNCTION test_pause_task_privacy_admission()`); err != nil 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer stopTx.Rollback(ctx)
+	defer func() { _ = stopTx.Rollback(ctx) }()
 	if _, err := stopTx.Exec(ctx, `SELECT pg_advisory_xact_lock(1357911)`); err != nil {
 		t.Fatal(err)
 	}

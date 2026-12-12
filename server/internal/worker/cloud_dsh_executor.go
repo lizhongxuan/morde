@@ -897,7 +897,7 @@ func cloudDSHDelegateToolDefinition(available []app.AgentToolDefinition, include
 	if allowWait {
 		strictPlan, hasWait := false, false
 		for _, tool := range available {
-			strictPlan = strictPlan || tool.Name == "morde_task_plan_step_complete"
+			strictPlan = strictPlan || tool.Name == cloudDSHTaskPlanStepCompleteToolName
 			hasWait = hasWait || tool.Name == app.CloudDSHTaskWaitToolName && tool.WaitCapable
 		}
 		allowWait = strictPlan && hasWait
@@ -906,7 +906,7 @@ func cloudDSHDelegateToolDefinition(available []app.AgentToolDefinition, include
 	for _, tool := range available {
 		childWait := allowWait && tool.Name == app.CloudDSHTaskWaitToolName && tool.WaitCapable
 		if tool.Name != cloudDSHDelegateToolName && tool.Name != cloudDSHConsultModeMarker && tool.Name != "ask_user" && (!tool.WaitCapable || childWait) &&
-			tool.Name != app.CloudDSHPlanVerificationToolName {
+			tool.Name != app.CloudDSHPlanVerificationToolName && !cloudDSHPlanMutationTool(tool.Name) {
 			toolNames = append(toolNames, tool.Name)
 		}
 	}
@@ -923,7 +923,7 @@ func cloudDSHDelegateToolDefinition(available []app.AgentToolDefinition, include
 		"required":             []string{"title", "objective", "tool_names"},
 		"additionalProperties": false,
 	})
-	description := "Delegate a bounded task to a resumable child Agent with a selected subset of the current Task tools."
+	description := "Delegate a bounded task to a resumable child Agent with a selected subset of the current Task tools. Children diagnose failing checks in scope, repair, and re-run required verification before returning, waking the parent only on completion, unrecoverable failure, or a needed decision—never for routine progress."
 	if includeConsultDescription {
 		description += " For a read-only consultation, prefix title with the exact marker [consult] followed by a space (for example, [consult] Review API design). The server checks the selected tools against a read-only allowlist and makes the consult Agent a leaf without delegation or job controls. Titles without that marker retain normal work behavior."
 	}
@@ -1010,6 +1010,15 @@ func cloudDSHResultEvidenceTool() app.AgentToolDefinition {
 	}}
 }
 
+const (
+	cloudDSHTaskPlanUpdateToolName       = "morde_task_plan_update"
+	cloudDSHTaskPlanStepCompleteToolName = "morde_task_plan_step_complete"
+)
+
+func cloudDSHPlanMutationTool(name string) bool {
+	return name == cloudDSHTaskPlanUpdateToolName || name == cloudDSHTaskPlanStepCompleteToolName
+}
+
 func cloudDSHJobTool(name string) bool {
 	return name == cloudDSHJobListToolName || name == cloudDSHJobGetToolName || name == cloudDSHJobOutputToolName ||
 		name == cloudDSHJobCancelToolName || name == cloudDSHJobMessageToolName
@@ -1041,7 +1050,8 @@ func validateCloudDSHDelegateArguments(raw []byte, parentDefinitions []app.Agent
 	selected := make(map[string]struct{}, len(arguments.ToolNames))
 	for _, name := range arguments.ToolNames {
 		if !cloudDSHID.MatchString(name) || name == cloudDSHDelegateToolName || name == cloudDSHConsultModeMarker || cloudDSHJobTool(name) ||
-			name == cloudDSHResultEvidenceToolName || name == "ask_user" || name == app.CloudDSHPlanVerificationToolName {
+			name == cloudDSHResultEvidenceToolName || name == "ask_user" || name == app.CloudDSHPlanVerificationToolName ||
+			cloudDSHPlanMutationTool(name) {
 			return cloudDSHDelegateArguments{}, nil, errors.New("child Agent tool selection is invalid")
 		}
 		if _, exists := selected[name]; exists {

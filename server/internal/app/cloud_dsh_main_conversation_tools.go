@@ -146,9 +146,9 @@ func NewMainConversationToolBroker(store MainConversationToolStore, sealer *Seal
 			return nil, errors.New("main conversation tool is nil")
 		}
 		definition := tool.Definition()
-		name := definition.ModelTool.Name
-		if !ValidDSHModelToolCallID(name) || len(definition.ModelTool.Parameters) == 0 ||
-			!validAgentJSONObject(definition.ModelTool.Parameters, maxAgentToolArgsBytes) || b.tools[name] != nil {
+		name := definition.Name
+		if !ValidDSHModelToolCallID(name) || len(definition.Parameters) == 0 ||
+			!validAgentJSONObject(definition.Parameters, maxAgentToolArgsBytes) || b.tools[name] != nil {
 			return nil, errors.New("main conversation tool definition is invalid or duplicated")
 		}
 		b.tools[name] = tool

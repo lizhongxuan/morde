@@ -227,7 +227,7 @@ func (f planWaitWebhookFixture) deliver(ctx context.Context) error {
 	}
 	claims, err := f.deliveries.Claim(ctx, "wait-test-webhook", 1)
 	if err != nil || len(claims) != 1 {
-		return fmt.Errorf("claim webhook: count=%d err=%v", len(claims), err)
+		return fmt.Errorf("claim webhook: count=%d err=%w", len(claims), err)
 	}
 	payload, err := f.deliveries.OpenPayload(claims[0])
 	if err != nil {
@@ -248,7 +248,7 @@ EXISTS(SELECT 1 FROM task_plan_node_child_results r JOIN task_agent_sessions s O
 EXISTS(SELECT 1 FROM task_plan_step_wait_sources b WHERE b.task_id=w.task_id AND b.wait_seq=w.wait_seq AND b.source_kind='webhook' AND b.source_id=$3)
 FROM task_plan_step_waits w WHERE w.task_id=$1 AND w.owner_id=$2`, taskID, ownerID, webhook.id).
 			Scan(&state, &independentDone, &sourceBound)
-		if err != nil && err != pgx.ErrNoRows {
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
 		if err == nil && state == "active" && independentDone && sourceBound {

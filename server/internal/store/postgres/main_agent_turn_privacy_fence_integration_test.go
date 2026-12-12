@@ -87,7 +87,7 @@ func TestMainAgentTokenRevocationSerializesAndSurvivesRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Rollback(ctx)
+	defer func() { _ = lock.Rollback(ctx) }()
 	if _, err := lock.Exec(ctx, `SELECT id FROM conversations WHERE id=$1 FOR SHARE`, claim.Message.ConversationID); err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +213,7 @@ func TestMainAgentProjectMembershipRevocationSerializesAndSurvivesRestore(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Rollback(ctx)
+	defer func() { _ = lock.Rollback(ctx) }()
 	if _, err := lock.Exec(ctx, `SELECT id FROM conversations WHERE id=$1 FOR SHARE`, f.conversationID); err != nil {
 		t.Fatal(err)
 	}

@@ -233,7 +233,7 @@ func waitForPlanChildWaitRestartSource(ctx context.Context, pool *pgxpool.Pool, 
 WHERE b.task_id=w.task_id AND b.wait_seq=w.wait_seq AND
  (($4 AND b.source_kind='timer' AND b.event_type='recheck_due') OR (NOT $4 AND b.source_kind='webhook' AND b.source_id=$3)))
 FROM task_plan_step_waits w WHERE w.task_id=$1 AND w.owner_id=$2`, taskID, ownerID, sourceID, timerOnly).Scan(&state, &bound)
-		if err != nil && err != pgx.ErrNoRows {
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
 		if err == nil && state == "active" && bound {

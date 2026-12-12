@@ -13,6 +13,7 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/project"
 	"morde/server/internal/domain/task"
 )
 
@@ -29,6 +30,11 @@ func prepareMainConversationEvidenceTargetInTx(ctx context.Context, tx pgx.Tx,
 	claim app.ConversationRouteClaim, taskID string) (string, error) {
 	if !domain.ValidTaskID(taskID) {
 		return "", domain.InvalidArgument("route_decision", "Task evidence target is invalid")
+	}
+	if claim.Input.ProjectID != "" {
+		if _, _, err := lockProjectForActorInTx(ctx, tx, claim.Message.ActorID, claim.Input.ProjectID, project.RoleMember, false); err != nil {
+			return "", err
+		}
 	}
 	if _, err := taskOwnerIDForActor(ctx, tx, taskID, claim.Message.ActorID, false, false); err != nil {
 		return "", err
@@ -89,7 +95,8 @@ func (s *Store) resolveMainConversationTaskEvidenceInTx(ctx context.Context, tx 
 		return app.ConversationRouteCandidate{}, domain.NewError(domain.CodeConflict, "Task decision evidence changed")
 	}
 	switch decision.Action {
-	case app.ConversationRouteStatus, app.ConversationRouteUpdate, app.ConversationRouteStop, app.ConversationRouteResume:
+	case app.ConversationRouteStatus, app.ConversationRouteUpdate, app.ConversationRouteStop,
+		app.ConversationRoutePause, app.ConversationRouteResume:
 	default:
 		return app.ConversationRouteCandidate{}, domain.InvalidArgument("route_decision", "Task evidence action is invalid")
 	}
@@ -131,10 +138,12 @@ FOR UPDATE OF t`, decision.TaskID, claim.Message.OwnerID, claim.Message.ActorID,
 	}
 	candidate.Status = task.Status(status)
 	if candidate.Revision != observed.Revision || candidate.Status != observed.Status || hostID != expectedHostID ||
-		decision.Action == app.ConversationRouteResume && candidate.Status != task.StatusPaused {
+		decision.Action == app.ConversationRouteResume && candidate.Status != task.StatusPaused ||
+		decision.Action == app.ConversationRoutePause && candidate.Status != task.StatusQueued && candidate.Status != task.StatusRunning {
 		return app.ConversationRouteCandidate{}, domain.NewError(domain.CodeConflict, "task changed; read it again")
 	}
-	explicit, err := mainConversationEvidenceTargetExplicitInTx(ctx, tx, claim, current, candidate, observed.ObjectiveTruncated)
+	explicit, err := s.mainConversationEvidenceTargetExplicitInTx(ctx, tx, claim, current, candidate, observed.ObjectiveTruncated,
+		decision.ToolEvidenceCallID, result)
 	if err != nil {
 		return app.ConversationRouteCandidate{}, err
 	}
@@ -146,9 +155,11 @@ FOR UPDATE OF t`, decision.TaskID, claim.Message.OwnerID, claim.Message.ActorID,
 
 // A partial page may identify a selected Task but cannot prove it is the only
 // possible target. Require a selected reference, a unique mentioned ID, or an
-// untruncated objective uniquely mentioned among a fully inspected live set.
-func mainConversationEvidenceTargetExplicitInTx(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim,
-	current app.ConversationRouteContext, candidate app.ConversationRouteCandidate, observedObjectiveTruncated bool) (bool, error) {
+// untruncated objective uniquely mentioned among a live set whose complete
+// candidate pages were observed in this Turn.
+func (s *Store) mainConversationEvidenceTargetExplicitInTx(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim,
+	current app.ConversationRouteContext, candidate app.ConversationRouteCandidate, observedObjectiveTruncated bool,
+	observedCallID string, observedResult app.AgentToolResult) (bool, error) {
 	if claim.Input.ReferenceTaskID != "" {
 		return claim.Input.ReferenceTaskID == candidate.TaskID, nil
 	}
@@ -169,12 +180,18 @@ func mainConversationEvidenceTargetExplicitInTx(ctx context.Context, tx pgx.Tx, 
 	if observedObjectiveTruncated || utf8.RuneCountInString(objective) < 2 || !strings.Contains(content, strings.ToLower(objective)) {
 		return false, nil
 	}
-	_, _, incomplete, err := loadLiveConversationTaskCandidatesInTx(ctx, tx, claim, true)
+	_, liveDigest, incomplete, err := loadLiveConversationTaskCandidatesInTx(ctx, tx, claim, true)
 	if err != nil {
 		return false, err
 	}
 	if incomplete {
-		return false, nil
+		completeScan, err := s.hasCompleteMainConversationTaskCandidateScanInTx(ctx, tx, claim, liveDigest, observedCallID, observedResult)
+		if err != nil {
+			return false, err
+		}
+		if !completeScan {
+			return false, nil
+		}
 	}
 	var otherMentioned bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tasks t
@@ -188,4 +205,78 @@ WHERE t.owner_id=$1 AND t.initiator_id=$2 AND t.conversation_id=$3
 		return false, fmt.Errorf("check explicit Task target: %w", err)
 	}
 	return !otherMentioned, nil
+}
+
+// hasCompleteMainConversationTaskCandidateScanInTx checks that this Turn
+// observed the final complete page of a paginated morde_conversation_tasks
+// candidate scan matching the current live Task set digest.
+func (s *Store) hasCompleteMainConversationTaskCandidateScanInTx(ctx context.Context, tx pgx.Tx,
+	claim app.ConversationRouteClaim, liveDigest []byte, observedCallID string, observedResult app.AgentToolResult) (bool, error) {
+	if len(liveDigest) != 32 {
+		return false, nil
+	}
+	turnIdentity := app.ConversationMainAgentIdentityForClaim(claim)
+	var snapshotID string
+	err := tx.QueryRow(ctx, `SELECT snapshot_id FROM conversation_task_candidate_snapshots
+WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3
+ AND actor_id=$4 AND conversation_id=$5 AND session_id=$6 AND authorization_version=$7
+ AND candidate_digest=$8`, claim.ServiceInstanceID, claim.Message.ID, claim.Message.OwnerID,
+		claim.Message.ActorID, claim.Message.ConversationID, turnIdentity.SessionID, claim.Authorization.Version, liveDigest).Scan(&snapshotID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read complete Task candidate snapshot: %w", err)
+	}
+	if app.MainConversationTaskToolResultSnapshot(observedResult, snapshotID, observedCallID) {
+		return true, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT t.call_id
+FROM conversation_main_agent_tool_calls t
+JOIN conversation_main_agent_tool_checkpoint_results r
+  ON r.message_id=t.message_id AND r.session_id=t.session_id AND r.call_id=t.call_id
+JOIN conversation_main_agent_checkpoint_pages p
+  ON p.service_instance_id=t.service_instance_id AND p.owner_id=t.owner_id AND p.actor_id=t.actor_id
+ AND p.conversation_id=t.conversation_id AND p.session_id=t.session_id AND p.digest=r.checkpoint_digest
+ AND r.result_event_sequence BETWEEN p.from_sequence AND p.through_sequence
+WHERE t.service_instance_id=$1::uuid AND t.owner_id=$2 AND t.actor_id=$3 AND t.conversation_id=$4
+  AND t.message_id=$5 AND t.session_id=$6 AND t.tool_name=$7
+  AND t.authorization_version=$8 AND t.state='settled'
+  AND t.rendered_result_digest=r.rendered_result_digest
+  AND r.result_event_sequence>t.checkpoint_through_sequence
+  AND t.call_id<>$9
+GROUP BY t.call_id
+ORDER BY max(r.result_event_sequence) DESC LIMIT 256`, turnIdentity.ServiceInstanceID, turnIdentity.OwnerID,
+		turnIdentity.ActorID, turnIdentity.ConversationID, claim.Message.ID, turnIdentity.SessionID,
+		app.CloudDSHMainConversationTasksToolName, claim.Authorization.Version, observedCallID)
+	if err != nil {
+		return false, fmt.Errorf("list checkpointed Task candidate pages: %w", err)
+	}
+	var callIDs []string
+	for rows.Next() {
+		var callID string
+		if err := rows.Scan(&callID); err != nil {
+			rows.Close()
+			return false, fmt.Errorf("scan checkpointed Task candidate page call: %w", err)
+		}
+		callIDs = append(callIDs, callID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, fmt.Errorf("iterate checkpointed Task candidate pages: %w", err)
+	}
+	rows.Close()
+	for _, callID := range callIDs {
+		result, err := s.mainConversationToolResultInTx(ctx, tx, claim, callID, app.CloudDSHMainConversationTasksToolName)
+		if err != nil {
+			if domain.CodeOf(err) == domain.CodeConflict {
+				continue
+			}
+			return false, err
+		}
+		if app.MainConversationTaskToolResultSnapshot(result, snapshotID, callID) {
+			return true, nil
+		}
+	}
+	return false, nil
 }

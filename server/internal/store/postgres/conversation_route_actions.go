@@ -948,6 +948,9 @@ func (s *Store) ApplyConversationRoute(ctx context.Context, claim app.Conversati
 		decision.Action == app.ConversationRouteNew {
 		return domain.InvalidArgument("route_decision", "main Agent Tasks require a checked candidate snapshot and handoff")
 	}
+	if decision.Action == app.ConversationRoutePause && claim.ExecutionVersion != app.ConversationRouteExecutionVersionMainAgent {
+		return domain.InvalidArgument("route_decision", "legacy conversation routing cannot pause a Task")
+	}
 	if decision.Action == app.ConversationRouteResume && claim.ExecutionVersion != app.ConversationRouteExecutionVersionMainAgent {
 		return domain.InvalidArgument("route_decision", "legacy conversation routing cannot resume a Task")
 	}
@@ -963,6 +966,14 @@ func (s *Store) ApplyConversationRoute(ctx context.Context, claim app.Conversati
 		return domain.InvalidArgument("route_decision", "task title is invalid for this route action")
 	}
 	return s.WithTx(ctx, func(tx pgx.Tx) error {
+		pauseHostID := ""
+		if decision.Action == app.ConversationRoutePause {
+			var err error
+			pauseHostID, err = prepareConversationRoutePause(ctx, tx, claim, decision.TaskID)
+			if err != nil {
+				return err
+			}
+		}
 		resumeHostID := ""
 		if decision.Action == app.ConversationRouteResume {
 			var err error
@@ -1143,7 +1154,9 @@ WHERE message_id=$1 AND actor_id=$2 AND phase='missing_predecessor' AND state='s
 				return domain.NewError(domain.CodeConflict, "Task handoff requires a final reply before another route action")
 			}
 			controlAction := decision.Action
-			if (controlAction == app.ConversationRouteStop || controlAction == app.ConversationRouteStopAll || controlAction == app.ConversationRouteResume || controlAction == app.ConversationRouteUpdate) &&
+			if (controlAction == app.ConversationRouteStop || controlAction == app.ConversationRouteStopAll ||
+				controlAction == app.ConversationRoutePause || controlAction == app.ConversationRouteResume ||
+				controlAction == app.ConversationRouteUpdate) &&
 				!app.ValidMainConversationEvidenceActionIntent(current.Context.Content, controlAction) {
 				decision = app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
 					Question: "我无法确认你希望对任务执行哪项操作，请再说明一下。"}
@@ -1196,7 +1209,8 @@ WHERE message_id=$1 AND actor_id=$2 AND phase='missing_predecessor' AND state='s
 				Question: "我无法安全地把这条补充加入该任务。请指定正在运行的任务，或重新发送修改后的完整要求。"}
 		}
 		if decision.Action == app.ConversationRouteUpdate || decision.Action == app.ConversationRouteSteer ||
-			decision.Action == app.ConversationRouteStatus || decision.Action == app.ConversationRouteStop || decision.Action == app.ConversationRouteResume {
+			decision.Action == app.ConversationRouteStatus || decision.Action == app.ConversationRouteStop ||
+			decision.Action == app.ConversationRoutePause || decision.Action == app.ConversationRouteResume {
 			if !pendingRootStop && (candidate == nil || (claim.Input.ReferenceTaskID != "" && claim.Input.ReferenceTaskID != decision.TaskID)) {
 				question := "无法确认目标任务，请说明要处理哪个任务。"
 				if current.Context.ReferenceUnavailable {
@@ -1204,6 +1218,10 @@ WHERE message_id=$1 AND actor_id=$2 AND phase='missing_predecessor' AND state='s
 				}
 				decision = app.ConversationRouteDecision{Action: app.ConversationRouteClarify, Question: question}
 			}
+		}
+		if decision.Action == app.ConversationRoutePause && !evidenceVerified && !app.ValidConversationRoutePauseDecision(current.Context, decision) {
+			decision = app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+				Question: "我还不能确定要暂停哪个正在等待或执行的任务，请指出具体任务。"}
 		}
 		if decision.Action == app.ConversationRouteResume && !evidenceVerified && !app.ValidConversationRouteResumeDecision(current.Context, decision) {
 			decision = app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
@@ -1343,6 +1361,11 @@ COALESCE((SELECT expected_revision FROM task_revision_intents WHERE task_id=$1 O
 				return err
 			}
 			return finishConversationRoute(ctx, tx, claim, "routed", conversationRouteStatusText(candidate.Status), "", true)
+		case app.ConversationRoutePause:
+			if err := requireConversationRouteScope(ctx, tx, claim, identity.ScopeTaskControl); err != nil {
+				return err
+			}
+			return s.pauseConversationRouteTaskInTx(ctx, tx, claim, *candidate, pauseHostID)
 		case app.ConversationRouteResume:
 			if err := requireConversationRouteScope(ctx, tx, claim, identity.ScopeTaskControl); err != nil {
 				return err
@@ -1408,6 +1431,98 @@ func conversationRouteSnapshotsMatchAfterPersonalFence(claim app.ConversationRou
 	snapshot.Context.PersonalPreferences = nil
 	snapshot.Context.ConversationID = current.Context.ConversationID
 	return conversationRouteSnapshotsMatch(snapshot, current)
+}
+
+// prepareConversationRoutePause acquires project and Host authorization fences
+// before route candidate and Task row locks, matching Task-control lock order.
+// The target Task is rechecked under its row lock before requesting pause.
+func prepareConversationRoutePause(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, taskID string) (string, error) {
+	if !domain.ValidTaskID(taskID) {
+		return "", domain.InvalidArgument("route_decision", "pause Task identity is invalid")
+	}
+	if claim.Input.ProjectID != "" {
+		if _, _, err := lockProjectForActorInTx(ctx, tx, claim.Message.ActorID, claim.Input.ProjectID, project.RoleMember, false); err != nil {
+			return "", err
+		}
+	}
+	if _, err := taskOwnerIDForActor(ctx, tx, taskID, claim.Message.ActorID, true, false); err != nil {
+		return "", err
+	}
+	var hostID string
+	err := tx.QueryRow(ctx, `SELECT COALESCE(host_id,'') FROM tasks
+WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 AND conversation_id=$4
+ AND project_id IS NOT DISTINCT FROM NULLIF($5,'')`, taskID, claim.Message.OwnerID, claim.Message.ActorID,
+		claim.Message.ConversationID, claim.Input.ProjectID).Scan(&hostID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", domain.NewError(domain.CodeNotFound, "task not found")
+	}
+	if err != nil {
+		return "", fmt.Errorf("read Task pause scope: %w", err)
+	}
+	if hostID != "" {
+		if err := lockTaskTargetHost(ctx, tx, hostID, claim.Message.ActorID); err != nil {
+			return "", err
+		}
+		var ownerID string
+		if err := tx.QueryRow(ctx, `SELECT owner_id FROM hosts WHERE id=$1`, hostID).Scan(&ownerID); err != nil {
+			return "", domain.NewError(domain.CodeNotFound, "task host is unavailable")
+		}
+		if ownerID != claim.Message.ActorID {
+			var locked string
+			err := tx.QueryRow(ctx, `SELECT user_id FROM host_members WHERE host_id=$1 AND owner_id=$2 AND user_id=$3
+ AND revoked_at IS NULL AND 'desktop:control'=ANY(permissions) FOR SHARE`, hostID, ownerID, claim.Message.ActorID).Scan(&locked)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return "", domain.NewError(domain.CodeNotFound, "task host is unavailable")
+			}
+			if err != nil {
+				return "", fmt.Errorf("lock Task pause Host grant: %w", err)
+			}
+		}
+	}
+	return hostID, nil
+}
+
+func (s *Store) pauseConversationRouteTaskInTx(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim,
+	candidate app.ConversationRouteCandidate, expectedHostID string) error {
+	if (candidate.Status != task.StatusQueued && candidate.Status != task.StatusRunning) || candidate.Revision < 0 {
+		return domain.NewError(domain.CodeConflict, "task is no longer pauseable")
+	}
+	var status, hostID string
+	var currentRevision, desiredRevision int64
+	err := tx.QueryRow(ctx, `SELECT status,current_revision,desired_revision,COALESCE(host_id,'') FROM tasks
+WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 AND conversation_id=$4
+ AND project_id IS NOT DISTINCT FROM NULLIF($5,'') AND status IN ('queued','running') FOR UPDATE`, candidate.TaskID,
+		claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID, claim.Input.ProjectID).
+		Scan(&status, &currentRevision, &desiredRevision, &hostID)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && (task.Status(status) != candidate.Status ||
+		desiredRevision != candidate.Revision || hostID != expectedHostID) {
+		return domain.NewError(domain.CodeConflict, "task changed before it could be paused")
+	}
+	if err != nil {
+		return fmt.Errorf("verify Task pause revision: %w", err)
+	}
+	requestID, err := domain.NewTaskActionID()
+	if err != nil {
+		return fmt.Errorf("generate Task pause identity: %w", err)
+	}
+	revision := &app.TaskActionRevisionFence{CurrentRevision: currentRevision, DesiredRevision: desiredRevision}
+	request, err := json.Marshal(struct {
+		Action         task.Action                  `json:"action"`
+		TaskID         string                       `json:"task_id"`
+		ExpectedStatus task.Status                  `json:"expected_status"`
+		RevisionFence  *app.TaskActionRevisionFence `json:"revision_fence,omitempty"`
+	}{task.ActionPause, candidate.TaskID, task.Status(status), revision})
+	if err != nil {
+		return fmt.Errorf("encode Task pause request: %w", err)
+	}
+	digest := sha256.Sum256(request)
+	record := app.IdempotencyRecord{OwnerID: claim.Message.ActorID, Operation: "task.action.pause",
+		Key: "conversation-pause-" + claim.Message.ID, RequestHash: digest[:], ResourceID: requestID, RelatedID: candidate.TaskID}
+	var result app.TaskActionResult
+	if err := s.requestTaskActionInTx(ctx, tx, record, candidate.TaskID, task.ActionPause, task.Status(status), revision, requestID, &result); err != nil {
+		return err
+	}
+	return finishConversationRoute(ctx, tx, claim, "routed", "已请求暂停该任务，暂停完成后会更新状态。", candidate.TaskID, true)
 }
 
 // prepareConversationRouteResume acquires the execution and project/Workspace

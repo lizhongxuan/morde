@@ -73,7 +73,7 @@ func openPrivacyTaskSSE(t *testing.T, store *Store, principal identity.Principal
 	}
 	request.Host = "portal.example.test"
 	request.AddCookie(&http.Cookie{Name: "ch_portal", Value: credential})
-	response, err := server.Client().Do(request)
+	response, err := server.Client().Do(request) //nolint:bodyclose // closed by returned cleanup function
 	if err != nil {
 		server.Close()
 		cancel()
@@ -252,7 +252,7 @@ FROM task_events WHERE task_id=$1 AND sequence=1`, relatedID, replyID).Scan(&inc
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer taskLock.Rollback(ctx)
+	defer func() { _ = taskLock.Rollback(ctx) }()
 	if _, err := taskLock.Exec(ctx, `SELECT id FROM tasks WHERE id=$1 FOR UPDATE`, relatedID); err != nil {
 		t.Fatal(err)
 	}
@@ -523,7 +523,7 @@ func TestPrivacyRevocationMaterializesTaskWithInheritedSummaryMemory(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conversationLock.Rollback(ctx)
+	defer func() { _ = conversationLock.Rollback(ctx) }()
 	if _, err := conversationLock.Exec(ctx, `SELECT id FROM conversations WHERE id=$1 FOR SHARE`, f.conversation.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -652,7 +652,7 @@ FROM task_events WHERE task_id=$1 AND sequence=1`, f.task.ID, f.task.Conversatio
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer barrier.Rollback(ctx)
+	defer func() { _ = barrier.Rollback(ctx) }()
 	if _, err := barrier.Exec(ctx, `LOCK TABLE task_agent_tool_call_admissions IN SHARE MODE`); err != nil {
 		t.Fatal(err)
 	}

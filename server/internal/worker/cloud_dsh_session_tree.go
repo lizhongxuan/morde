@@ -4620,7 +4620,17 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if err != nil {
 				return err
 			}
-			if messageID, turnID, ok := state.lastStream.matchingResult(candidate.Result); ok {
+			terminalReport, isTerminalReport, reportErr := app.ParseCloudDSHTerminalOutcomeReport(candidate.Result)
+			if reportErr != nil {
+				return reportErr
+			}
+			if isTerminalReport {
+				candidate.OutcomeKind = terminalReport.Outcome
+				candidate.FailureReason = terminalReport.FailureReason
+				candidate.Result = terminalReport.Summary
+				candidate.CompletedStepIDs = terminalReport.CompletedStepIDs
+				candidate.BlockedStepIDs = terminalReport.BlockedStepIDs
+			} else if messageID, turnID, ok := state.lastStream.matchingResult(candidate.Result); ok {
 				candidate.StreamMessageID, candidate.StreamTurnID = messageID, turnID
 			} else if state.lastStream.hasVisibleText() {
 				return cloudDSHModelResultError{category: "stream_result_mismatch"}
@@ -4643,16 +4653,18 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				if frame.HarnessBindingDigest != "" && frame.HarnessBindingDigest != harnessResolution.Binding.BindingDigest {
 					return errors.New("dsh settled with a different harness binding digest than the start frame")
 				}
-				decisionValue := value
-				if modelTokenUsageKnown {
-					decisionValue.Usage.ModelTokens = &modelTokenUsage
-				} else {
-					decisionValue.Usage.ModelTokens = nil
-				}
-				decision, decisionErr := cloudDSHNextActionDecisionForBinding(harnessResolution, decisionValue,
-					hex.EncodeToString(candidate.CheckpointDigest), hex.EncodeToString(candidate.CheckpointDigest))
-				if decisionErr == nil && cloudDSHShouldContinueAfterCompletion(resume, rootThrough, state.through, decision) {
-					return errCloudDSHNextActionPending
+				if !isTerminalReport {
+					decisionValue := value
+					if modelTokenUsageKnown {
+						decisionValue.Usage.ModelTokens = &modelTokenUsage
+					} else {
+						decisionValue.Usage.ModelTokens = nil
+					}
+					decision, decisionErr := cloudDSHNextActionDecisionForBinding(harnessResolution, decisionValue,
+						hex.EncodeToString(candidate.CheckpointDigest), hex.EncodeToString(candidate.CheckpointDigest))
+					if decisionErr == nil && cloudDSHShouldContinueAfterCompletion(resume, rootThrough, state.through, decision) {
+						return errCloudDSHNextActionPending
+					}
 				}
 			}
 			*completion = candidate

@@ -393,7 +393,7 @@ func validMainConversationTaskSnapshotID(id string) bool {
 		return false
 	}
 	for _, c := range id[len("cands_"):] {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}

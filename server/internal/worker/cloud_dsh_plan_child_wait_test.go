@@ -61,11 +61,16 @@ func TestPlanChildWaitConsumptionRequiresExactCheckpointedCallAndWake(t *testing
 		{"missing checkpoint digest", func(s *cloudDSHSessionState, _ *cloudDSHChildWaitWake) { s.checkpointDigest = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			candidate := *state
-			candidate.history = history.clone()
+			candidate := &cloudDSHSessionState{
+				identity:         state.identity,
+				parentSessionID:  state.parentSessionID,
+				through:          state.through,
+				checkpointDigest: append([]byte(nil), state.checkpointDigest...),
+				history:          history.clone(),
+			}
 			candidateWake := wake
-			tc.alter(&candidate, &candidateWake)
-			if _, err := verifiedCloudDSHChildWaitConsumption(fence, &candidate, candidateWake); err == nil {
+			tc.alter(candidate, &candidateWake)
+			if _, err := verifiedCloudDSHChildWaitConsumption(fence, candidate, candidateWake); err == nil {
 				t.Fatal("invalid wake was accepted")
 			}
 		})

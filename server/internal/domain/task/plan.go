@@ -19,6 +19,7 @@ import (
 
 const (
 	MaxPlanSteps                     = 64
+	MaxPlanStages                    = 16
 	MaxPlanListItems                 = 8
 	MaxPlanVerificationObligations   = 32
 	MaxPlanRequirementRefBytes       = 40
@@ -61,6 +62,25 @@ type Plan struct {
 	// changes. DesignReviewOnly is model-authored plan mode; it does not claim
 	// that the user used those exact words.
 	ProductChange *ProductChangePlan `json:"product_change,omitempty"`
+	// StageIndex, StageTotal, ContinuesPlanRevision and CarriedStepIDs allow
+	// plans exceeding MaxPlanSteps to continue across sequential stages
+	// (<= MaxPlanSteps steps per stage) while carrying settled step IDs from
+	// earlier stages in the same Task revision.
+	StageIndex            int      `json:"stage_index,omitempty"`
+	StageTotal            int      `json:"stage_total,omitempty"`
+	ContinuesPlanRevision int64    `json:"continues_plan_revision,omitempty"`
+	CarriedStepIDs        []string `json:"carried_step_ids,omitempty"`
+}
+
+// HasStagedContinuation reports whether this plan carries multi-stage metadata.
+func (p Plan) HasStagedContinuation() bool {
+	return p.StageIndex != 0 || p.StageTotal != 0 || p.ContinuesPlanRevision != 0 || len(p.CarriedStepIDs) != 0
+}
+
+// HasRemainingStages reports whether additional plan stages are still planned
+// after this stage within the current Task revision.
+func (p Plan) HasRemainingStages() bool {
+	return p.StageTotal > 0 && p.StageIndex < p.StageTotal
 }
 
 type ProductChangeEvidence string
@@ -460,6 +480,23 @@ func (p Plan) Validate() error {
 			return err
 		}
 	}
+	if p.HasStagedContinuation() {
+		if p.StageIndex < 1 || p.StageTotal < 1 || p.StageIndex > p.StageTotal || p.StageTotal > MaxPlanStages {
+			return errors.New("task plan stage metadata is invalid")
+		}
+		if p.StageIndex == 1 {
+			if p.ContinuesPlanRevision != 0 || len(p.CarriedStepIDs) != 0 {
+				return errors.New("initial task plan stage cannot continue a prior revision")
+			}
+		} else {
+			if p.ContinuesPlanRevision < 1 || p.ContinuesPlanRevision >= p.Revision {
+				return errors.New("continued task plan stage must reference an earlier plan revision")
+			}
+			if len(p.CarriedStepIDs) > MaxPlanSteps {
+				return errors.New("task plan carried step list exceeds limit")
+			}
+		}
+	}
 	steps := make(map[string]PlanStep, len(p.Steps))
 	for _, step := range p.Steps {
 		if !planID(step.ID) || !planText(step.Title, 1, 160) || !planText(step.Description, 0, 1024) ||
@@ -493,10 +530,25 @@ func (p Plan) Validate() error {
 		}
 		steps[step.ID] = step
 	}
+	carried := make(map[string]struct{}, len(p.CarriedStepIDs))
+	for _, id := range p.CarriedStepIDs {
+		if !planID(id) {
+			return errors.New("task plan carried step ID is invalid")
+		}
+		if _, exists := carried[id]; exists {
+			return errors.New("task plan carried step ID is duplicated")
+		}
+		if _, collides := steps[id]; collides {
+			return errors.New("task plan carried step ID conflicts with current stage step")
+		}
+		carried[id] = struct{}{}
+	}
 	for _, step := range p.Steps {
 		seen := make(map[string]struct{}, len(step.DependsOn))
 		for _, dependency := range step.DependsOn {
-			if _, exists := steps[dependency]; !exists || dependency == step.ID {
+			_, inStage := steps[dependency]
+			_, inCarried := carried[dependency]
+			if (!inStage && !inCarried) || dependency == step.ID {
 				return errors.New("task plan dependency is invalid")
 			}
 			if _, exists := seen[dependency]; exists {
@@ -508,6 +560,9 @@ func (p Plan) Validate() error {
 	state := make(map[string]uint8, len(steps))
 	var visit func(string) bool
 	visit = func(id string) bool {
+		if _, inStage := steps[id]; !inStage {
+			return true
+		}
 		if state[id] == 1 {
 			return false
 		}

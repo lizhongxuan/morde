@@ -197,7 +197,7 @@ func TestMainConversationResumeRechecksConcurrentRevisionAndRevocation(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer tx.Rollback(ctx)
+		defer func() { _ = tx.Rollback(ctx) }()
 		if _, err := tx.Exec(ctx, `UPDATE tasks SET desired_revision=desired_revision+1 WHERE id=$1`, taskID); err != nil {
 			t.Fatal(err)
 		}

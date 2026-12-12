@@ -58,6 +58,15 @@ type TaskPlanStepWaitSchedulerStore interface {
 	ClaimDuePlanStepWait(context.Context) (bool, error)
 }
 
+// TaskPlanWakeupStore claims and delivers durable plan node Attempt settlement
+// wakeups so downstream steps are evaluated on settlement and Worker restart.
+type TaskPlanWakeupStore interface {
+	ClaimPendingTaskPlanWakeups(context.Context, int) ([]app.TaskPlanAttemptWakeup, error)
+	MarkTaskPlanWakeupDelivered(context.Context, string) error
+}
+
+const taskPlanWakeupBatchLimit = 32
+
 type TaskExecutor interface {
 	ExecuteTask(context.Context, task.Task) error
 }
@@ -74,6 +83,7 @@ type TaskWorkerOptions struct {
 	Executor                   TaskExecutor
 	InternalToolExecutor       InternalToolTaskExecutor
 	Lifecycle                  func(context.Context) error
+	OnPlanWakeup               func(context.Context, app.TaskPlanAttemptWakeup) error
 	WorkerID                   string
 	LeaseDuration              time.Duration
 	PollInterval               time.Duration
@@ -88,6 +98,7 @@ type TaskWorker struct {
 	executor                   TaskExecutor
 	internalToolExecutor       InternalToolTaskExecutor
 	lifecycle                  func(context.Context) error
+	onPlanWakeup               func(context.Context, app.TaskPlanAttemptWakeup) error
 	workerID                   string
 	leaseDuration              time.Duration
 	pollInterval               time.Duration
@@ -138,7 +149,7 @@ func NewTaskWorker(options TaskWorkerOptions) (*TaskWorker, error) {
 	}
 	return &TaskWorker{
 		store: options.Store, executor: options.Executor, internalToolExecutor: options.InternalToolExecutor,
-		lifecycle: options.Lifecycle, workerID: options.WorkerID,
+		lifecycle: options.Lifecycle, onPlanWakeup: options.OnPlanWakeup, workerID: options.WorkerID,
 		leaseDuration: options.LeaseDuration, pollInterval: options.PollInterval,
 		renewInterval: renewInterval, maxConcurrentTasks: options.MaxConcurrentTasks,
 		maxConcurrentTasksPerOwner: options.MaxConcurrentTasksPerOwner, logger: logger, metrics: metrics,
@@ -198,6 +209,16 @@ func (w *TaskWorker) Run(ctx context.Context) (runErr error) {
 		go func() {
 			defer workers.Done()
 			w.runTaskWaitLoopRecovering(runCtx, scheduler, planScheduler)
+		}()
+	}
+	if wakeupStore, ok := w.store.(TaskPlanWakeupStore); ok {
+		// Scan once at startup/restart so wakeups orphaned by a prior crash are
+		// consumed immediately before/as claim loops begin.
+		_, _ = w.drainPendingTaskPlanWakeupsSafely(runCtx, wakeupStore)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			w.runTaskPlanWakeupLoopRecovering(runCtx, wakeupStore)
 		}()
 	}
 	for range w.maxConcurrentTasks {
@@ -300,6 +321,90 @@ func (w *TaskWorker) runTaskWaitLoop(ctx context.Context, scheduler TaskWaitSche
 			return
 		}
 	}
+}
+
+func (w *TaskWorker) runTaskPlanWakeupLoopRecovering(ctx context.Context, wakeupStore TaskPlanWakeupStore) {
+	for ctx.Err() == nil {
+		panicked := func() (panicked bool) {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					w.logger.Error("task plan wakeup loop panicked", zap.String("worker_id", w.workerID), zap.ByteString("stack", debug.Stack()))
+					panicked = true
+				}
+			}()
+			w.runTaskPlanWakeupLoop(ctx, wakeupStore)
+			return false
+		}()
+		if !panicked || !waitTaskWorker(ctx, w.pollInterval) {
+			return
+		}
+	}
+}
+
+func (w *TaskWorker) runTaskPlanWakeupLoop(ctx context.Context, wakeupStore TaskPlanWakeupStore) {
+	for ctx.Err() == nil {
+		handled, err := w.drainPendingTaskPlanWakeups(ctx, wakeupStore)
+		if handled && err == nil {
+			continue
+		}
+		if !waitTaskWorker(ctx, w.pollInterval) {
+			return
+		}
+	}
+}
+
+func (w *TaskWorker) drainPendingTaskPlanWakeupsSafely(ctx context.Context, wakeupStore TaskPlanWakeupStore) (handled bool, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			w.logger.Error("task plan wakeup drain panicked", zap.String("worker_id", w.workerID), zap.ByteString("stack", debug.Stack()))
+			handled = false
+			err = errors.New("task plan wakeup drain panicked")
+		}
+	}()
+	return w.drainPendingTaskPlanWakeups(ctx, wakeupStore)
+}
+
+func (w *TaskWorker) drainPendingTaskPlanWakeups(ctx context.Context, wakeupStore TaskPlanWakeupStore) (bool, error) {
+	if wakeupStore == nil || ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	wakeups, err := wakeupStore.ClaimPendingTaskPlanWakeups(ctx, taskPlanWakeupBatchLimit)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.logger.Warn("claim pending task plan wakeups failed", zap.String("error_type", fmt.Sprintf("%T", err)))
+		}
+		return false, err
+	}
+	if len(wakeups) == 0 {
+		return false, nil
+	}
+	var processed int
+	var failedErr error
+	for _, wakeup := range wakeups {
+		if ctx.Err() != nil {
+			return processed > 0, ctx.Err()
+		}
+		if w.onPlanWakeup != nil {
+			if hookErr := w.onPlanWakeup(ctx, wakeup); hookErr != nil {
+				if ctx.Err() == nil {
+					w.logger.Warn("handle task plan wakeup failed", zap.String("task_id", wakeup.TaskID),
+						zap.String("attempt_id", wakeup.AttemptID), zap.String("error_type", fmt.Sprintf("%T", hookErr)))
+				}
+				failedErr = hookErr
+				continue
+			}
+		}
+		if err := wakeupStore.MarkTaskPlanWakeupDelivered(ctx, wakeup.AttemptID); err != nil {
+			if ctx.Err() == nil {
+				w.logger.Warn("mark task plan wakeup delivered failed", zap.String("task_id", wakeup.TaskID),
+					zap.String("attempt_id", wakeup.AttemptID), zap.String("error_type", fmt.Sprintf("%T", err)))
+			}
+			failedErr = err
+			continue
+		}
+		processed++
+	}
+	return processed > 0, failedErr
 }
 
 func (w *TaskWorker) runClaimLoopRecovering(ctx context.Context) {
@@ -413,9 +518,13 @@ func (w *TaskWorker) runClaimLoop(ctx context.Context) {
 			continue
 		}
 		w.metrics.observeClaim(claimed, time.Now())
-		if err := w.runClaimed(ctx, claimed); err != nil && ctx.Err() == nil {
-			if !errors.Is(err, errTaskExecutorPanicked) {
-				w.logger.Error("task execution stopped", taskExecutionStoppedFields(claimed.ID, err)...)
+		execErr := w.runClaimed(ctx, claimed)
+		if wakeupStore, ok := w.store.(TaskPlanWakeupStore); ok && ctx.Err() == nil {
+			_, _ = w.drainPendingTaskPlanWakeupsSafely(ctx, wakeupStore)
+		}
+		if execErr != nil && ctx.Err() == nil {
+			if !errors.Is(execErr, errTaskExecutorPanicked) {
+				w.logger.Error("task execution stopped", taskExecutionStoppedFields(claimed.ID, execErr)...)
 			}
 			if !waitTaskWorker(ctx, w.pollInterval) {
 				break
