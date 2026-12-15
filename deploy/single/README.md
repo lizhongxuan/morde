@@ -102,6 +102,40 @@ Host 入口会在 Morde Runtime 进程意外退出后采用 1–30 秒有界退�
 
 验证脚本在 `verify/`。只配置指向本机的测试服务，使用合成数据；测试输出保存在本地。runsc 不可用或真实 OpenSandbox 缺失时，应记录未完成，禁止将 mock UI 结果当作真实主机验收。首版没有暂停/唤醒、直连令牌、公开预览、VSCode、通知及一键安装器。
 
+## 单机 release 发布工具
+
+仓库根目录的 `deploy/single/remote-release.sh` 在开发机上通过 SSH 操作单机部署。默认连接 `root@120.25.178.93`，从 GitHub 的 `release` 更新服务器 `/opt/morde-src`；可通过参数或环境变量覆盖目标。SSH 可使用本机密钥、ssh-agent 或终端交互式密码提示；脚本不保存密码、令牌或 API Key。
+
+```sh
+deploy/single/remote-release.sh status
+deploy/single/remote-release.sh connect
+deploy/single/remote-release.sh pull
+deploy/single/remote-release.sh build
+deploy/single/remote-release.sh logs --lines 200
+```
+
+`pull` 会先检查服务器工作区没有已跟踪文件改动，再切换到指定分支的远端版本；不会清理未跟踪文件。若有已跟踪改动，命令会停止并保留现场。GitHub 拉取使用 HTTP/1.1、15 秒连接超时，并在失败后重试一次；每次最多 85 秒。`build` 默认只拉取一次，再调用 `update.sh --no-fetch --dry-run`；更新脚本确认工作区无已跟踪改动、当前分支正确且 HEAD 与 `origin/<branch>` 完全相同后，才运行 P0、构建、二进制校验和迁移状态检查，不执行迁移、不替换二进制、不重启服务。若 GitHub 暂时不可达，可在先前成功拉取后显式使用 `build --no-fetch`，只构建已核验的当前提交。`--no-fetch` 只跳过 Git 拉取，构建所需的 Go 模块仍可能通过配置的代理下载。默认将 Go 并行任务限制为 2，适配 4 核测试机；可用 `--jobs` 调整。
+
+如果候选改动了 `runtime/morde-cloud-runtime`，构建前还要在专用 DSH Docker Engine 准备与候选源码完全匹配的固定摘要镜像，并让部署环境文件中的 `CH_CLOUD_DSH_IMAGE` 指向它。现有更新脚本会逐文件核对镜像源码；不匹配时在 P0 smoke 和 Portal 构建前停止。该工具不会暗中改写 DSH 配置。完整部署同样要求持久配置已指向匹配镜像。
+
+完整发布会执行数据库迁移并重启服务。先按本节后面的离线备份步骤创建并验证备份 bundle，再将服务器上的 bundle 路径传给工具：
+
+```sh
+BACKUP_BUNDLE=/var/backups/morde/morde-20261204T000000Z
+deploy/single/remote-release.sh deploy --backup "$BACKUP_BUNDLE"
+```
+
+工具会在发布前再次运行 `backup.py verify`；备份不存在或校验失败时停止。它不会自动创建备份，因为受支持的备份流程要求先停止所有数据库和工作区写入者。完整发布由 `update.sh --no-fetch` 执行，并要求服务器 HEAD 与已拉取的 `origin/<branch>` 完全一致；发布会运行数据库迁移、切换 Portal 二进制并重启服务。若 GitHub 暂时不可达，可显式使用 `deploy --no-fetch`，但仍须先成功拉取目标候选并提供通过校验的备份。若更新同时改动 Web 静态资源，需按更新脚本警告另行构建发布。按其输出核对迁移、健康检查和回滚结果。该脚本不代表服务端或 PC 端功能验收。
+
+常用覆盖方式：
+
+```sh
+MORDE_SSH_KEY=~/.ssh/morde deploy/single/remote-release.sh status
+deploy/single/remote-release.sh status --host root@example.com --branch release
+```
+
+首次使用可验证 `connect`，按终端提示输入密码，或配置本机公钥；不要把密码写入 shell 历史、脚本或仓库。
+
 ## Harness 可观测系统发布
 
 可观测系统继续运行在现有 Portal 与 PostgreSQL 上：不新增容器、服务、对外端口或数据库连接池。Portal 使用本地 OpenTelemetry Go SDK 和有界 PostgreSQL span exporter；span、消息关联和 trace 关联日志保留 7 天，DSH 事件只读现有加密 checkpoint，清理任务不会触碰 checkpoint。Span 队列上限 512、单批最多 128 spans、单 span payload 上限 64 KiB、单批 4 MiB；zap 日志镜像队列上限 512、单批最多 64 条、单条属性不超过 8 KiB。导出或日志写入失败时业务继续，管理页显示采集缺口。
@@ -147,6 +181,8 @@ sudo env TMPDIR=/var/backups/morde/.tmp python3 deploy/single/backup/backup.py c
   --site-storage-root "$CH_SITE_STORAGE_ROOT_DIR" \
   --destination "/var/backups/morde/morde-$(date -u +%Y%m%dT%H%M%SZ)"
 ```
+
+若 PostgreSQL 由旧安装方式独立创建、没有 Compose 服务标签，可额外传入 `--postgres-container cloudhost-postgres`。脚本会核对该容器已以退出码 0 停止、其镜像内容 ID 与 Compose 中固定的 PostgreSQL 镜像一致，且其可写 `PGDATA` bind mount 精确指向备份目标；不满足时拒绝备份。
 
 v4 bundle 只写到本机指定目录，不覆盖已存在的 bundle；目录权限为 `0700`，bundle 文件为 `0600`。metadata 记录四个源路径、PostgreSQL 镜像 digest、系统 ID、时间线、checkpoint/redo LSN、WAL 段大小、数据统计，以及所有 `morde.managed_by=portal`、`cloudhost` Compose 和已知未标记 Workspace/Host 旧卷的身份、归档路径、大小及 SHA-256。采集前后会比对 Docker 全部卷名和待归档卷身份；卷变化、未知 Morde 卷身份、非本地驱动、自定义卷选项或仍被容器引用时拒绝并删除未完成 bundle。其他 Compose 项目的卷不会纳入备份。v3 仅能离线校验，不能用于新建 `restore`；其已中断的目录恢复仍可用 `recover` 回滚。当前脚本不支持 v1/v2，若仍需它们，请在升级前保留旧脚本与归档。备份目标需容纳四份完整归档、所有目标 named volume 归档及 rollback bundle；`verify` 会在 `TMPDIR`（通常为 `/tmp`）解包四个目录归档并校验卷归档，也需预留相应空间。`verify` 不连接或修改在线服务，且需要本机已缓存 metadata 中记录的精确 PostgreSQL 镜像。
 
@@ -201,4 +237,4 @@ sudo env TMPDIR=/var/backups/morde/.tmp python3 deploy/single/backup/backup.py r
 
 还必须在交互终端准确输入脚本显示的四个目标路径和 Docker 卷名单，才能恢复保留的原始目录及卷。脚本会逐文件比对目录与已校验 rollback 归档，并重新归档卷校验 SHA-256；若不能证明目录或卷状态，会标记 `manual_recovery_required` 并拒绝自动替换。遇到该状态、目标与原始目录都缺失或任何校验错误时，保持服务停止，保留所有路径和 rollback bundle，交由人工检查。
 
-该工具归档 `cloudhost` Compose、Morde-managed Workspace 与已知旧 Workspace/Host named volumes，但不归档 Portal 二进制/迁移文件、配置、数据加密密钥、Cookie 密钥或镜像；不能单独作为跨版本升级包。自定义 Docker volume driver/options 会被拒绝。恢复后应用代码、数据库 schema、密钥和部署配置必须仍兼容。当前仅允许同系统、同时间线的 LSN 恢复，不能跨时间线分支。工具只支持同一 Linux 主机的原路径归档验证、恢复及中断恢复；安全的相对符号链接可以保留，路径逃逸、硬链接和特殊文件会被拒绝。备份内容可能含用户数据，保存在受保护的本地介质上，自行管理介质保管。工具不加密、不上传。目标环境尚未完成真实备份/恢复演练；当前验证仅使用合成数据，不能替代演练。
+该工具归档 `cloudhost` Compose、Morde-managed Workspace 与已知旧 Workspace/Host named volumes，但不归档 Portal 二进制/迁移文件、配置、数据加密密钥、Cookie 密钥或镜像；不能单独作为跨版本升级包。自定义 Docker volume driver/options 会被拒绝。恢复后应用代码、数据库 schema、密钥和部署配置必须仍兼容。当前仅允许同系统、同时间线的 LSN 恢复，不能跨时间线分支。工具只支持同一 Linux 主机的原路径归档验证、恢复及中断恢复。Docker 卷归档可保留绝对符号链接本身，恢复在隔离容器中进行；归档仍禁止链接下的条目、相对路径逃逸、硬链接和特殊文件。其他数据根继续拒绝绝对符号链接。备份内容可能含用户数据，保存在受保护的本地介质上，自行管理介质保管。工具不加密、不上传。目标环境尚未完成真实备份/恢复演练；当前验证仅使用合成数据，不能替代演练。

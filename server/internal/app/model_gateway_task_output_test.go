@@ -61,6 +61,31 @@ func TestTaskModelOutputFitsCapabilityContextAndRemainingQuota(t *testing.T) {
 	}
 }
 
+func TestToolEnabledTaskCanUseSmallConfirmedOutputCapacity(t *testing.T) {
+	modelOutput := 16_000
+	request := ModelRequest{MaxOutputTokens: modelOutput, Tools: []ModelTool{{Name: "morde_web_search"}}}
+	endpoint := ModelGatewayEndpoint{MaxOutputTokens: &modelOutput, MaxOutputSource: ModelMaxOutputOverride}
+	fence := ModelTaskFence{OwnerID: "u1234567", InitiatorID: "u1234567"}
+	limit := int64(500)
+	service := &ModelGatewayService{store: &taskSizingPreview{result: ModelTaskBudgetShadowPreview{TaskOutputLimit: &limit}}}
+	reservation := ModelCallReservation{Task: &fence, OwnerID: fence.OwnerID, PersonalModel: true}
+	got, err := service.fitTaskModelOutput(context.Background(), request, reservation, endpoint)
+	if err != nil || got.MaxOutputTokens != 500 {
+		t.Fatalf("small but viable output capacity was rejected: cap=%d err=%v", got.MaxOutputTokens, err)
+	}
+
+	limit = 499
+	if _, err := service.fitTaskModelOutput(context.Background(), request, reservation, endpoint); domain.CodeOf(err) != domain.CodeQuotaExceeded {
+		t.Fatalf("capacity below the bounded minimum was allowed: err=%v", err)
+	} else {
+		var budgetErr *domain.Error
+		if !errors.As(err, &budgetErr) || budgetErr.Details["available_output_tokens"] != int64(499) ||
+			budgetErr.Details["minimum_output_tokens"] != int64(500) {
+			t.Fatalf("small-capacity denial lost its threshold evidence: %v", err)
+		}
+	}
+}
+
 func TestTaskModelOutputKeepsExplicitCeilingAndUnknownCompatibilityBound(t *testing.T) {
 	request := ModelRequest{MaxOutputTokens: 60_000}
 	s := &ModelGatewayService{}

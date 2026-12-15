@@ -744,8 +744,11 @@ func transitionTaskToModelRecoveryState(ctx context.Context, tx pgx.Tx, taskID, 
 	if status != task.StatusQueued && status != task.StatusWaitingUser {
 		return 0, domain.InvalidArgument("task_model_recovery", "recovery Task status is invalid")
 	}
+	if err := closeTaskActiveTimeIntervalInTx(ctx, tx, taskID, nil); err != nil {
+		return 0, err
+	}
 	var sequence int64
-	err := tx.QueryRow(ctx, `UPDATE tasks SET status=$6,waiting_reason=$7,lease_owner='',lease_version=lease_version+1,
+	err := tx.QueryRow(ctx, `UPDATE tasks SET status=$6,waiting_reason=$7,`+taskSettleActiveTimeAndClearAssignment+`,lease_owner='', lease_version=lease_version+1,
 lease_expires_at=NULL,finished_at=NULL,updated_at=clock_timestamp(),event_seq=event_seq+1
 WHERE id=$1 AND owner_id=$2 AND status='running' AND lease_owner=$3 AND lease_version=$4
  AND current_revision=desired_revision AND auth_version=$5 AND lease_expires_at>clock_timestamp()
@@ -759,6 +762,9 @@ RETURNING event_seq`, taskID, ownerID, fence.LeaseOwner, fence.LeaseVersion, fen
 }
 
 func queueTaskForModelRecoveryRetry(ctx context.Context, tx pgx.Tx, command app.TaskModelRecoveryRetryCommand) (int64, error) {
+	if err := closeTaskActiveTimeIntervalInTx(ctx, tx, command.TaskID, nil); err != nil {
+		return 0, err
+	}
 	var sequence int64
 	err := tx.QueryRow(ctx, `UPDATE tasks SET status='queued',waiting_reason=$6,lease_owner='',lease_version=lease_version+1,
 lease_expires_at=NULL,finished_at=NULL,updated_at=clock_timestamp(),event_seq=event_seq+1
@@ -783,8 +789,11 @@ func quarantineInvalidTaskModelRecoveryClaim(ctx context.Context, tx pgx.Tx, cur
 updated_at=clock_timestamp() WHERE task_id=$1 AND state IN ('retry_available','scheduled','attempting')`, current.ID); err != nil {
 		return fmt.Errorf("quarantine invalid Task model recovery schedule: %w", err)
 	}
+	if err := closeTaskActiveTimeIntervalInTx(ctx, tx, current.ID, nil); err != nil {
+		return err
+	}
 	var sequence int64
-	err := tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',waiting_reason=$3,lease_owner='',lease_version=lease_version+1,
+	err := tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',waiting_reason=$3,`+taskSettleActiveTimeAndClearAssignment+`,lease_owner='', lease_version=lease_version+1,
 lease_expires_at=NULL,finished_at=NULL,updated_at=clock_timestamp(),event_seq=event_seq+1
 WHERE id=$1 AND owner_id=$2 AND event_seq=$4 AND status=$5 AND lease_version<9223372036854775807
  AND (status='queued' OR (status='running' AND lease_expires_at<=clock_timestamp()))

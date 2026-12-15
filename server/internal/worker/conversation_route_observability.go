@@ -17,6 +17,14 @@ const conversationRouteTraceLookupTimeout = 100 * time.Millisecond
 
 type conversationRouteDiagnosticKey struct{}
 
+// Stage names are fixed constants at the call sites. Never attach message,
+// prompt, model output, or other user content to these timing events.
+func conversationRouteStage(ctx context.Context, stage string) {
+	if _, ok := ctx.Value(conversationRouteDiagnosticKey{}).(*zap.Logger); ok {
+		trace.SpanFromContext(ctx).AddEvent(stage)
+	}
+}
+
 func (w *ConversationRouteWorker) startConversationRouteTrace(ctx context.Context, claim app.ConversationRouteClaim) (context.Context, func(error)) {
 	if w.options.TracerProvider == nil || w.options.ObservabilityContext == nil {
 		return ctx, func(error) {}
@@ -76,9 +84,27 @@ func (w *ConversationRouteWorker) applyObservedConversationRoute(ctx context.Con
 	snapshot app.ConversationRouteSnapshot, decision app.ConversationRouteDecision) error {
 	err := w.options.Actions.ApplyConversationRoute(ctx, claim, snapshot, decision)
 	if err != nil {
+		if w.metrics != nil && decision.Action == app.ConversationRouteReply {
+			w.metrics.replyOutcomes.WithLabelValues("failed").Inc()
+		}
 		w.conversationRouteTraceEvent(ctx, "route_apply_failed", "not_applied", string(domain.CodeOf(err)))
 		return err
 	}
+	if w.metrics != nil {
+		if decision.Action == app.ConversationRouteReply {
+			w.metrics.replyOutcomes.WithLabelValues("applied").Inc()
+			if !claim.Message.CreatedAt.IsZero() {
+				repliedAt := time.Now().UTC()
+				if claim.Message.CreatedAt.Before(repliedAt) {
+					w.metrics.acceptedToReply.Observe(repliedAt.Sub(claim.Message.CreatedAt).Seconds())
+				}
+			}
+		}
+		if decision.Acknowledge {
+			w.metrics.taskAcknowledgements.WithLabelValues("request_persisted").Inc()
+		}
+	}
+	w.options.Changes.Notify(claim.Message.OwnerID, claim.Message.ConversationID)
 	// Only log decisions coming from the bounded contract, never reply text.
 	w.conversationRouteTraceEvent(ctx, "route_applied", conversationRouteActionLabel(decision), "")
 	return nil

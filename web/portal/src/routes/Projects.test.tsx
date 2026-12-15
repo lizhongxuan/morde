@@ -221,6 +221,95 @@ describe('Projects API integration', () => {
     expect(screen.queryByRole('status', { name: 'Morde 正在思考' })).not.toBeInTheDocument();
   });
 
+  it('creates a project branch from the selected visible message version and reuses the idempotency key after an uncertain response', async () => {
+    const source = { ...projectHistoryMessage, id: 'mbranch1', sequence: 1, content: '项目提示 v1', variant_version: 1,
+      variant_group_id: 'mbranch1', variant_action: 'original' } as ProjectConversationMessage;
+    const selected = { ...source, id: 'mbranch2', sequence: 2, content: '项目提示 v2', variant_version: 2,
+      variant_action: 'edit_resend' } as ProjectConversationMessage;
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValue([source, selected]);
+    const branch: ProjectConversation = { ...projectConversation, id: 'cbranch01', title: '共享执行计划（分支）' };
+    const availableConversations = [projectConversation];
+    vi.mocked(projectApi.projectConversations).mockImplementation(async () => [...availableConversations]);
+    const requests: { url: URL; method: string; headers: Headers; body: string }[] = [];
+    let attempts = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
+      const headers = new Headers(init?.headers);
+      const body = typeof init?.body === 'string' ? init.body : '';
+      requests.push({ url, method: init?.method ?? 'GET', headers, body });
+      attempts += 1;
+      if (attempts === 1) return Response.json({ error: { code: 'internal', message: '暂时无法确认' } }, { status: 503 });
+      availableConversations.unshift(branch);
+      return Response.json({
+        conversation: branch,
+        source: { conversation_id: projectConversation.id, message_id: selected.id, variant_group_id: source.id, variant_version: 2, sequence: selected.sequence },
+        copied_message_count: 2, context_truncated: false, replayed: false,
+      }, { status: 201 });
+    }));
+
+    const user = userEvent.setup();
+    renderProjects();
+    await openProject();
+
+    expect(await screen.findByText('项目提示 v2')).toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: '从此处创建分支' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveTextContent('附件、审批、等待和正在运行的任务不会复制');
+    expect(dialog).toHaveTextContent('原共享对话及其任务保持不变');
+    await user.click(within(dialog).getByRole('button', { name: '创建分支' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('服务端尚未确认创建结果');
+    await user.click(within(dialog).getByRole('button', { name: '核对并重试' }));
+
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[0]?.url.pathname).toBe(`/api/projects/${project.id}/conversations/${projectConversation.id}/forks`);
+    expect(requests[0]?.method).toBe('POST');
+    expect(JSON.parse(requests[0]!.body)).toEqual({
+      anchor_message_id: selected.id,
+      anchor_variant_group_id: source.id,
+      anchor_variant_version: 2,
+    });
+    expect(requests[0]?.headers.get('X-Morde-Service-Instance-ID')).toBe(readyCapabilities.service_instance_id);
+    expect(requests[0]?.headers.get('X-Morde-Actor-ID')).toBe(owner.user_id);
+    expect(requests[1]?.headers.get('Idempotency-Key')).toBe(requests[0]?.headers.get('Idempotency-Key'));
+    await waitFor(() => expect(screen.getByLabelText('选择共享对话')).toHaveValue(branch.id));
+    expect(await screen.findByText(/已创建项目分支。原共享对话保持不变/)).toBeInTheDocument();
+  });
+
+  it('explains a stale project branch source after a server conflict', async () => {
+    const source = { ...projectHistoryMessage, id: 'mbranch3', variant_group_id: undefined } as ProjectConversationMessage;
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValue([source]);
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: { code: 'conflict', message: '所选消息版本已变化' } }, { status: 409 })));
+    const user = userEvent.setup();
+    renderProjects();
+    await openProject();
+
+    await user.click(await screen.findByRole('button', { name: '从此处创建分支' }));
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: '创建分支' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('共享对话权限或所选消息版本已变化');
+    expect(screen.getByLabelText('选择共享对话')).toHaveValue(projectConversation.id);
+  });
+
+  it('offers project branches only on stable messages with a resolvable selected version', async () => {
+    const prompt = { ...projectHistoryMessage, id: 'mbranch4', content: '稳定项目任务提示', task_id: 'qhistory1' };
+    const progress = { ...projectHistoryMessage, id: 'mbranch5', sequence: 2, role: 'assistant' as const,
+      content: '项目任务进展', task_id: 'qhistory1', message_kind: 'task_progress' as const, output_status: 'streaming' as const };
+    const interrupted = { ...projectHistoryMessage, id: 'mbranch6', sequence: 3, role: 'assistant' as const,
+      content: '中断的项目回复', task_id: 'qhistory1', output_status: 'interrupted' as const };
+    const ungrouped = { ...projectHistoryMessage, id: 'mbranch7', sequence: 4, role: 'assistant' as const,
+      content: '未关联版本组的项目回复', task_id: undefined };
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValue([prompt, progress, interrupted, ungrouped]);
+    renderProjects();
+    await openProject();
+
+    const stableCard = screen.getByText(prompt.content).closest('article');
+    expect(within(stableCard!).getByRole('button', { name: '从此处创建分支' })).toBeInTheDocument();
+    for (const content of [progress.content, interrupted.content, ungrouped.content]) {
+      const card = screen.getByText(content).closest('article');
+      expect(within(card!).queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+    }
+  });
+
   it('edits a project message as a new branch using the group high-water version and keeps the composer draft', async () => {
     const source = { ...projectHistoryMessage, id: 'mproject-root', sequence: 1, content: '原项目提示' } as ProjectConversationMessage;
     const existingVariant = { ...source, id: 'mproject-v2', sequence: 2, content: '项目提示 v2', variant_group_id: source.id,
@@ -373,6 +462,62 @@ describe('Projects API integration', () => {
     const explanation = await screen.findByText(/消息及上下文超过当前模型输入上限/);
     expect(explanation).toHaveTextContent('原文已保留；请缩短后重新发送');
     expect(within(explanation.closest<HTMLElement>('article')!).queryByRole('button', { name: '重新处理这条消息' })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['partial_reply_interrupted', '已显示的内容可能不完整'],
+    ['privacy_context_reset_required', '当前会话无法继续处理新消息'],
+  ])('explains %s in project conversations without retrying or forking', async (reason, text) => {
+    const original = { ...projectHistoryMessage, id: 'mbranch1', sequence: 1, variant_version: 1,
+      variant_group_id: 'mbranch1', variant_action: 'original' } as ProjectConversationMessage;
+    const failed = { ...projectHistoryMessage, id: 'mfail001', sequence: 2, task_id: undefined,
+      routing_status: 'failed', routing_failure_reason: reason, delivery_status: 'pending' } as ProjectConversationMessage;
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValue([original, failed]);
+    renderProjects();
+    await openProject();
+
+    expect(await screen.findByText(new RegExp(text))).toHaveTextContent('新建');
+    expect(screen.queryByRole('button', { name: '重新处理这条消息' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '继续生成' })).not.toBeInTheDocument();
+  });
+
+  it('withholds a blocked Task result in the project conversation', async () => {
+    const blocked = { ...task, id: 'qhistory1', conversation_id: projectConversation.id,
+      conversation_delivery_blocked_reason: 'privacy_context_blocked' as const };
+    const privateReply: ProjectConversationMessage = { ...projectHistoryMessage, id: 'mresult1', sequence: 2,
+      role: 'assistant', content: '不应显示的项目任务结果' };
+    vi.mocked(projectApi.tasks).mockResolvedValue([blocked]);
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValue([projectHistoryMessage, privateReply]);
+    renderProjects();
+    await openProject();
+
+    const notice = await screen.findByText(/会话因隐私设置变化而中断/);
+    expect(notice).toHaveTextContent('任务结果未投递到聊天');
+    expect(notice).toHaveTextContent('新建空白会话');
+    expect(screen.queryByText('不应显示的项目任务结果')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '朗读回复' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+  });
+
+  it('hides an unlinked project reply until the blocked Task has a fresh safe page', async () => {
+    const blocked = { ...task, id: 'qhistory1', conversation_id: projectConversation.id,
+      conversation_delivery_blocked_reason: 'privacy_context_blocked' as const };
+    const oldReply: ProjectConversationMessage = { ...projectHistoryMessage, id: 'mresult1', sequence: 2,
+      role: 'assistant', task_id: undefined, related_task_id: undefined, content: '旧的项目敏感汇总' };
+    let releaseSafe!: (messages: ProjectConversationMessage[]) => void;
+    const safeRead = new Promise<ProjectConversationMessage[]>((resolve) => { releaseSafe = resolve; });
+    vi.mocked(projectApi.tasks).mockResolvedValue([blocked]);
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValueOnce([projectHistoryMessage, oldReply])
+      .mockImplementation(() => safeRead);
+    renderProjects();
+    await openProject();
+
+    expect((await screen.findAllByText(/会话因隐私设置变化而中断/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText('旧的项目敏感汇总')).not.toBeInTheDocument();
+    expect(screen.getByText(projectHistoryMessage.content)).toBeInTheDocument();
+    await act(async () => { releaseSafe([projectHistoryMessage, { ...oldReply, content: '安全项目快照已更新' }]); });
+    expect(await screen.findByText('安全项目快照已更新')).toBeInTheDocument();
   });
 
   it('fails closed on project eligibility errors, unsupported reasons, and unknown warnings', async () => {
@@ -656,6 +801,36 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
     expect(await screen.findByText(/任务 · 执行已结束 · 已完成 2 \/ 4 步/)).toBeInTheDocument();
+  });
+
+  it('shows a project task progress update without treating it as a final delivery', async () => {
+    const source: ProjectConversationMessage = { ...projectHistoryMessage, id: 'mprogress-src', sequence: 1,
+      role: 'user', content: '整理昨天的新闻', task_id: 'qprogress1' };
+    const progress: ProjectConversationMessage = { ...projectHistoryMessage, id: 'mprogress1', sequence: 2,
+      role: 'assistant', content: '我找到几篇相关报道，正在核对发布时间。', task_id: 'qprogress1',
+      delivery_status: 'applied', output_status: 'completed', message_kind: 'task_progress' };
+    const progressTask = { ...task, id: 'qprogress1', owner_id: owner.user_id, initiator_id: owner.user_id,
+      conversation_id: projectConversation.id, current_revision: 1, desired_revision: 1, status: 'completed',
+      result_message_published: true, assistant_message: { id: progress.id, task_revision: 1, status: 'completed' } };
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValueOnce([source, progress]);
+    vi.mocked(portalApi.task).mockResolvedValueOnce(progressTask as unknown as Awaited<ReturnType<typeof portalApi.task>>);
+    vi.mocked(portalApi.capabilities).mockResolvedValueOnce({ ...readyCapabilities,
+      supported_features: [...readyCapabilities.supported_features, 'conversation_delivery_receipts_v1'] });
+    Object.defineProperty(window, 'morde', { configurable: true, value: {} });
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      requests.push(String(input));
+      return new Response(null, { status: 204 });
+    }));
+    renderProjects();
+    await openProject();
+
+    const message = await screen.findByRole('article', { name: '项目任务进展' });
+    expect(within(message).getByText('进展')).toBeInTheDocument();
+    expect(within(message).getByText(progress.content)).toBeInTheDocument();
+    expect(within(message).queryByRole('button', { name: '朗读回复' })).not.toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(requests.filter((url) => url.includes('/pc-delivery-observations'))).toHaveLength(0);
   });
 
   it('renders combined project replies by source and links each segment to its member message', async () => {

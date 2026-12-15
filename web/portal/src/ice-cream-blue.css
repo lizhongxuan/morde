@@ -337,6 +337,13 @@
   background: #fff;
   border-radius: var(--radius-bubble) var(--radius-bubble) var(--radius-bubble) 8px;
 }
+.morde-pc-theme .morde-shell:not(.morde-admin-shell):has(.assistant-page) .chat-message-progress {
+  background: var(--brand-soft);
+}
+.morde-pc-theme .morde-shell:not(.morde-admin-shell):has(.assistant-page) .chat-message-kind-label {
+  color: var(--brand-ink);
+  background: #fff;
+}
 .morde-pc-theme .assistant-page .chat-message-processing-status {
   width: fit-content;
   max-width: min(100%, 460px);

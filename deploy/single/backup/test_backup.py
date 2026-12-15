@@ -34,6 +34,7 @@ def create_fixture(
     unsafe_workspace_tar: bool = False,
     format_version: int = 4,
     volume_name: str | None = None,
+    volume_absolute_symlink: str | None = None,
 ) -> Path:
     pg = root / "pg"
     (pg / "global").mkdir(parents=True)
@@ -100,6 +101,11 @@ def create_fixture(
             member = tarfile.TarInfo("file.txt")
             member.size = len(volume_data)
             archive.addfile(member, io.BytesIO(volume_data))
+            if volume_absolute_symlink:
+                link = tarfile.TarInfo(".fnm_shell")
+                link.type = tarfile.SYMTYPE
+                link.linkname = volume_absolute_symlink
+                archive.addfile(link)
         volume_records.append({
             "name": volume_name,
             "driver": "local",
@@ -355,6 +361,69 @@ class OfflineBackupValidationTests(unittest.TestCase):
         mounts_stopped.assert_called_once_with(sources)
         volumes_stopped.assert_called_once_with()
 
+    def test_named_postgres_backup_gate_verifies_stopped_state_image_and_data_mount(self) -> None:
+        image_id = "sha256:" + "a" * 64
+        valid = {
+            "Name": "/cloudhost-postgres",
+            "State": {"Status": "exited", "ExitCode": 0},
+            "Image": image_id,
+            "Config": {"Env": ["PGDATA=/var/lib/postgresql/data"]},
+            "Mounts": [{
+                "Type": "bind",
+                "Source": str(self.root / "pg"),
+                "Destination": "/var/lib/postgresql/data",
+                "RW": True,
+            }],
+        }
+        with patch.object(BACKUP, "run", side_effect=[json.dumps([valid]), image_id, "systemd\n"]):
+            BACKUP.require_named_postgres_stopped("cloudhost-postgres", self.root / "pg", IMAGE)
+
+        cases = (
+            ({**valid, "State": {"Status": "running", "ExitCode": 0}}, "not cleanly stopped"),
+            ({**valid, "State": {"Status": "exited", "ExitCode": 1}}, "not cleanly stopped"),
+            ({**valid, "Image": "sha256:" + "b" * 64}, "image does not match"),
+            ({**valid, "Mounts": [{
+                "Type": "bind",
+                "Source": str(self.root / "unrelated"),
+                "Destination": "/var/lib/postgresql/data",
+                "RW": True,
+            }]}, "does not mount the configured data directory"),
+        )
+        for container, message in cases:
+            side_effect = [json.dumps([container])]
+            if "not cleanly stopped" not in message:
+                side_effect.append(image_id)
+            with self.subTest(message=message), patch.object(BACKUP, "run", side_effect=side_effect):
+                with self.assertRaisesRegex(BACKUP.BackupError, message):
+                    BACKUP.require_named_postgres_stopped("cloudhost-postgres", self.root / "pg", IMAGE)
+
+    def test_service_stop_gate_accepts_an_explicit_legacy_postgres_container(self) -> None:
+        sources = {
+            "postgres_data_dir": (self.root / "pg").resolve(),
+            "workspace_root": (self.root / "workspaces").resolve(),
+            "workspace_current_root": (self.root / "workspace-current").resolve(),
+            "site_storage_root": (self.root / "sites").resolve(),
+        }
+        with (
+            patch.object(BACKUP, "require_portal_stopped") as portal_stopped,
+            patch.object(BACKUP, "require_postgres_stopped") as compose_postgres_stopped,
+            patch.object(BACKUP, "require_named_postgres_stopped") as named_postgres_stopped,
+            patch.object(BACKUP, "require_no_running_container_mounts") as mounts_stopped,
+            patch.object(BACKUP, "docker_volume_snapshot") as volumes_stopped,
+            patch.object(BACKUP, "compose_postgres_image", return_value=IMAGE),
+        ):
+            self.assertEqual(
+                BACKUP.check_services_stopped(
+                    Path("env"), Path("compose"), sources, postgres_container_name="cloudhost-postgres"
+                ),
+                IMAGE,
+            )
+        portal_stopped.assert_called_once_with()
+        compose_postgres_stopped.assert_not_called()
+        named_postgres_stopped.assert_called_once_with("cloudhost-postgres", sources["postgres_data_dir"], IMAGE)
+        mounts_stopped.assert_called_once_with(sources)
+        volumes_stopped.assert_called_once_with()
+
     def test_deployment_volume_inventory_archives_compose_managed_volumes(self) -> None:
         name = "cloudhost_caddy_data"
         labels = {"com.docker.compose.project": "cloudhost", "com.docker.compose.volume": "caddy_data"}
@@ -606,6 +675,14 @@ class OfflineBackupValidationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("checksum verification failed for docker-volumes/workspace-root.tar", result.stderr)
 
+    def test_bundle_verification_preserves_absolute_volume_symlinks(self) -> None:
+        target = "/opt/fnm/aliases/default"
+        bundle = create_fixture(self.root / "absolute-volume-link", volume_name="workspace-root", volume_absolute_symlink=target)
+        result = self.run_verify(bundle)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(bundle / "docker-volumes" / "workspace-root.tar") as archive:
+            self.assertEqual(archive.getmember(".fnm_shell").linkname, target)
+
     def test_bundle_verification_rejects_unhashable_format_version(self) -> None:
         bundle = create_fixture(self.root / "invalid-version")
         metadata_path = bundle / "metadata.json"
@@ -751,6 +828,42 @@ class OfflineBackupValidationTests(unittest.TestCase):
             archive.addfile(link)
         self.assertEqual(BACKUP.validate_archive(archive_path), 3)
 
+    def test_volume_archive_preserves_absolute_symlinks_without_allowing_them_in_data_roots(self) -> None:
+        archive_path = self.root / "absolute-volume-links.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            for name, target in [(".fnm_shell", "/opt/fnm/aliases/default"),
+                                 ("browser/SingletonSocket", "/tmp/chromium/SingletonSocket")]:
+                link = tarfile.TarInfo(name)
+                link.type = tarfile.SYMTYPE
+                link.linkname = target
+                archive.addfile(link)
+        with self.assertRaisesRegex(BACKUP.BackupError, "unsafe symlink"):
+            BACKUP.validate_archive(archive_path)
+        self.assertEqual(BACKUP.validate_archive(archive_path, allow_absolute_symlinks=True), 0)
+
+    def test_volume_archive_rejects_paths_beneath_absolute_symlinks_even_when_out_of_order(self) -> None:
+        archive_path = self.root / "absolute-link-child.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            child = tarfile.TarInfo("link/child")
+            child.size = 1
+            archive.addfile(child, io.BytesIO(b"x"))
+            link = tarfile.TarInfo("link")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "/tmp/outside"
+            archive.addfile(link)
+        with self.assertRaisesRegex(BACKUP.BackupError, "path beneath a symlink"):
+            BACKUP.validate_archive(archive_path, allow_absolute_symlinks=True)
+
+    def test_volume_archive_rejects_absolute_symlink_with_parent_traversal(self) -> None:
+        archive_path = self.root / "absolute-link-parent.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            link = tarfile.TarInfo("link")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "/tmp/../../outside"
+            archive.addfile(link)
+        with self.assertRaisesRegex(BACKUP.BackupError, "unsafe symlink"):
+            BACKUP.validate_archive(archive_path, allow_absolute_symlinks=True)
+
     def test_volume_archive_rejects_escaping_links_and_paths_beneath_links(self) -> None:
         escaping = self.root / "escaping-link.tar"
         with tarfile.open(escaping, "w") as archive:
@@ -783,7 +896,10 @@ class OfflineBackupValidationTests(unittest.TestCase):
         self.assertIn("--acls", args)
 
         archive = self.root / "volume.tar"
-        archive.write_bytes(b"synthetic")
+        with tarfile.open(archive, "w") as target:
+            directory = tarfile.TarInfo(".")
+            directory.type = tarfile.DIRTYPE
+            target.addfile(directory)
         with patch.object(BACKUP, "run") as run:
             BACKUP.restore_docker_volume("workspace-root", IMAGE, archive)
         command = run.call_args.args[0]
@@ -791,6 +907,21 @@ class OfflineBackupValidationTests(unittest.TestCase):
         self.assertIn("type=volume,source=workspace-root,target=/volume", command)
         self.assertIn(f"type=bind,source={archive.resolve()},target=/archive.tar,readonly", command)
         self.assertIn("--read-only", command)
+
+    def test_volume_restore_rejects_archive_entries_beneath_absolute_symlinks_before_running_docker(self) -> None:
+        archive_path = self.root / "unsafe-volume.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            link = tarfile.TarInfo("link")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "/tmp/outside"
+            archive.addfile(link)
+            child = tarfile.TarInfo("link/child")
+            child.size = 1
+            archive.addfile(child, io.BytesIO(b"x"))
+        with patch.object(BACKUP, "run") as run:
+            with self.assertRaisesRegex(BACKUP.BackupError, "path beneath a symlink"):
+                BACKUP.restore_docker_volume("workspace-root", IMAGE, archive_path)
+            run.assert_not_called()
 
     def test_volume_restore_journal_replays_rollback_after_interruption(self) -> None:
         journal = self.root / "journal.json"

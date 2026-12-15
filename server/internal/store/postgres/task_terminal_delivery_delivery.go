@@ -234,7 +234,7 @@ func (s *Store) PublishTaskTerminalDeliveryReply(ctx context.Context, ready app.
 				!bytes.Equal(stored.ResponseSHA256, requested.ResponseSHA256) {
 				return domain.NewError(domain.CodeIdempotencyConflict, "Task terminal delivery was published with another response")
 			}
-			matches, err := taskTerminalDeliveryPublishedMessageMatchesInTx(ctx, tx, stored, content)
+			matches, err := s.taskTerminalDeliveryPublishedMessageMatchesInTx(ctx, tx, stored, content)
 			if err != nil {
 				return err
 			}
@@ -249,6 +249,24 @@ func (s *Store) PublishTaskTerminalDeliveryReply(ctx context.Context, ready app.
 			!bytes.Equal(stored.ResponseCiphertext, requested.ResponseCiphertext) ||
 			!bytes.Equal(stored.ResponseSHA256, requested.ResponseSHA256) {
 			return nil
+		}
+		blockedReason, err := taskConversationDeliveryBlockedReason(ctx, tx, stored.TaskID, stored.OwnerID)
+		if err != nil {
+			return err
+		}
+		if blockedReason != "" {
+			changed, err := tx.Exec(ctx, `UPDATE task_terminal_delivery_outbox
+SET state='invalidated',blocked_reason='privacy_context_blocked',lease_owner=NULL,lease_expires_at=NULL,updated_at=clock_timestamp()
+WHERE id=$1 AND state='reply_ready' AND claim_generation=$2 AND response_ciphertext=$3 AND response_sha256=$4`,
+				stored.ID, stored.ClaimGeneration, stored.ResponseCiphertext, stored.ResponseSHA256)
+			if err != nil {
+				return fmt.Errorf("record blocked Task terminal delivery: %w", err)
+			}
+			if changed.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeConflict, "Task terminal delivery changed before privacy block")
+			}
+			_, err = markTaskConversationDeliveryBlockedInTx(ctx, tx, stored.TaskID, stored.OwnerID)
+			return err
 		}
 		current, err := taskTerminalDeliveryCurrentAndAuthorizedInTx(ctx, tx, stored)
 		if err != nil {
@@ -299,7 +317,7 @@ WHERE id=$1 AND state='reply_ready' AND response_ciphertext=$2 AND response_sha2
 			return nil
 		case taskOutcomePublicationReplay:
 			stored.PublishedMessageID = publication.MessageID
-			matches, err := taskTerminalDeliveryPublishedMessageMatchesInTx(ctx, tx, stored, content)
+			matches, err := s.taskTerminalDeliveryPublishedMessageMatchesInTx(ctx, tx, stored, content)
 			if err != nil {
 				return err
 			}
@@ -327,8 +345,17 @@ WHERE id=$1 AND state='reply_ready' AND response_ciphertext=$2 AND response_sha2
 		default:
 			return domain.NewError(domain.CodeConflict, "Task outcome publication disposition is invalid")
 		}
+		messageIdentity := taskAssistantOutputIdentity(taskAssistantOutputKindMessage, stored.OwnerID, stored.TaskID,
+			stored.ConversationID, messageID, "", stored.TaskRevision)
+		messageRecord, err := s.sealTaskAssistantOutput(messageIdentity, content)
+		if err != nil {
+			return err
+		}
+		if err := s.saveTaskAssistantOutput(ctx, tx, messageIdentity, messageRecord); err != nil {
+			return err
+		}
 		message := conversation.Message{ID: messageID, OwnerID: stored.OwnerID, ActorID: stored.InitiatorID,
-			ConversationID: stored.ConversationID, Role: conversation.RoleAssistant, Content: content,
+			ConversationID: stored.ConversationID, Role: conversation.RoleAssistant, Content: messageRecord.Projection,
 			TaskID: stored.TaskID, SourceKind: "task", DeliveryStatus: conversation.DeliveryApplied}
 		if err := insertMessage(ctx, tx, message); err != nil {
 			return err
@@ -674,13 +701,14 @@ type taskTerminalDeliveryValidationFacts struct {
 func (s *Store) readTaskTerminalDeliveryValidationFactsInTx(ctx context.Context, tx pgx.Tx,
 	claim TaskTerminalDeliveryClaim, result string) (taskTerminalDeliveryValidationFacts, error) {
 	var state string
+	var reviewMode string
 	var reportRaw, artifactProofsRaw, snapshotProofRaw []byte
-	err := tx.QueryRow(ctx, `SELECT validation_state,review_report,artifact_content_evidence,final_workspace_snapshot_proof
+	err := tx.QueryRow(ctx, `SELECT validation_state,review_mode,review_report,artifact_content_evidence,final_workspace_snapshot_proof
 FROM task_validation_reviews
 WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=$4
   AND result_sha256=$5 AND claim_generation=$6 AND state='reviewed' FOR SHARE`,
 		claim.TaskID, claim.OwnerID, claim.TaskRevision, claim.SourceEventSequence,
-		claim.ResultSHA256, claim.ValidationClaimGeneration).Scan(&state, &reportRaw, &artifactProofsRaw, &snapshotProofRaw)
+		claim.ResultSHA256, claim.ValidationClaimGeneration).Scan(&state, &reviewMode, &reportRaw, &artifactProofsRaw, &snapshotProofRaw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeConflict, "Task validation source changed")
 	}
@@ -688,7 +716,9 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=
 		return taskTerminalDeliveryValidationFacts{}, fmt.Errorf("read Task terminal delivery validation source: %w", err)
 	}
 	validationState := app.TaskValidationState(state)
-	if !app.ValidTaskValidationState(validationState) || len(reportRaw) == 0 || len(reportRaw) > app.MaxTaskValidationReviewReportBytes ||
+	if !app.ValidTaskValidationState(validationState) ||
+		(reviewMode != string(app.TaskValidationReviewSameModel) && reviewMode != string(app.TaskValidationReviewCrossFamily)) ||
+		len(reportRaw) == 0 || len(reportRaw) > app.MaxTaskValidationReviewReportBytes ||
 		len(artifactProofsRaw) == 0 || len(artifactProofsRaw) > app.MaxTaskValidationReviewArtifactProofBytes {
 		return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeInvalidState, "stored Task validation delivery facts are invalid")
 	}
@@ -757,7 +787,8 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=
 	if err != nil {
 		return taskTerminalDeliveryValidationFacts{}, fmt.Errorf("encode Task terminal delivery artifact evidence: %w", err)
 	}
-	verdictDigest, err := taskValidationDeliveryVerdictDigest(reviewClaim, verdict, evaluations, canonicalReport, canonicalProofs)
+	verdictDigest, err := taskValidationDeliveryVerdictDigest(reviewClaim, app.TaskValidationReviewMode(reviewMode), verdict, evaluations,
+		canonicalReport, canonicalProofs)
 	if err != nil || !bytes.Equal(verdictDigest, claim.VerdictSHA256) {
 		return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeConflict, "Task validation verdict digest changed")
 	}
@@ -916,19 +947,27 @@ WHERE id=$1 AND state='pending' AND response_ciphertext=$2 AND response_sha256=$
 	return nil
 }
 
-func taskTerminalDeliveryPublishedMessageMatchesInTx(ctx context.Context, tx pgx.Tx,
+func (s *Store) taskTerminalDeliveryPublishedMessageMatchesInTx(ctx context.Context, tx pgx.Tx,
 	claim TaskTerminalDeliveryClaim, content string) (bool, error) {
-	var matches bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (
- SELECT 1 FROM conversation_messages message
- WHERE message.id=$1 AND message.task_id=$2 AND message.owner_id=$3 AND message.actor_id=$4
-   AND message.conversation_id=$5 AND message.role='assistant' AND message.content=$6
-   AND message.source_kind='task' AND message.delivery_status='applied'
-)`, claim.PublishedMessageID, claim.TaskID, claim.OwnerID, claim.InitiatorID, claim.ConversationID, content).Scan(&matches)
+	var projection string
+	err := tx.QueryRow(ctx, `SELECT message.content FROM conversation_messages message
+WHERE message.id=$1 AND message.task_id=$2 AND message.owner_id=$3 AND message.actor_id=$4
+  AND message.conversation_id=$5 AND message.role='assistant'
+  AND message.source_kind='task' AND message.delivery_status='applied'`,
+		claim.PublishedMessageID, claim.TaskID, claim.OwnerID, claim.InitiatorID, claim.ConversationID).Scan(&projection)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("verify published Task terminal delivery message: %w", err)
 	}
-	return matches, nil
+	identity := taskAssistantOutputIdentity(taskAssistantOutputKindMessage, claim.OwnerID, claim.TaskID,
+		claim.ConversationID, claim.PublishedMessageID, "", claim.TaskRevision)
+	opened, found, err := s.readTaskAssistantOutput(ctx, tx, identity, projection)
+	if err != nil {
+		return false, err
+	}
+	return found && opened == content, nil
 }
 
 func validTerminalDeliveryMessage(content string) bool {

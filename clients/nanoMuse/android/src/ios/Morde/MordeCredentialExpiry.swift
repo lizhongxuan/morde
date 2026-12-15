@@ -1562,7 +1562,7 @@ struct MordeTaskEventCursor: Equatable, Sendable {
 enum MordeTaskEventSnapshotPolicy {
     static func requiresRefresh(type: String) -> Bool {
         ["task.status", "task.step", "task.operation", "task.message", "task.batch_item",
-         "task.artifact", "task.waiting_user", "task.response", "task.result", "task.plan", "task.priority"].contains(type)
+         "task.artifact", "task.waiting_user", "task.wait", "task.response", "task.result", "task.plan", "task.priority"].contains(type)
     }
 }
 
@@ -1575,6 +1575,7 @@ struct MordeTaskAgentExecution: Decodable, Equatable, Identifiable, Sendable {
     let role: String
     let status: String
     let observed_at: String?
+    let activity_progressed_at: String?
     let activity_phase: String?
     let activity_state: String?
 }
@@ -1974,7 +1975,9 @@ struct MordeClientMessage: Decodable, Equatable, Identifiable {
     var displayTaskRevision: Int64? { output_task_revision ?? task_revision }
     var displayResultEventSequence: Int64? { output_result_event_sequence ?? result_event_sequence }
     var isTaskStartPlan: Bool { role == "assistant" && message_kind == "task_start_plan" }
-    var isTerminalAssistantAnswer: Bool { role == "assistant" && !isTaskStartPlan && displayStatus == "completed" }
+    var isTaskProgress: Bool { role == "assistant" && message_kind == "task_progress" }
+    var isTaskInterimUpdate: Bool { isTaskStartPlan || isTaskProgress }
+    var isTerminalAssistantAnswer: Bool { role == "assistant" && !isTaskInterimUpdate && displayStatus == "completed" }
     var visibleToolActivity: MordeMessageToolActivity? {
         guard role == "user", let tool_activity, tool_activity.isSupported else { return nil }
         return tool_activity
@@ -2066,12 +2069,132 @@ struct MordeProjectConversationMessage: Decodable, Identifiable {
     }
 }
 
+struct MordeConversationTurnGatePage: Decodable, Equatable {
+    let items: [MordeConversationTurnGate]
+}
+
+struct MordeConversationTurnGate: Decodable, Equatable, Identifiable {
+    let gate_id: String
+    let version: Int64
+    let kind: String
+    var status: String
+    let question: String?
+
+    var id: String { gate_id }
+
+    func markedAnswered() -> MordeConversationTurnGate {
+        var value = self
+        value.status = "answered"
+        return value
+    }
+}
+
+struct MordeConversationTurnGateResponse: Decodable, Equatable {
+    let gate_id: String
+    let version: Int64
+    let kind: String
+    let status: String
+    let replayed: Bool
+}
+
+enum MordeConversationTurnGateLoadStatus: Equatable {
+    case loading
+    case loaded
+    case failed
+}
+
+struct MordeConversationTurnGateLoad: Equatable {
+    var status: MordeConversationTurnGateLoadStatus
+    var gates: [MordeConversationTurnGate]
+}
+
+enum MordeConversationTurnGatePolicy {
+    static func messageKey(projectID: String?, conversationID: String, messageID: String) -> String? {
+        guard MordeProjectPolicy.hasValidConversationID(conversationID),
+              messageID.range(of: #"^m[a-z0-9]{7}$"#, options: .regularExpression) != nil else { return nil }
+        if let projectID, !MordeProjectPolicy.hasValidID(projectID) { return nil }
+        return "\(projectID ?? "personal"):\(conversationID):\(messageID)"
+    }
+
+    static func listPath(projectID: String?, conversationID: String, messageID: String) -> String? {
+        guard messageKey(projectID: projectID, conversationID: conversationID, messageID: messageID) != nil else { return nil }
+        if let projectID {
+            return "/api/projects/\(projectID)/conversations/\(conversationID)/messages/\(messageID)/turn-gates"
+        }
+        return "/api/conversations/\(conversationID)/messages/\(messageID)/turn-gates"
+    }
+
+    static func responsePath(projectID: String?, conversationID: String, messageID: String,
+                             gateID: String) -> String? {
+        guard let base = listPath(projectID: projectID, conversationID: conversationID, messageID: messageID),
+              MordeTaskResponsePolicy.hasValidRequestID(gateID) else { return nil }
+        return "\(base)/\(gateID)/responses"
+    }
+
+    static func isEligibleMessage(_ message: MordeClientMessage, conversationID: String,
+                                  currentActorID: String?) -> Bool {
+        message.id.range(of: #"^m[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+            message.conversation_id == conversationID && MordeProjectPolicy.hasValidConversationID(conversationID) &&
+            message.role == "user" && message.routing_status == "waiting_user" &&
+            message.local_send_status == nil && message.actor_id == currentActorID && currentActorID != nil
+    }
+
+    static func validatedClarifications(_ gates: [MordeConversationTurnGate]) -> [MordeConversationTurnGate]? {
+        guard gates.count <= 128 else { return nil }
+        let clarifications = gates.filter { $0.kind == "clarification" }
+        guard clarifications.allSatisfy(isPendingClarification),
+              Set(clarifications.map(\.gate_id)).count == clarifications.count else { return nil }
+        return clarifications
+    }
+
+    static func isPendingClarification(_ gate: MordeConversationTurnGate) -> Bool {
+        guard gate.kind == "clarification", gate.status == "pending", gate.version > 0,
+              MordeTaskResponsePolicy.hasValidRequestID(gate.gate_id), let question = gate.question else { return false }
+        return !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !question.contains("\0") && question.unicodeScalars.count <= 4096
+    }
+
+    static func canSubmitAnswer(_ answer: String, for gate: MordeConversationTurnGate) -> Bool {
+        isPendingClarification(gate) && MordeTaskResponsePolicy.hasValidAnswer(answer)
+    }
+}
+
 struct MordeTaskOutcomeProjection: Decodable, Hashable {
+    private enum CodingKeys: String, CodingKey {
+        case version, state, task_revision, kind, message_id, confirmation
+    }
+
     let version: Int
     let state: String
     let task_revision: Int64
     let kind: String
     let message_id: String
+    let confirmation: MordeTaskOutcomeConfirmationProjection?
+
+    init(version: Int, state: String, task_revision: Int64, kind: String, message_id: String,
+         confirmation: MordeTaskOutcomeConfirmationProjection? = nil) {
+        self.version = version
+        self.state = state
+        self.task_revision = task_revision
+        self.kind = kind
+        self.message_id = message_id
+        self.confirmation = confirmation
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(Int.self, forKey: .version)
+        state = try container.decode(String.self, forKey: .state)
+        task_revision = try container.decode(Int64.self, forKey: .task_revision)
+        kind = try container.decode(String.self, forKey: .kind)
+        message_id = try container.decode(String.self, forKey: .message_id)
+        confirmation = try container.decodeIfPresent(MordeTaskOutcomeConfirmationProjection.self, forKey: .confirmation)
+    }
+}
+
+struct MordeTaskOutcomeConfirmationProjection: Decodable, Hashable {
+    let state: String
+    let confirmed_at: String?
 }
 
 struct MordeConversationFinalReceipt: Hashable {
@@ -2093,7 +2216,7 @@ struct MordeConversationFinalReceipt: Hashable {
               revision >= 0, desiredRevision == nil || desiredRevision == revision,
               MordeProjectPolicy.hasValidConversationID(conversationID), MordeTaskResponsePolicy.hasValidTaskID(taskID),
               message.id.range(of: #"^m[a-z0-9]{7}$"#, options: .regularExpression) != nil,
-              message.conversation_id == conversationID, message.role == "assistant", !message.isTaskStartPlan,
+              message.conversation_id == conversationID, message.role == "assistant", !message.isTaskInterimUpdate,
               message.delivery_status == "applied", message.status == nil, message.local_send_status == nil,
               message.output_status == nil || message.output_status == "completed" else { return nil }
         if let formalOutcome {
@@ -2111,12 +2234,14 @@ struct MordeConversationFinalReceipt: Hashable {
         let fromSnapshot = confirmed?.id == message.id && confirmed?.conversation_id == conversationID &&
             confirmed?.displayStatus == "completed" && confirmed?.displayTaskRevision == revision &&
             confirmed?.displayResultEventSequence != nil
+        let fromRelatedOutcome = message.related_task_id == taskID && message.task_id == nil &&
+            message.duplicate_of_message_id == nil && formalOutcome != nil
         // Older terminal-outbox replies have no row-level revision. The
         // server matches exact published evidence before accepting them.
         let terminalCandidate = terminal && message.task_id == taskID &&
             (message.output_task_revision == nil || message.output_task_revision == revision) &&
             (confirmed?.displayTaskRevision != revision || confirmed?.displayStatus != "completed" || confirmed?.id == message.id)
-        guard fromBatch || fromSnapshot || terminalCandidate else { return nil }
+        guard fromBatch || fromSnapshot || terminalCandidate || fromRelatedOutcome else { return nil }
         return Self(conversationID: conversationID, taskID: taskID, revision: revision, messageID: message.id)
     }
 
@@ -2129,7 +2254,7 @@ struct MordeConversationFinalReceipt: Hashable {
         guard MordeProjectPolicy.hasValidConversationID(conversationID),
               message.id.range(of: #"^m[a-z0-9]{7}$"#, options: .regularExpression) != nil,
               message.conversation_id == conversationID, message.actor_id == actorID,
-              (message.sequence ?? 0) > 0, message.role == "assistant", !message.isTaskStartPlan,
+              (message.sequence ?? 0) > 0, message.role == "assistant", !message.isTaskInterimUpdate,
               message.delivery_status == "applied", message.status == nil, message.local_send_status == nil,
               message.output_status == nil || message.output_status == "completed" else { return [] }
 
@@ -2224,6 +2349,11 @@ struct MordeConversationMessageSourceLine: Equatable, Identifiable {
 }
 
 enum MordeConversationMessageSourcePresentation {
+    static func lines(for message: MordeClientMessage, userMessages: [MordeClientMessage]) -> [MordeConversationMessageSourceLine] {
+        guard !message.isTaskProgress else { return [] }
+        return lines(message.sources, userMessages: userMessages)
+    }
+
     static func lines(_ sources: [MordeClientMessageSource]?, userMessages: [MordeClientMessage]) -> [MordeConversationMessageSourceLine] {
         (sources ?? []).map { source in
             let originatingMessage = userMessages.first {
@@ -2362,7 +2492,7 @@ enum MordeConversationVariantPresentation {
         case .regenerateText:
             return message.isTerminalAssistantAnswer
         case .continueGeneration:
-            return message.role == "assistant" && !message.isTaskStartPlan &&
+            return message.role == "assistant" && !message.isTaskInterimUpdate &&
                 message.displayStatus == "interrupted" && message.task_id != nil
         }
     }
@@ -2507,12 +2637,53 @@ enum MordeConversationMessageOrder {
     }
 }
 
+struct MordeTaskPrivacyFence {
+    private var scope: String?
+    private var blockedTaskIDs: Set<String> = []
+
+    static func isBlocked(_ reason: String?) -> Bool {
+        guard let reason else { return false }
+        return !reason.isEmpty
+    }
+
+    mutating func observe(taskID: String, reason: String?, scope: String) -> Bool {
+        if self.scope != scope {
+            self.scope = scope
+            blockedTaskIDs.removeAll()
+        }
+        guard Self.isBlocked(reason) else { return false }
+        return blockedTaskIDs.insert(taskID).inserted
+    }
+
+    func contains(taskID: String, scope: String) -> Bool {
+        self.scope == scope && blockedTaskIDs.contains(taskID)
+    }
+
+    func blockedIDs(scope: String) -> Set<String> {
+        self.scope == scope ? blockedTaskIDs : []
+    }
+
+    static func visibleMessages(_ messages: [MordeClientMessage], blockedTaskIDs: Set<String>) -> [MordeClientMessage] {
+        messages.map { message in
+            let blocked = message.role == "assistant" && (message.task_id.map(blockedTaskIDs.contains) == true ||
+                message.related_task_id.map(blockedTaskIDs.contains) == true ||
+                (message.sources ?? []).contains { blockedTaskIDs.contains($0.task_id) })
+            guard blocked else { return message }
+            return MordeClientMessage(id: message.id, conversation_id: message.conversation_id, sequence: message.sequence,
+                task_id: message.task_id, message_kind: message.message_kind, role: message.role,
+                content: NSLocalizedString("Task result delivery was interrupted because privacy settings changed. Start a new empty conversation and describe your request again.", comment: "Blocked task delivery"),
+                delivery_status: message.delivery_status, created_at: message.created_at,
+                related_task_id: message.related_task_id, owner_id: message.owner_id, actor_id: message.actor_id)
+        }
+    }
+}
+
 enum MordeTaskSnapshotMessageMerge {
     /// Reconcile a task's assistant snapshot with its current task state before presenting it.
     /// A late snapshot can still say `streaming` after the task has already reached a terminal
     /// state; keeping that status would make the chat claim that generation is still in progress.
     static func reconcilingStreamingSnapshot(_ snapshot: MordeClientMessage?, taskStatus: String) -> MordeClientMessage? {
-        guard let snapshot, snapshot.role == "assistant", !snapshot.isTaskStartPlan,
+        guard let snapshot, snapshot.role == "assistant", !snapshot.isTaskInterimUpdate,
               snapshot.displayStatus == "streaming" else {
             return snapshot
         }
@@ -2546,20 +2717,20 @@ enum MordeTaskSnapshotMessageMerge {
 
     static func shouldIncludeSnapshot(resultMessagePending: Bool?, resultMessagePublished: Bool?, status: String?,
                                       messageKind: String? = nil) -> Bool {
-        guard messageKind != "task_start_plan" else { return false }
+        guard messageKind != "task_start_plan", messageKind != "task_progress" else { return false }
         if status == "interrupted" { return true }
         return resultMessagePublished != true && (resultMessagePending != true || status == "streaming")
     }
 
     static func shouldShowTaskResult(resultMessagePending: Bool?, resultMessagePublished: Bool?,
                                      messageKind: String? = nil) -> Bool {
-        guard messageKind != "task_start_plan" else { return true }
+        guard messageKind != "task_start_plan", messageKind != "task_progress" else { return true }
         return resultMessagePending != true && resultMessagePublished != true
     }
 
     static func shouldDiscardPublishedSynthetic(_ message: MordeClientMessage, taskID: String,
                                                 currentRevision: Int64?, published: Bool?) -> Bool {
-        guard !message.isTaskStartPlan, published == true, message.role == "assistant", message.task_id == taskID,
+        guard !message.isTaskInterimUpdate, published == true, message.role == "assistant", message.task_id == taskID,
               message.output_status == nil, message.status != nil, message.displayStatus != "interrupted",
               message.sources?.isEmpty ?? true,
               let currentRevision, let revision = message.displayTaskRevision else { return false }
@@ -2570,7 +2741,7 @@ enum MordeTaskSnapshotMessageMerge {
 
     static func sourceCoversSnapshot(_ source: MordeClientMessageSource, snapshot: MordeClientMessage,
                                      taskID: String) -> Bool {
-        guard !snapshot.isTaskStartPlan, snapshot.displayStatus == "completed", let revision = snapshot.displayTaskRevision,
+        guard !snapshot.isTaskInterimUpdate, snapshot.displayStatus == "completed", let revision = snapshot.displayTaskRevision,
               let eventSequence = snapshot.displayResultEventSequence else { return false }
         return source.task_id == taskID && source.task_revision == revision && source.event_sequence == eventSequence
     }
@@ -2578,7 +2749,7 @@ enum MordeTaskSnapshotMessageMerge {
     static func preservingInterrupted(_ previous: [MordeClientMessage], in current: [MordeClientMessage],
                                       conversationID: String) -> [MordeClientMessage] {
         var values = current
-        for snapshot in previous where snapshot.role == "assistant" && !snapshot.isTaskStartPlan && snapshot.displayStatus == "interrupted" &&
+        for snapshot in previous where snapshot.role == "assistant" && !snapshot.isTaskInterimUpdate && snapshot.displayStatus == "interrupted" &&
             snapshot.output_status == nil && snapshot.conversation_id == conversationID {
             guard let taskID = snapshot.task_id, !values.contains(where: { $0.id == snapshot.id }) else { continue }
             values = merge(values, snapshot: snapshot, taskID: taskID, conversationID: conversationID)
@@ -2589,7 +2760,7 @@ enum MordeTaskSnapshotMessageMerge {
     static func deduplicatingPublished(_ messages: [MordeClientMessage]) -> [MordeClientMessage] {
         let sources = messages.flatMap { $0.sources ?? [] }
         return messages.filter { message in
-            guard message.role == "assistant", !message.isTaskStartPlan, message.displayStatus == "completed",
+            guard message.role == "assistant", !message.isTaskInterimUpdate, message.displayStatus == "completed",
                   message.sources?.isEmpty ?? true, let taskID = message.task_id else { return true }
             return !sources.contains { sourceCoversSnapshot($0, snapshot: message, taskID: taskID) }
         }
@@ -2599,7 +2770,7 @@ enum MordeTaskSnapshotMessageMerge {
                       taskID: String, conversationID: String) -> [MordeClientMessage] {
         guard let snapshot,
               snapshot.role == "assistant",
-              !snapshot.isTaskStartPlan,
+              !snapshot.isTaskInterimUpdate,
               snapshot.task_id == taskID,
               snapshot.conversation_id == conversationID,
               let status = snapshot.displayStatus,
@@ -2608,13 +2779,13 @@ enum MordeTaskSnapshotMessageMerge {
         if messages.contains(where: { message in
             message.sources?.contains(where: { sourceCoversSnapshot($0, snapshot: snapshot, taskID: taskID) }) == true
         }) {
-            return messages.filter { $0.id != snapshot.id || $0.isTaskStartPlan || $0.sources?.isEmpty == false }
+            return messages.filter { $0.id != snapshot.id || $0.isTaskInterimUpdate || $0.sources?.isEmpty == false }
         }
 
         var merged = messages
         if let index = merged.firstIndex(where: { $0.id == snapshot.id }) {
             let existing = merged[index]
-            if existing.isTaskStartPlan { return merged }
+            if existing.isTaskInterimUpdate { return merged }
             if existing.sources?.isEmpty == false { return merged }
             guard existing.role == "assistant", existing.conversation_id.map({ $0 == conversationID }) ?? true,
                   existing.task_id.map({ $0 == taskID }) ?? true else { return merged }
@@ -2768,8 +2939,8 @@ enum MordeTaskStartPresentation {
 enum MordeTaskStatusPresentation {
     // nanoMuse: Keep the localized string lookup keys beside the wire status mapping.
     static func localizationKey(status: String, waitingReason: String? = nil,
-                                stopRequestStatus: String? = nil) -> String {
-        switch label(status: status, waitingReason: waitingReason, stopRequestStatus: stopRequestStatus) {
+                                stopRequestStatus: String? = nil, attentionReason: String? = nil) -> String {
+        switch label(status: status, waitingReason: waitingReason, stopRequestStatus: stopRequestStatus, attentionReason: attentionReason) {
         case "排队中": return "Queued"
         case "运行中": return "Running"
         case "等你审批": return "Waiting for approval"
@@ -2787,6 +2958,10 @@ enum MordeTaskStatusPresentation {
         case "所需电脑文件暂不可用": return "Required workspace is unavailable"
         case "电脑操作结果待核对": return "Computer operation result needs review"
         case "等待外部条件": return "Waiting for external conditions"
+        case "等待步骤条件": return "Waiting for step conditions"
+        case "等待来源需要处理": return "Waiting source needs attention"
+        case "任务授权需要处理": return "Task authorization needs attention"
+        case "等待期限已到": return "Waiting deadline reached"
         case "外部等待已超时": return "External wait expired"
         case "任务已绑定其他云端电脑，无法安全切换；请为新目标另发起任务。":
             return "Task is bound to another cloud computer; start a new task for the new target."
@@ -2818,9 +2993,21 @@ enum MordeTaskStatusPresentation {
         }
     }
 
-    static func label(status: String, waitingReason: String? = nil, stopRequestStatus: String? = nil) -> String {
+    static func label(status: String, waitingReason: String? = nil, stopRequestStatus: String? = nil,
+                      attentionReason: String? = nil) -> String {
+        if ["queued", "running", "waiting_user", "paused"].contains(status) {
+            switch attentionReason {
+            case "step_wait_source_changed": return "等待来源需要处理"
+            case "step_wait_authorization_changed": return "任务授权需要处理"
+            case "step_wait_deadline_reached": return "等待期限已到"
+            default: break
+            }
+        }
         switch status {
-        case "queued": return waitingReason == "external_conditions" ? "等待外部条件" : "排队中"
+        case "queued":
+            if waitingReason == "external_conditions" { return "等待外部条件" }
+            if waitingReason == "plan_step_waits" { return "等待步骤条件" }
+            return "排队中"
         case "running": return "运行中"
         case "waiting_user":
             if waitingReason == "approval_required" { return "等你审批" }
@@ -2903,11 +3090,15 @@ enum MordeRoutingPresentation {
         case "routing_context_unavailable": return "Task context unavailable"
         case "routing_action_unavailable": return "Unable to update the task"
         case "message_too_long": return "Message and context exceed the model input limit; the original is retained. Shorten and send again."
+        case "partial_reply_interrupted": return "The reply was interrupted and may be incomplete. Start a new empty conversation and describe your request again."
+        case "privacy_context_reset_required": return "This conversation cannot continue. Start a new empty conversation and describe your request again."
         default: return "Message processing failed"
         }
     }
 
-    static func canRetryProcessing(_ reason: String?) -> Bool { reason != "message_too_long" }
+    static func canRetryProcessing(_ reason: String?) -> Bool {
+        reason != "message_too_long" && reason != "partial_reply_interrupted" && reason != "privacy_context_reset_required"
+    }
 
     static func canRetryProcessing(taskID: String?, relatedTaskID: String?, duplicateOfMessageID: String?,
                                    routingStatus: String?, failureReason: String?) -> Bool {

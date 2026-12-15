@@ -82,6 +82,10 @@ func newHistoricalTerminalModelKeyFixture(t *testing.T) terminalDeliveryModelInt
 	t.Helper()
 	ctx := context.Background()
 	f := newTerminalDeliveryModelIntegrationFixture(t)
+	// Store assistant outputs and model responses share the production data key.
+	// The common terminal-delivery fixture initializes its Store key first, so
+	// reuse it here rather than introduce a second key for this retained response.
+	f.sealer = f.store.operationResultSealer.Load()
 	client := &terminalDeliveryModelClientIntegration{response: app.ModelResponse{Text: "Synthetic provider explanation.",
 		StopReason: "stop", ProviderReportedModel: "test-model", Usage: app.ModelUsage{Known: true, InputTokens: 24, OutputTokens: 12}}}
 	gateway, err := app.NewModelGatewayService(f.store, terminalDeliveryModelResolverIntegration{version: f.modelVersion}, client, f.projectBudgets)

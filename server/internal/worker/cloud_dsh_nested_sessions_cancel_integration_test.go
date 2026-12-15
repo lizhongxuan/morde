@@ -81,7 +81,7 @@ func TestCloudDSHNestedTaskCancellationLeavesIndependentTaskRunning(t *testing.T
 	executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 		SupervisorID: supervisorID, AccountRuntimes: runtimes, Instances: instances, Checkpoints: checkpoints,
 		Models: model, ToolCapabilities: cloudDSHTestToolCapability{allowed: true},
-		Tools: tools, Children: children, Completion: &parentSiblingCancelCompletion{store: store},
+		Tools: tools, Children: children, SummarySealer: sealer, Completion: &parentSiblingCancelCompletion{store: store},
 	})
 	if err != nil {
 		t.Fatal(err)

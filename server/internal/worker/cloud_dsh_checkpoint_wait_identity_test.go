@@ -51,8 +51,12 @@ func TestCloudDSHCheckpointWaitToolIdentity(t *testing.T) {
 		tools[1]["wait_capable"] = true
 		assertSelection(t, tools, false)
 	})
-	t.Run("missing tool", func(t *testing.T) {
-		assertSelection(t, cloudDSHToolPayload(definitions[:1]), false)
+	t.Run("removed tool", func(t *testing.T) {
+		removed := cloudDSHReadTool()
+		payload := checkpoint(cloudDSHToolPayload([]app.AgentToolDefinition{removed}))
+		if _, _, err := cloudDSHCheckpointToolSelection(payload, definitions[:1]); err == nil {
+			t.Fatal("checkpoint tool no longer authorized by the current catalog was accepted")
+		}
 	})
 
 	full, valid := cloudDSHToolDefinitionsSummary(definitions)

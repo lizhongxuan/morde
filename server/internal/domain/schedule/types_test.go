@@ -8,6 +8,28 @@ import (
 	"morde/server/internal/domain/task"
 )
 
+func TestBudgetProtectionRequiresVersionedCalibratedLimits(t *testing.T) {
+	initial := task.Budget{ActiveSeconds: 60, ToolCalls: 10, ModelTokens: 1000}
+	valid := BudgetProtection{CalibrationVersion: "calibration-2026-01", WindowSeconds: 3600,
+		MaxActiveSeconds: 60, MaxToolCalls: 10, MaxModelTokens: 1000}
+	if err := valid.Validate(initial); err != nil {
+		t.Fatalf("valid schedule protection: %v", err)
+	}
+	for _, invalid := range []BudgetProtection{
+		{},
+		{CalibrationVersion: "calibration-2026-01", WindowSeconds: 0, MaxActiveSeconds: 60, MaxToolCalls: 10, MaxModelTokens: 1000},
+		{CalibrationVersion: "calibration-2026-01", WindowSeconds: 3600, MaxActiveSeconds: 59, MaxToolCalls: 10, MaxModelTokens: 1000},
+		{CalibrationVersion: "calibration-2026-01", WindowSeconds: 3600, MaxActiveSeconds: 60, MaxToolCalls: 10, MaxModelTokens: 999},
+	} {
+		if err := invalid.Validate(initial); err == nil {
+			t.Fatalf("invalid schedule protection %#v was accepted", invalid)
+		}
+	}
+	if !SkipBudgetProtection.Valid() || SkipReason("overlap").Valid() == false || SkipReason("unexpected").Valid() {
+		t.Fatal("schedule run skip reason validation is incomplete")
+	}
+}
+
 func TestTimingValidationRequiresIANAZoneAndExplicitOnceOffset(t *testing.T) {
 	base := Timing{Kind: TimingOnce, RunAt: "2026-11-01T01:30:00-04:00", TimeZone: "America/New_York"}
 	if err := base.Validate(); err != nil {
@@ -22,6 +44,38 @@ func TestTimingValidationRequiresIANAZoneAndExplicitOnceOffset(t *testing.T) {
 		if err := invalid.Validate(); err == nil {
 			t.Fatalf("Validate(%#v) unexpectedly succeeded", invalid)
 		}
+	}
+}
+
+func TestFollowupSpecBindsExactExistingWait(t *testing.T) {
+	valid := FollowupSpec{ConversationID: "c1234567", TaskID: "q1234567", TaskRevision: 0,
+		WaitSequence: 1, EventType: "workspace_changed"}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid follow-up target: %v", err)
+	}
+	for name, mutate := range map[string]func(*FollowupSpec){
+		"conversation":  func(value *FollowupSpec) { value.ConversationID = "not-a-conversation" },
+		"task":          func(value *FollowupSpec) { value.TaskID = "not-a-task" },
+		"revision":      func(value *FollowupSpec) { value.TaskRevision = -1 },
+		"wait sequence": func(value *FollowupSpec) { value.WaitSequence = 0 },
+		"event type":    func(value *FollowupSpec) { value.EventType = "unknown_event" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := valid
+			mutate(&candidate)
+			if err := candidate.Validate(); err == nil {
+				t.Fatalf("invalid follow-up target %#v was accepted", candidate)
+			}
+		})
+	}
+}
+
+func TestFollowupRunStatusesMatchReceiptLifecycle(t *testing.T) {
+	if !RunFollowupPending.Valid() || !RunFollowupPending.Active() ||
+		!RunFollowupDispatched.Valid() || RunFollowupDispatched.Active() ||
+		!RunFollowupPaused.Valid() || RunFollowupPaused.Active() ||
+		!RunFollowupUnknown.Valid() || RunFollowupUnknown.Active() {
+		t.Fatal("Schedule follow-up Run statuses do not match their active lifecycle")
 	}
 }
 

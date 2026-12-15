@@ -179,7 +179,7 @@ func validateTask(value task.Task) error {
 		value.AgentEngineVersion != "" || value.AgentProfileVersion != "" || len(value.CheckpointDigest) != 0 {
 		return domain.InvalidArgument("task", "task fields are invalid")
 	}
-	if err := value.Budget.Validate(); err != nil {
+	if err := value.Budget.ValidateInitial(); err != nil {
 		return domain.InvalidArgument("budget", err.Error())
 	}
 	if value.Authorization.Kind == "" {

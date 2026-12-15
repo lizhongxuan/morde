@@ -19,14 +19,15 @@ const (
 )
 
 type Mutation struct {
-	OwnerID      string
-	MutationID   string
-	ObjectType   string
-	ObjectID     string
-	BaseRevision int64
-	Body         json.RawMessage
-	Delete       bool
-	RequestHash  []byte
+	OwnerID                      string
+	MutationID                   string
+	ObjectType                   string
+	ObjectID                     string
+	BaseRevision                 int64
+	Body                         json.RawMessage
+	Delete                       bool
+	RequestHash                  []byte
+	TaskExperienceSourceVerified bool
 }
 
 type MutationReceipt struct {

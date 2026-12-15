@@ -74,8 +74,17 @@ func (h *api) capabilities(c *gin.Context) {
 	if h.deps.ConversationDeliveryReceipts != nil {
 		features = append(features, "conversation_delivery_receipts_v1")
 	}
+	if h.deps.ResultReadReceipts != nil {
+		features = append(features, "conversation_result_read_receipts_v1")
+	}
+	if h.deps.ResultConfirmations != nil {
+		features = append(features, "conversation_result_confirmations_v1")
+	}
 	if conversationAutoRoutingAvailable {
 		features = append(features, "conversation_auto_routing_v1")
+		if h.deps.ConversationChanges != nil {
+			features = append(features, "conversation_change_stream_v1")
+		}
 	}
 	if h.deps.ProjectWorkItems != nil {
 		features = append(features, "project_work_items_v2")

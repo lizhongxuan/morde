@@ -1,3 +1,40 @@
+.assistant-page .conversation-read-notice {
+  width: min(100%, 560px);
+  margin: 32px auto 0;
+  padding: 20px;
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: 14px;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg, 20px);
+  background: var(--surface);
+  box-shadow: var(--shadow-soft, 0 8px 20px rgb(96 165 250 / 12%));
+}
+
+.assistant-page .message-list .conversation-read-notice {
+  width: 100%;
+  margin: 0;
+  padding: 16px 18px;
+}
+
+.assistant-page .conversation-read-notice-icon {
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  color: var(--danger-ink, #b91c1c);
+  border-radius: 14px;
+  background: var(--danger-bg, #fee2e2);
+}
+
+.assistant-page .conversation-read-notice-icon .morde-icon { width: 20px; height: 20px; }
+.assistant-page .conversation-read-notice-content { min-width: 0; }
+.assistant-page .conversation-read-notice-content strong { font-size: 15px; line-height: 1.5; }
+.assistant-page .conversation-read-notice-content p { margin: 4px 0 0; color: var(--muted-strong, #64748b); font-size: 13px; line-height: 1.6; }
+.assistant-page .conversation-read-notice-retry { gap: 6px; margin-top: 12px; }
+.assistant-page .conversation-read-notice-retry .morde-icon { width: 15px; height: 15px; }
+
 .assistant-page .task-panel-heading {
   min-height: 44px;
   padding: 7px 12px;

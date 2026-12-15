@@ -16,6 +16,18 @@ import (
 	"morde/server/internal/domain/task"
 )
 
+func TestTaskLeaseRenewDelayStaysInsideShortenedBudgetLease(t *testing.T) {
+	now := time.Date(2026, time.December, 6, 12, 0, 0, 0, time.UTC)
+	expiresAt := now.Add(6 * time.Second)
+	if got, want := taskLeaseRenewDelay(10*time.Second, &expiresAt, now), 2*time.Second; got != want {
+		t.Fatalf("renew delay = %s, want %s", got, want)
+	}
+	expiresAt = now.Add(3 * time.Millisecond)
+	if got, want := taskLeaseRenewDelay(10*time.Second, &expiresAt, now), time.Millisecond; got != want {
+		t.Fatalf("near-expiry renew delay = %s, want %s", got, want)
+	}
+}
+
 func TestTaskExecutionStoppedLogUsesSafeDiagnosticFields(t *testing.T) {
 	const rawError = "provider-token=must-not-be-logged"
 	err := cloudDSHToolExecutionFailure{
@@ -100,6 +112,7 @@ type taskLeaseStoreStub struct {
 	claim               func(context.Context, string, time.Duration) (task.Task, bool, error)
 	claimWithOwnerLimit func(context.Context, string, time.Duration, int) (task.Task, bool, error)
 	claimDueWait        func(context.Context, app.TaskHarnessWaitClaimRequest) (app.TaskHarnessWaitClaim, bool, error)
+	activeAttempt       func(context.Context, task.Task) error
 	renew               func(context.Context, string, string, int64, time.Duration) (task.Task, error)
 	mu                  sync.Mutex
 	claims              int
@@ -108,6 +121,13 @@ type taskLeaseStoreStub struct {
 	claimCalls          chan struct{}
 	dueClaimCalls       chan struct{}
 	renewCalls          chan struct{}
+}
+
+func (s *taskLeaseStoreStub) MarkTaskActiveAttemptStarted(ctx context.Context, value task.Task) error {
+	if s.activeAttempt != nil {
+		return s.activeAttempt(ctx, value)
+	}
+	return nil
 }
 
 func (s *taskLeaseStoreStub) ClaimDueHarnessWait(ctx context.Context, request app.TaskHarnessWaitClaimRequest) (app.TaskHarnessWaitClaim, bool, error) {
@@ -253,6 +273,49 @@ func TestTaskWorkerDispatchesInternalToolWithoutCallingTaskAgent(t *testing.T) {
 	}
 	if !internal.called || internal.claim.ID != claim.ID || dshCalls != 0 {
 		t.Fatalf("internal dispatch called=%t internal_task=%q dsh_calls=%d", internal.called, internal.claim.ID, dshCalls)
+	}
+}
+
+func TestTaskWorkerMarksActiveAttemptBeforeCallingExecutor(t *testing.T) {
+	events := make(chan string, 2)
+	store := &taskLeaseStoreStub{activeAttempt: func(_ context.Context, value task.Task) error {
+		if value.ID != "q1234567" || value.Lease.Owner != "worker-test" || value.Lease.Version != 1 {
+			t.Errorf("active attempt identity = %#v", value)
+		}
+		events <- "marked"
+		return nil
+	}}
+	worker := newTestTaskWorker(t, store, taskExecutorFunc(func(context.Context, task.Task) error {
+		events <- "executed"
+		return nil
+	}), time.Minute, time.Second)
+	expiresAt := time.Now().Add(time.Minute)
+	claimed := task.Task{ID: "q1234567", Status: task.StatusRunning,
+		Lease: task.Lease{Owner: "worker-test", Version: 1, ExpiresAt: &expiresAt}}
+	if err := worker.runClaimed(context.Background(), claimed); err != nil {
+		t.Fatalf("run claimed Task: %v", err)
+	}
+	if first, second := <-events, <-events; first != "marked" || second != "executed" {
+		t.Fatalf("Task execution events = %q, %q; want marker before executor", first, second)
+	}
+}
+
+func TestTaskWorkerDoesNotCallExecutorWhenActiveAttemptMarkerFails(t *testing.T) {
+	markerErr := errors.New("lease marker rejected")
+	store := &taskLeaseStoreStub{activeAttempt: func(context.Context, task.Task) error { return markerErr }}
+	executorCalls := 0
+	worker := newTestTaskWorker(t, store, taskExecutorFunc(func(context.Context, task.Task) error {
+		executorCalls++
+		return nil
+	}), time.Minute, time.Second)
+	expiresAt := time.Now().Add(time.Minute)
+	claimed := task.Task{ID: "q1234567", Status: task.StatusRunning,
+		Lease: task.Lease{Owner: "worker-test", Version: 1, ExpiresAt: &expiresAt}}
+	if err := worker.runClaimed(context.Background(), claimed); !errors.Is(err, markerErr) {
+		t.Fatalf("run claimed Task error = %v, want marker rejection", err)
+	}
+	if executorCalls != 0 {
+		t.Fatalf("executor calls after marker rejection = %d, want 0", executorCalls)
 	}
 }
 

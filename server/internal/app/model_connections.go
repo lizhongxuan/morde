@@ -173,16 +173,17 @@ func (s *ModelConnectionService) List(ctx context.Context, principal identity.Pr
 	return views, nil
 }
 
-// SelectIndependentTaskValidationReviewModel chooses a configured text model
-// whose catalog-verified family differs from the Task's execution family.
+// SelectIndependentTaskValidationReviewModel prefers the Task's exact model
+// when the caller has a locked acceptance, current candidate and verified run
+// receipts. Otherwise it requires a different catalog-verified family.
 func (s *ModelConnectionService) SelectIndependentTaskValidationReviewModel(ctx context.Context, ownerID string,
-	execution TaskValidationReviewModel) (string, error) {
+	execution TaskValidationReviewModel, allowSameModel bool) (TaskValidationReviewModelSelection, error) {
 	if ctx == nil || !domain.ValidUserID(ownerID) || !validTaskValidationReviewModel(execution) {
-		return "", domain.InvalidArgument("task_validation_review_model", "Task validation review model selection is invalid")
+		return TaskValidationReviewModelSelection{}, domain.InvalidArgument("task_validation_review_model", "Task validation review model selection is invalid")
 	}
 	records, err := s.store.ListModelConnections(ctx, ownerID)
 	if err != nil {
-		return "", err
+		return TaskValidationReviewModelSelection{}, err
 	}
 	sort.Slice(records, func(i, j int) bool {
 		if (records[i].OwnerID == "") != (records[j].OwnerID == "") {
@@ -190,16 +191,33 @@ func (s *ModelConnectionService) SelectIndependentTaskValidationReviewModel(ctx 
 		}
 		return records[i].ID < records[j].ID
 	})
+	var sameModel, crossFamily *TaskValidationReviewModelSelection
 	for _, record := range records {
 		if !canUseModelConnection(identity.Principal{UserID: ownerID}, record) || record.CheckedAt == nil || !record.Capabilities.Text {
 			continue
 		}
-		identity, ok := ResolveTaskValidationModelIdentity(record.BaseURL, record.ModelName, record.ModelName)
-		if ok && identity.CatalogVersion == execution.Identity.CatalogVersion && identity.Family != execution.Identity.Family {
-			return record.ID, nil
+		modelIdentity, ok := ResolveTaskValidationModelIdentity(record.BaseURL, record.ModelName, record.ModelName)
+		if !ok || modelIdentity.CatalogVersion != execution.Identity.CatalogVersion {
+			continue
+		}
+		if allowSameModel && taskValidationModelIdentityRouteKey(record.BaseURL) == taskValidationModelIdentityRouteKey(execution.Endpoint) &&
+			record.ModelName == execution.ConfiguredModel && record.ModelName == execution.ReportedModel && modelIdentity == execution.Identity {
+			selection := TaskValidationReviewModelSelection{ConnectionID: record.ID, Mode: TaskValidationReviewSameModel}
+			sameModel = &selection
+			break
+		}
+		if modelIdentity.Family != execution.Identity.Family && crossFamily == nil {
+			selection := TaskValidationReviewModelSelection{ConnectionID: record.ID, Mode: TaskValidationReviewCrossFamily}
+			crossFamily = &selection
 		}
 	}
-	return "", domain.NewError(domain.CodeUnsupported, "no catalog-verified independent reviewer model is available")
+	if sameModel != nil {
+		return *sameModel, nil
+	}
+	if crossFamily != nil {
+		return *crossFamily, nil
+	}
+	return TaskValidationReviewModelSelection{}, domain.NewError(domain.CodeUnsupported, "no catalog-verified independent reviewer model is available")
 }
 
 func validateModelListPrincipal(principal identity.Principal) error {

@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { LlmError, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import {
-  coordinatorCompactionModelCallID, coordinatorModelCallID, modelCallID, MODEL_FAILURE_SUMMARIES, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS,
+  coordinatorCompactionModelCallID, coordinatorModelCallID, mainConversationModelCallID, modelCallID, MODEL_FAILURE_SUMMARIES,
+  MAIN_CONVERSATION_IDENTITY_FIELDS, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS,
   MODEL_BUDGET_CONTEXT_PRESSURE_CODE, taskValidationReviewModelCallID, trimGoSpace, validChildSummary, validDelegateSelection, validLateChildTools, validMessageDelivery,
   validDeferredToolResultFrame, validToolGateResolutionFrame,
 } from './engine.mjs'
@@ -18,8 +19,15 @@ const MAX_TOOL_IMAGE_CACHE_BYTES = 8 * 1024 * 1024
 // shortcut: keep a bounded window for late backend replies; expired tombstones fail closed when their reply arrives.
 const MAX_ABANDONED_RESPONSES = 4096
 const MAX_PENDING_TOOL_GATE_RESOLUTIONS = 128
+const MAX_PENDING_CHILD_MESSAGE_DELIVERIES = 128
+const MAX_CHILD_MESSAGE_DELIVERIES = 4096
 const MODEL_BUDGET_TIMEOUT_MS = 30_000
-const MODEL_BUDGET_CONTEXT_PRESSURE_REASON = 'context_window_below_stage_minimum'
+const MODEL_BUDGET_PRESSURE_REASONS = new Set([
+  'context_window_below_stage_minimum',
+  'model_budget_below_stage_minimum',
+])
+const MODEL_BUDGET_DECISION_REQUIRED_REASON = 'task_budget_decision_required'
+const MODEL_BUDGET_DECISION_TRIGGER_ID = /^[A-Za-z0-9_-]{1,128}$/
 const MAX_DELEGATE_TITLE_BYTES = 256
 const MAX_DELEGATE_OBJECTIVE_BYTES = 32 * 1024
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/
@@ -62,6 +70,31 @@ function sha256(value) {
   return createHash('sha256').update(value, 'utf8').digest('hex')
 }
 
+function validChildMessageDelivery(frame, identity) {
+  const keys = ['type', 'id', 'task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id',
+    'task_revision', 'child_session_id', 'call_id', 'operation_key', 'message_id', 'content_sha256', 'content']
+  return isObject(frame) && exactKeys(frame, keys) && frame.type === 'child_message_delivery' &&
+    Object.getPrototypeOf(frame) === Object.prototype &&
+    ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version'].every(key => frame[key] === identity[key]) &&
+    Number.isSafeInteger(frame.task_revision) && frame.task_revision >= 0 && frame.task_revision === identity.task_revision &&
+    [frame.id, frame.session_id, frame.child_session_id, frame.call_id].every(value =>
+      typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)) &&
+    frame.session_id !== frame.child_session_id && /^agent:[a-f0-9]{64}$/.test(frame.operation_key ?? '') &&
+    /^m[a-z0-9]{7}$/.test(frame.message_id ?? '') && /^[a-f0-9]{64}$/.test(frame.content_sha256 ?? '') &&
+    typeof frame.content === 'string' && frame.content.isWellFormed() && frame.content.trim() !== '' &&
+    !frame.content.includes('\0') && Buffer.byteLength(frame.content, 'utf8') <= 32 * 1024 &&
+    sha256(frame.content) === frame.content_sha256
+}
+
+function validChildMessageReceipt(receipt) {
+  return isObject(receipt) && exactKeys(receipt, ['message_sequence', 'from_seq', 'through_seq', 'checkpoint_digest']) &&
+    Number.isSafeInteger(receipt.message_sequence) && receipt.message_sequence >= 0 &&
+    Number.isSafeInteger(receipt.from_seq) && receipt.from_seq >= 0 &&
+    Number.isSafeInteger(receipt.through_seq) && receipt.through_seq >= receipt.from_seq &&
+    receipt.message_sequence >= receipt.from_seq && receipt.message_sequence <= receipt.through_seq &&
+    /^[a-f0-9]{64}$/.test(receipt.checkpoint_digest ?? '')
+}
+
 function canonicalModelBudgetJSON(value) {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value)
   if (typeof value === 'number') {
@@ -101,9 +134,20 @@ function validModelBudgetPlanFrame(frame, pending) {
       frame.dsh_call_id !== pending.dshCallID ||
       frame.request_digest !== pending.requestDigest ||
       !MODEL_BUDGET_IDENTITY_FIELDS.every(key => frame[key] === pending.identity[key])) return false
-  if (!frame.ok) return exactKeys(frame, baseKeys) ||
-    exactKeys(frame, [...baseKeys, 'denial_reason']) && frame.denial_reason === MODEL_BUDGET_CONTEXT_PRESSURE_REASON
-  if (!exactKeys(frame, successKeys)) return false
+  if (!frame.ok) {
+    if (frame.denial_reason === MODEL_BUDGET_DECISION_REQUIRED_REASON) {
+      return pending.budgetDecisionTriggerID === undefined &&
+        pending.identity.session_id === pending.rootSessionID &&
+        exactKeys(frame, [...baseKeys, 'denial_reason', 'budget_decision_trigger_id']) &&
+        typeof frame.budget_decision_trigger_id === 'string' && MODEL_BUDGET_DECISION_TRIGGER_ID.test(frame.budget_decision_trigger_id)
+    }
+    return exactKeys(frame, baseKeys) ||
+      exactKeys(frame, [...baseKeys, 'denial_reason']) && MODEL_BUDGET_PRESSURE_REASONS.has(frame.denial_reason)
+  }
+  if (pending.budgetDecisionTriggerID === undefined) {
+    if (!exactKeys(frame, successKeys)) return false
+  } else if (!exactKeys(frame, [...successKeys, 'budget_decision_trigger_id']) ||
+      frame.budget_decision_trigger_id !== pending.budgetDecisionTriggerID) return false
   return typeof frame.budget_plan_id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(frame.budget_plan_id) &&
     Number.isSafeInteger(frame.max_tokens) && frame.max_tokens > 0
 }
@@ -131,6 +175,8 @@ function childPendingKey(kind, sessionID, callID) {
 function validModelEndFrame(frame, identity) {
   const fence = identity.context_role === 'coordinator'
     ? COORDINATOR_IDENTITY_FIELDS
+    : identity.context_role === 'main_conversation'
+      ? MAIN_CONVERSATION_IDENTITY_FIELDS
     : identity.context_role === 'task_validation_review'
       ? TASK_VALIDATION_REVIEW_IDENTITY_FIELDS
       : ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id']
@@ -144,6 +190,19 @@ function validModelEndFrame(frame, identity) {
 
 function matchesCoordinatorIdentity(frame, identity) {
   return identity?.context_role === 'coordinator' && COORDINATOR_IDENTITY_FIELDS.every(key => frame[key] === identity[key])
+}
+
+function matchesMainConversationIdentity(frame, identity) {
+  return identity?.context_role === 'main_conversation' &&
+    MAIN_CONVERSATION_IDENTITY_FIELDS.every(key => frame[key] === identity[key])
+}
+
+function validMainConversationIdentity(identity) {
+  return isObject(identity) && exactKeys(identity, MAIN_CONVERSATION_IDENTITY_FIELDS) &&
+    identity.context_role === 'main_conversation' &&
+    MAIN_CONVERSATION_IDENTITY_FIELDS.filter(key => !['context_role', 'generation'].includes(key)).every(key =>
+      typeof identity[key] === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(identity[key])) &&
+    Number.isSafeInteger(identity.generation) && identity.generation > 0
 }
 
 function matchesTaskValidationReviewIdentity(frame, identity) {
@@ -327,6 +386,10 @@ export class WorkerIPC {
     this.pendingMessageDeliveries = []
     this.messageDeliveryHandler = undefined
     this.messageDeliveryClosed = false
+    this.childMessageDeliveries = new Map()
+    this.pendingChildMessageDeliveries = []
+    this.childMessageDeliveryHandler = undefined
+    this.childMessageDeliveryClosed = false
     this.toolGateResolutionHandler = undefined
     this.pendingToolGateResolutions = []
     this.toolGateResolutionClosed = false
@@ -434,8 +497,15 @@ export class WorkerIPC {
       clearTimeout(pending.timer)
       if (pending.abandoned) return
       if (!frame.ok) {
+        if (frame.denial_reason === MODEL_BUDGET_DECISION_REQUIRED_REASON) {
+          const error = new Error('Task budget decision is required before the model request can continue')
+          error.code = 'TASK_BUDGET_DECISION_REQUIRED'
+          error.triggerID = frame.budget_decision_trigger_id
+          pending.reject(error)
+          return
+        }
         const error = new Error('model budget admission was denied')
-        if (frame.denial_reason === MODEL_BUDGET_CONTEXT_PRESSURE_REASON) error.code = MODEL_BUDGET_CONTEXT_PRESSURE_CODE
+        if (MODEL_BUDGET_PRESSURE_REASONS.has(frame.denial_reason)) error.code = MODEL_BUDGET_CONTEXT_PRESSURE_CODE
         pending.reject(error)
         return
       }
@@ -448,6 +518,8 @@ export class WorkerIPC {
         request_digest: frame.request_digest,
         budget_plan_id: frame.budget_plan_id,
         max_tokens: frame.max_tokens,
+        ...(pending.budgetDecisionTriggerID === undefined
+          ? {} : { budgetDecisionTriggerID: pending.budgetDecisionTriggerID }),
       })
       return
     }
@@ -455,6 +527,12 @@ export class WorkerIPC {
       if (this.startFrame.context_role === 'coordinator' &&
           (!exactKeys(frame, ['type', ...COORDINATOR_IDENTITY_FIELDS]) || !matchesCoordinatorIdentity(frame, this.startFrame))) {
         throw new Error('invalid coordinator cancellation fence')
+      }
+      if (this.startFrame.context_role === 'main_conversation' &&
+          (!exactKeys(frame, ['type', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'message_id', 'authorization_version']) ||
+            !matchesMainConversationIdentity(frame, this.startFrame) || frame.message_id !== this.startFrame.message_id ||
+            frame.authorization_version !== this.startFrame.authorization_version)) {
+        throw new Error('invalid main conversation cancellation fence')
       }
       if (this.startFrame.context_role === 'task_validation_review' &&
           (!exactKeys(frame, ['type', ...TASK_VALIDATION_REVIEW_IDENTITY_FIELDS]) ||
@@ -503,11 +581,43 @@ export class WorkerIPC {
       else this.pendingMessageDeliveries.push(delivery)
       return
     }
+    if (frame.type === 'child_message_delivery') {
+      if (this.cancelled || this.childMessageDeliveryClosed || this.startFrame.context_role ||
+          !validChildMessageDelivery(frame, this.startFrame)) {
+        throw new Error('invalid child message delivery')
+      }
+      const key = JSON.stringify([frame.child_session_id, frame.message_id])
+      const signature = JSON.stringify(['child_message_delivery', frame.id, frame.task_id, frame.owner_id, frame.agent_id,
+        frame.generation, frame.authorization_version, frame.session_id, frame.task_revision, frame.child_session_id,
+        frame.call_id, frame.operation_key, frame.message_id, frame.content_sha256])
+      const previous = this.childMessageDeliveries.get(key)
+      if (previous) {
+        if (previous.signature !== signature) throw new Error('child message identity conflicts with prior delivery')
+        if (previous.receipt) void this.sendChildMessageAck(previous).catch(() => this.fail('child message acknowledgment failed'))
+        return
+      }
+      if (this.childMessageDeliveries.size >= MAX_CHILD_MESSAGE_DELIVERIES) throw new Error('too many child message deliveries')
+      const { content, ...ackFrame } = frame
+      const delivery = { signature, frame, ackFrame, receipt: undefined, running: false }
+      this.childMessageDeliveries.set(key, delivery)
+      if (this.childMessageDeliveryHandler) this.deliverChildMessage(delivery)
+      else {
+        if (this.pendingChildMessageDeliveries.length >= MAX_PENDING_CHILD_MESSAGE_DELIVERIES) {
+          throw new Error('too many pending child message deliveries')
+        }
+        this.pendingChildMessageDeliveries.push(delivery)
+      }
+      return
+    }
     if (frame.type === 'tool_gate_resolution') {
-      const identity = Object.fromEntries(['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version']
-        .map(key => [key, this.startFrame[key]]))
-      if (this.cancelled || this.startFrame.context_role ||
-          !validToolGateResolutionFrame(frame, identity, this.startFrame.task_revision)) {
+      const mainConversation = this.startFrame.context_role === 'main_conversation'
+      const identityFields = mainConversation ? MAIN_CONVERSATION_IDENTITY_FIELDS
+        : ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version']
+      const identity = Object.fromEntries(identityFields.map(key => [key, this.startFrame[key]]))
+      const valid = mainConversation
+        ? validToolGateResolutionFrame(frame, identity, 0, this.startFrame.message_id, this.startFrame.authorization_version)
+        : !this.startFrame.context_role && validToolGateResolutionFrame(frame, identity, this.startFrame.task_revision)
+      if (this.cancelled || !valid) {
         throw new Error('invalid tool gate resolution')
       }
       if (this.toolGateResolutionClosed) return
@@ -561,6 +671,9 @@ export class WorkerIPC {
       if (pending.identity.context_role === 'coordinator' &&
           (!exactKeys(frame, ['type', ...COORDINATOR_IDENTITY_FIELDS, 'id', 'ok', 'through_seq', 'sha256']) ||
             !matchesCoordinatorIdentity(frame, pending.identity))) throw new Error('invalid coordinator checkpoint acknowledgment')
+      if (pending.identity.context_role === 'main_conversation' &&
+          (!exactKeys(frame, ['type', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'id', 'ok', 'through_seq', 'sha256']) ||
+            !matchesMainConversationIdentity(frame, pending.identity))) throw new Error('invalid main conversation checkpoint acknowledgment')
       if (pending.identity.context_role === 'task_validation_review' &&
           (!exactKeys(frame, ['type', ...TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, 'id', 'ok', 'through_seq', 'sha256']) ||
             !matchesTaskValidationReviewIdentity(frame, pending.identity))) throw new Error('invalid Task validation review checkpoint acknowledgment')
@@ -585,6 +698,9 @@ export class WorkerIPC {
       if (pending.identity.context_role === 'coordinator' &&
           (!exactKeys(frame, ['type', ...COORDINATOR_IDENTITY_FIELDS, 'id', 'ok', 'from_seq', 'through_seq', 'payload', 'sha256']) ||
             !matchesCoordinatorIdentity(frame, pending.identity))) throw new Error('invalid coordinator checkpoint page')
+      if (pending.identity.context_role === 'main_conversation' &&
+          (!exactKeys(frame, ['type', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'id', 'ok', 'from_seq', 'through_seq', 'payload', 'sha256']) ||
+            !matchesMainConversationIdentity(frame, pending.identity))) throw new Error('invalid main conversation checkpoint page')
       if (pending.identity.context_role === 'task_validation_review' &&
           (!exactKeys(frame, ['type', ...TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, 'id', 'ok', 'from_seq', 'through_seq', 'payload', 'sha256']) ||
             !matchesTaskValidationReviewIdentity(frame, pending.identity))) throw new Error('invalid Task validation review checkpoint page')
@@ -597,6 +713,21 @@ export class WorkerIPC {
       }
       return
     }
+    if (frame.type === 'tool_wait_registered') {
+      const pending = this.pending.get(frame.id)
+      const keys = ['type', ...Object.keys(pending?.identity ?? {}), 'id', 'call_id', 'attempt_id', 'wait_seq']
+      if (!pending || pending.kind !== 'tool_result' || pending.abandoned || pending.allowDurableWait !== true ||
+          pending.name !== 'morde_task_wait' || pending.identity.session_id === this.startFrame?.session_id ||
+          !exactKeys(frame, keys) || !Object.entries(pending.identity).every(([key, value]) => frame[key] === value) ||
+          frame.call_id !== pending.callID || !/^pa_[a-f0-9]{32}$/.test(frame.attempt_id ?? '') ||
+          !Number.isSafeInteger(frame.wait_seq) || frame.wait_seq < 1 ||
+          pending.waitRegistration && (pending.waitRegistration.attemptID !== frame.attempt_id || pending.waitRegistration.waitSeq !== frame.wait_seq)) {
+        throw new Error('invalid durable child wait registration')
+      }
+      clearTimeout(pending.timer)
+      pending.waitRegistration = { attemptID: frame.attempt_id, waitSeq: frame.wait_seq }
+      return
+    }
     if (frame.type === 'tool_result') {
       const pending = this.pending.get(frame.id)
       if (!pending || pending.kind !== 'tool_result') throw new Error('unknown tool response')
@@ -605,7 +736,9 @@ export class WorkerIPC {
       let images
       try { images = decodeToolImages(Object.hasOwn(frame, 'images') ? frame.images : [], pending.name) } catch {}
       const addedBytes = images?.reduce((total, item) => total + (this.images.has(item.attachment.attachmentId) ? 0 : item.bytes.length), 0)
-      const standardKeys = ['agent_id', 'authorization_version', 'call_id', 'generation', 'id', 'output', 'owner_id', 'session_id', 'status', 'task_id', 'type']
+      const standardKeys = pending.identity.context_role === 'main_conversation'
+        ? ['type', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'id', 'call_id', 'status', 'output']
+        : ['agent_id', 'authorization_version', 'call_id', 'generation', 'id', 'output', 'owner_id', 'session_id', 'status', 'task_id', 'type']
       const ordinaryKeys = exactKeys(frame, standardKeys) || exactKeys(frame, [...standardKeys, 'images'])
       const deferred = frame.status === 'deferred'
       const valid = images !== undefined && (pending.abandoned || addedBytes !== undefined && this.imageCacheBytes + addedBytes <= MAX_TOOL_IMAGE_CACHE_BYTES) &&
@@ -674,6 +807,9 @@ export class WorkerIPC {
             (!exactKeys(frame, frame.type === 'model_chunk'
               ? ['type', ...COORDINATOR_IDENTITY_FIELDS, 'id', 'index', 'chunk']
               : ['type', ...COORDINATOR_IDENTITY_FIELDS, 'id', 'ok']) || !matchesCoordinatorIdentity(frame, cancelledIdentity)) ||
+            frame.type === 'model_chunk' && cancelledIdentity.context_role === 'main_conversation' &&
+            (!exactKeys(frame, ['type', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'id', 'index', 'chunk']) ||
+              !matchesMainConversationIdentity(frame, cancelledIdentity)) ||
             frame.type === 'model_chunk' && cancelledIdentity.context_role === 'task_validation_review' &&
             (!exactKeys(frame, frame.type === 'model_chunk'
               ? ['type', ...TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, 'id', 'index', 'chunk']
@@ -692,6 +828,9 @@ export class WorkerIPC {
           (!exactKeys(frame, frame.type === 'model_chunk'
             ? ['type', ...COORDINATOR_IDENTITY_FIELDS, 'id', 'index', 'chunk']
             : ['type', ...COORDINATOR_IDENTITY_FIELDS, 'id', 'ok']) || !matchesCoordinatorIdentity(frame, model.identity)) ||
+          frame.type === 'model_chunk' && model.identity.context_role === 'main_conversation' &&
+          (!exactKeys(frame, ['type', ...MAIN_CONVERSATION_IDENTITY_FIELDS, 'id', 'index', 'chunk']) ||
+            !matchesMainConversationIdentity(frame, model.identity)) ||
           frame.type === 'model_chunk' && model.identity.context_role === 'task_validation_review' &&
           (!exactKeys(frame, frame.type === 'model_chunk'
             ? ['type', ...TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, 'id', 'index', 'chunk']
@@ -743,6 +882,45 @@ export class WorkerIPC {
     for (const delivery of this.pendingMessageDeliveries.splice(0)) handler(delivery)
   }
 
+  deliverChildMessage(delivery) {
+    if (delivery.running || delivery.receipt || typeof this.childMessageDeliveryHandler !== 'function') return
+    delivery.running = true
+    const run = async () => {
+      const receipt = await this.childMessageDeliveryHandler(delivery.frame)
+      if (!validChildMessageReceipt(receipt)) throw new Error('child message checkpoint receipt is invalid')
+      delivery.frame = undefined
+      delivery.receipt = receipt
+      await this.sendChildMessageAck(delivery)
+    }
+    void run().catch(() => this.fail('child message delivery failed'))
+  }
+
+  sendChildMessageAck(delivery) {
+    const frame = delivery.ackFrame
+    return this.send({ type: 'child_message_ack', id: frame.id, task_id: frame.task_id, owner_id: frame.owner_id,
+      agent_id: frame.agent_id, generation: frame.generation, authorization_version: frame.authorization_version,
+      session_id: frame.child_session_id, parent_session_id: frame.session_id, task_revision: frame.task_revision,
+      call_id: frame.call_id, operation_key: frame.operation_key, message_id: frame.message_id,
+      content_sha256: frame.content_sha256, message_seq: delivery.receipt.message_sequence,
+      from_seq: delivery.receipt.from_seq, through_seq: delivery.receipt.through_seq,
+      checkpoint_digest: delivery.receipt.checkpoint_digest })
+  }
+
+  setChildMessageDeliveryHandler(handler) {
+    if (this.childMessageDeliveryClosed || this.childMessageDeliveryHandler || typeof handler !== 'function') {
+      throw new Error('child message delivery handler is unavailable')
+    }
+    this.childMessageDeliveryHandler = handler
+    for (const delivery of this.pendingChildMessageDeliveries.splice(0)) this.deliverChildMessage(delivery)
+  }
+
+  closeChildMessageDelivery() {
+    this.childMessageDeliveryClosed = true
+    this.childMessageDeliveryHandler = undefined
+    this.pendingChildMessageDeliveries = []
+    for (const delivery of this.childMessageDeliveries.values()) delivery.frame = undefined
+  }
+
   deliverToolGateResolution(frame) {
     const run = async () => {
       if (typeof this.toolGateResolutionHandler !== 'function') return
@@ -752,9 +930,13 @@ export class WorkerIPC {
           !Number.isSafeInteger(receipt.through_seq) || receipt.through_seq < 0 || !/^[a-f0-9]{64}$/.test(receipt.checkpoint_digest)) {
         throw new Error('tool gate resolution checkpoint receipt is invalid')
       }
+      const mainConversation = frame.context_role === 'main_conversation'
+      const identityFields = mainConversation ? MAIN_CONVERSATION_IDENTITY_FIELDS
+        : ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id']
       await this.send({ type: 'tool_gate_resolution_ack', ...Object.fromEntries(
-        ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id']
-          .map(key => [key, frame[key]])), request_id: frame.request_id, state_version: frame.state_version,
+        identityFields.map(key => [key, frame[key]])),
+        ...(mainConversation ? { message_id: frame.message_id, authorization_version: frame.authorization_version } : {}),
+        request_id: frame.request_id, state_version: frame.state_version,
         through_seq: receipt.through_seq, checkpoint_digest: receipt.checkpoint_digest })
     }
     void run().catch(error => {
@@ -869,7 +1051,7 @@ export class WorkerIPC {
   }
 
   async toolCall(identity, through, callID, name, args, signal,
-    { recovering = false, currentTaskTurnMessageID = '', onWaiting, onTimeout } = {}) {
+    { recovering = false, currentTaskTurnMessageID = '', allowDurableWait = false, onWaiting, onTimeout } = {}) {
     if (this.cancelled) throw abortError()
     if (!Number.isSafeInteger(through) || through < 0 || typeof callID !== 'string' || !callID ||
         Buffer.byteLength(callID) > 256 || typeof name !== 'string' || !name || !isObject(args) ||
@@ -880,7 +1062,7 @@ export class WorkerIPC {
     const id = randomUUID()
     const result = deferred()
     void result.promise.catch(() => {})
-    const pending = { ...result, timer: undefined, kind: 'tool_result', identity, callID, name, recovering }
+    const pending = { ...result, timer: undefined, kind: 'tool_result', identity, callID, name, recovering, allowDurableWait }
     const timer = setTimeout(() => {
       this.abandonToolResult(id, pending)
       notifyIPCTimeout(onTimeout, 'tool_call', sha256(`tool_call\n${name}\n${JSON.stringify(args)}`))
@@ -1041,7 +1223,10 @@ export class WorkerIPC {
         typeof payload.config.provider !== 'string' || !payload.config.provider || typeof payload.config.model !== 'string' || !payload.config.model ||
         !payload.signal || typeof payload.signal.throwIfAborted !== 'function' ||
         typeof payload.signal.addEventListener !== 'function' || typeof payload.signal.removeEventListener !== 'function' ||
-        !Array.isArray(payload.messages) || payload.tools !== undefined && !Array.isArray(payload.tools)) {
+        !Array.isArray(payload.messages) || payload.tools !== undefined && !Array.isArray(payload.tools) ||
+        payload.budgetDecisionTriggerID !== undefined &&
+          (typeof payload.budgetDecisionTriggerID !== 'string' || !MODEL_BUDGET_DECISION_TRIGGER_ID.test(payload.budgetDecisionTriggerID) ||
+            identity.session_id !== this.startFrame?.session_id)) {
       throw new Error('model budget request is invalid')
     }
     payload.signal?.throwIfAborted()
@@ -1061,6 +1246,8 @@ export class WorkerIPC {
       callID,
       dshCallID,
       requestDigest,
+      budgetDecisionTriggerID: payload.budgetDecisionTriggerID,
+      rootSessionID: this.startFrame.session_id,
       abandoned: false,
       ...deferred(),
     }
@@ -1090,6 +1277,8 @@ export class WorkerIPC {
           dsh_call_id: dshCallID,
           turn: payload.turn, step: payload.step, request_digest: requestDigest, request,
           config, tool_history: payload.toolHistory ?? { tools: request.tools, updates: [] },
+          ...(payload.budgetDecisionTriggerID === undefined
+            ? {} : { budget_decision_trigger_id: payload.budgetDecisionTriggerID }),
         })
       }
       return await result
@@ -1109,7 +1298,7 @@ export class WorkerIPC {
     }
   }
 
-  async *streamModel(identity, id, through, request, signal, budgetAdmission) {
+  async *streamModel(identity, id, through, request, signal, budgetAdmission, purpose) {
     if (this.models.size >= 17 || this.models.has(id) || this.cancelledModels.has(id)) throw new Error('too many active model requests')
     if (identity.context_role === 'task_validation_review') {
       if (!validTaskValidationReviewIdentity(identity) ||
@@ -1125,8 +1314,22 @@ export class WorkerIPC {
       if (id !== expectedID || identity.purpose !== (identity.operation_id ? 'compaction' : 'conversation')) {
         throw new Error('model call does not match the coordinator purpose')
       }
+    } else if (identity.context_role === 'main_conversation') {
+      const expectedTools = purpose === 'compaction' ? [] : (this.startFrame?.tools ?? [])
+      const names = Array.isArray(request.tools) ? request.tools.map(tool => tool?.name) : []
+      if (!validMainConversationIdentity(identity) || !Array.isArray(request.tools) ||
+          names.length !== expectedTools.length || new Set(names).size !== names.length ||
+          names.some(name => !expectedTools.some(tool => tool.name === name)) ||
+          id !== mainConversationModelCallID(identity.conversation_id, this.startFrame.message_id, identity.session_id, through)) {
+        throw new Error('model call does not match the main conversation fence')
+      }
     } else if (Object.hasOwn(identity, 'purpose') || Object.hasOwn(identity, 'operation_id')) {
       throw new Error('Task model call cannot use a coordinator purpose')
+    }
+    if (identity.context_role === 'main_conversation' && purpose !== undefined && purpose !== 'compaction' ||
+        identity.context_role === 'coordinator' && (identity.purpose === 'compaction' ? purpose !== 'compaction' : purpose !== undefined) ||
+        identity.context_role !== 'main_conversation' && identity.context_role !== 'coordinator' && purpose !== undefined) {
+      throw new Error('model call purpose does not match its DSH session')
     }
     signal?.throwIfAborted()
     const queue = []
@@ -1196,7 +1399,8 @@ export class WorkerIPC {
       request = modelRequestWithImages(request, this.images)
       let budgetFields
       const recovery = this.startFrame?.model_recovery
-      const taskContext = identity.context_role !== 'coordinator' && identity.context_role !== 'task_validation_review'
+      const taskContext = identity.context_role !== 'coordinator' && identity.context_role !== 'main_conversation' &&
+        identity.context_role !== 'task_validation_review'
       if (taskContext) {
         const recoveryFrame = recovery && !this.recoveryModelCallUsed && id === recovery.recovery_dsh_call_id &&
           this.startFrame?.resume === true && through >= this.startFrame.checkpoint_through_seq &&
@@ -1205,7 +1409,10 @@ export class WorkerIPC {
               budgetAdmission?.dsh_call_id === recovery.recovery_dsh_call_id
             : budgetAdmission === undefined)
         const expectedID = recoveryFrame
-          ? recovery.recovery_dsh_call_id : modelCallID(identity.task_id, identity.session_id, through)
+          ? recovery.recovery_dsh_call_id
+          : identity.context_role === 'main_conversation'
+            ? mainConversationModelCallID(identity.conversation_id, this.startFrame.message_id, identity.session_id, through)
+            : modelCallID(identity.task_id, identity.session_id, through)
         if (id !== expectedID) throw new Error('model call identity does not match the authorized Task frame')
         if (recoveryFrame) this.recoveryModelCallUsed = true
       }
@@ -1233,7 +1440,9 @@ export class WorkerIPC {
         throw new Error('model budget plan is missing')
       }
       const digest = createHash('sha256').update(JSON.stringify(request), 'utf8').digest('hex')
-      await this.send({ type: 'model', id, ...identity, through_seq: through, request, sha256: digest, ...budgetFields })
+      await this.send({ type: 'model', id, ...identity, through_seq: through, request, sha256: digest,
+        ...(identity.context_role === 'main_conversation' && purpose === 'compaction' ? { purpose: 'compaction' } : {}),
+        ...budgetFields })
       for (;;) {
         signal?.throwIfAborted()
         if (queue.length) {
@@ -1257,6 +1466,7 @@ export class WorkerIPC {
     if (this.failed) return
     this.failed = true
     this.closeMessageDelivery()
+    this.closeChildMessageDelivery()
     this.start.reject(new Error(reason))
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer)

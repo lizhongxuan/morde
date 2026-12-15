@@ -156,7 +156,7 @@ func runNestedRecoveryScenario(t *testing.T, cancelBackground bool) {
 	makeExecutor := func(manager *CloudDSHAccountRuntimeManager) *CloudDSHExecutor {
 		executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 			ToolCapabilities: cloudDSHTestToolCapability{allowed: true}, SupervisorID: supervisorID,
-			AccountRuntimes: manager, Instances: instances, Checkpoints: capture, Models: model, Tools: tools, Children: childObserver,
+			AccountRuntimes: manager, Instances: instances, Checkpoints: capture, Models: model, Tools: tools, Children: childObserver, SummarySealer: sealer,
 			Completion: &parentSiblingCancelCompletion{store: store},
 		})
 		if err != nil {

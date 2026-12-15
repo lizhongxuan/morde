@@ -28,6 +28,8 @@ security:
   login_rate_limit: 5/min
 models:
   allowed_hosts: [api.openai.com, api.deepseek.com, api.z.ai]
+  # Shared platform-account slots kept available for conversation routing, compaction, and terminal replies.
+  interactive_model_call_reserve: 1
   # Optional trusted HTTP CONNECT proxy; leave unset for direct connections.
   # proxy_url: http://127.0.0.1:7897
   # Add one explicit, versioned rate per model before enabling project model calls.

@@ -186,11 +186,23 @@ FROM tasks WHERE id=$1`, claim.TaskID).Scan(&current.ownerID, &current.initiator
 
 func (s *Store) loadTaskValidationPlanCheckReplay(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim,
 	plan task.Plan, current taskValidationReplayTask, finalProofs ...*app.TaskValidationFinalWorkspaceSnapshotProof) (*app.TaskValidationReplayEvidence, error) {
+	return s.loadTaskPlanCheckReplay(ctx, tx, claim, plan, current, false, nil, finalProofs...)
+}
+
+// loadTaskPlanCheckReplay can also derive node-level check facts for non-fix
+// plans. Final Task review continues to use the original fix-only wrapper.
+func (s *Store) loadTaskPlanCheckReplay(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim,
+	plan task.Plan, current taskValidationReplayTask, nodeLevel bool,
+	history *[]app.TaskValidationReplayCheckEvidence,
+	finalProofs ...*app.TaskValidationFinalWorkspaceSnapshotProof) (*app.TaskValidationReplayEvidence, error) {
 	var finalProof *app.TaskValidationFinalWorkspaceSnapshotProof
 	if len(finalProofs) > 0 {
 		finalProof = finalProofs[0]
 	}
 	evidence := app.PendingTaskValidationReplayEvidence(&plan)
+	if nodeLevel {
+		evidence = app.PendingTaskPlanStepReplayEvidence(&plan)
+	}
 	if evidence == nil {
 		return nil, nil
 	}
@@ -301,6 +313,19 @@ ORDER BY b.created_at,COALESCE(step.sequence,0)`, claim.OwnerID, claim.TaskID, c
 			continue
 		}
 		fact := replayCheckFactFromBinding(claim, plan, checkCurrent, row)
+		if history != nil {
+			historical := fact
+			// A failed check can precede a repair that advances the Workspace.
+			// Authenticate it against its own recorded checkpoint, but never use
+			// that old checkpoint as the current passing check.
+			if row.operationCheckpoint >= current.inputRevision.Int64 &&
+				row.operationCheckpoint < current.checkpointRevision.Int64 {
+				oldCurrent := current
+				oldCurrent.checkpointRevision.Int64 = row.operationCheckpoint
+				historical = replayCheckFactFromBinding(claim, plan, oldCurrent, row)
+			}
+			*history = append(*history, historical)
+		}
 		if candidateCheckpoint && (fact.Status == app.TaskValidationReplayPass || fact.Status == app.TaskValidationReplayFail) {
 			if fact.WorkspaceSnapshotSHA256Before == fact.WorkspaceSnapshotSHA256After &&
 				fact.WorkspaceSnapshotSHA256After != candidate.snapshot {

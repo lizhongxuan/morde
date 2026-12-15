@@ -10,7 +10,7 @@ import test from "node:test";
 import { createUrlReaderLookup } from "../node_modules/mcp-searxng/dist/proxy.js";
 import { assertUrlAllowed, URL_SECURITY_POLICY_DNS_ERROR } from "../node_modules/mcp-searxng/dist/url-security.js";
 import { extractPageDateMetadata } from "../patches/page-date.mjs";
-import { applyPatch, GITHUB_API_FALLBACK_MARKER, GITHUB_CODE_VIEW_MARKER, HTTPS_REDIRECT_MARKER, PAGE_ENCODING_MARKER, PATCH_MARKER, patchUrlReader } from "../apply-mcp-searxng-patch.mjs";
+import { applyPatch, GITHUB_API_FALLBACK_MARKER, GITHUB_CODE_VIEW_MARKER, HTTPS_REDIRECT_MARKER, PAGE_ENCODING_MARKER, PATCH_MARKER, URL_READ_CONTENT_FAILURE_MARKER, URL_READ_SKIP_HEAD_MARKER, patchUrlReader } from "../apply-mcp-searxng-patch.mjs";
 
 test("extracts and normalizes article publication metadata", () => {
   const result = extractPageDateMetadata(`
@@ -59,21 +59,46 @@ test("only scans a bounded number and size of JSON-LD scripts", () => {
   assert.equal(extractPageDateMetadata(tooLarge), "");
 });
 
-test("patched web_url_read preserves date metadata from a local HTML fixture", async (t) => {
+test("patched web_url_read preserves page data without an extra HEAD round-trip", async (t) => {
   const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../node_modules/mcp-searxng");
   await applyPatch(packageRoot);
   const { fetchAndConvertToMarkdown } = await import(`../node_modules/mcp-searxng/dist/url-reader.js?morde-test=${Date.now()}`);
   const previousPrivateUrls = process.env.MCP_HTTP_ALLOW_PRIVATE_URLS;
+  const previousMaxContentLength = process.env.URL_READ_MAX_CONTENT_LENGTH_BYTES;
   process.env.MCP_HTTP_ALLOW_PRIVATE_URLS = "true";
+  process.env.URL_READ_MAX_CONTENT_LENGTH_BYTES = "8192";
   t.after(() => {
     if (previousPrivateUrls === undefined) delete process.env.MCP_HTTP_ALLOW_PRIVATE_URLS;
     else process.env.MCP_HTTP_ALLOW_PRIVATE_URLS = previousPrivateUrls;
+    if (previousMaxContentLength === undefined) delete process.env.URL_READ_MAX_CONTENT_LENGTH_BYTES;
+    else process.env.URL_READ_MAX_CONTENT_LENGTH_BYTES = previousMaxContentLength;
   });
 
+  const methods = [];
   const server = createServer((request, response) => {
+    methods.push(request.method);
     if (request.url === "/redirect") {
       response.writeHead(302, { location: "/article" });
       return response.end();
+    }
+    if (request.url === "/forbidden") {
+      response.writeHead(403, { "content-type": "text/plain" });
+      return response.end("blocked fixture");
+    }
+    if (request.url === "/empty") {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      return response.end("<!doctype html><html><head><title></title></head><body></body></html>");
+    }
+    if (request.url === "/oversized") {
+      response.setHeader("content-type", "text/plain; charset=utf-8");
+      return response.end("x".repeat(9000));
+    }
+    if (request.url === "/slow") {
+      const timer = setTimeout(() => {
+        if (!response.destroyed) response.end("late fixture response");
+      }, 150);
+      response.once("close", () => clearTimeout(timer));
+      return;
     }
     response.setHeader("content-type", "text/html; charset=utf-8");
     if (request.method === "HEAD") return response.end();
@@ -128,6 +153,26 @@ test("patched web_url_read preserves date metadata from a local HTML fixture", a
     fetchAndConvertToMarkdown({ sendLoggingMessage: async () => {} }, `http://127.0.0.1:${address.port}/redirect`, 3000),
     /Insecure URL redirect blocked/u,
   );
+  await assert.rejects(
+    fetchAndConvertToMarkdown({ sendLoggingMessage: async () => {} }, `http://127.0.0.1:${address.port}/slow`, 25),
+    /Timeout Error/u,
+  );
+  await assert.rejects(
+    fetchAndConvertToMarkdown({ sendLoggingMessage: async () => {} }, `http://127.0.0.1:${address.port}/forbidden`, 3000),
+    /Website Error \(403\)/u,
+  );
+  await assert.rejects(
+    fetchAndConvertToMarkdown({ sendLoggingMessage: async () => {} }, `http://127.0.0.1:${address.port}/empty`, 3000),
+    /Content Error: Website returned no readable text/u,
+  );
+  await assert.rejects(
+    fetchAndConvertToMarkdown({ sendLoggingMessage: async () => {} }, `http://127.0.0.1:${address.port}/oversized`, 3000),
+    /Content Error: Website content is not readable text/u,
+  );
+  const patched = await readFile(path.resolve(packageRoot, "dist/url-reader.js"), "utf8");
+  assert.ok(patched.includes(URL_READ_CONTENT_FAILURE_MARKER));
+  assert.ok(methods.length > 0 && methods.every((method) => method === "GET"),
+    `bounded public reads should not issue a separate HEAD probe: ${methods.join(",")}`);
 });
 
 test("blocks private URL targets and DNS answers for public hostnames", async () => {
@@ -186,6 +231,13 @@ test("patches only the pinned upstream conversion and is idempotent", () => {
     "function decode(response, result) { return {",
     '        text: new TextDecoder("utf-8").decode(result.bytes),',
     "}; }",
+    "async function completeConversion(attempt, converted) {",
+    '    if (converted.kind === "message")',
+    "        return converted.text;",
+    "}",
+    "async function completeEmptyConversion(attempt) {",
+    "    return createEmptyContentWarning(attempt.url);",
+    "}",
     "async function read() {",
     '    return await convertUrlAttempt(mcpServer, parsedUrl, timeoutMs, paginationOptions, signal, {',
     '        cacheKey: url, shouldCacheResult: browserSolverConfigs.length === 0,',
@@ -199,7 +251,12 @@ test("patches only the pinned upstream conversion and is idempotent", () => {
   assert.match(patched, new RegExp(HTTPS_REDIRECT_MARKER));
   assert.match(patched, new RegExp(GITHUB_CODE_VIEW_MARKER));
   assert.match(patched, new RegExp(GITHUB_API_FALLBACK_MARKER));
+  assert.match(patched, new RegExp(URL_READ_SKIP_HEAD_MARKER));
+  assert.match(patched, /skipHead: true, maxContentLengthBytes/u);
   assert.match(patched, new RegExp(PAGE_ENCODING_MARKER));
+  assert.match(patched, new RegExp(URL_READ_CONTENT_FAILURE_MARKER));
+  assert.match(patched, /Website content is not readable text/u);
+  assert.match(patched, /Website returned no readable text after conversion/u);
   assert.match(patched, /decodePageText\(result\.bytes, response\.headers\.get\("content-type"\)\)/u);
   assert.match(patched, /extractGitHubCodeView\(read\.text, response\.url\)/u);
   assert.match(patched, /next\.protocol !== "https:"/u);
@@ -247,6 +304,13 @@ test("patcher verifies the exact package version and updates the installed URL r
     "function decode(response, result) { return {",
     '        text: new TextDecoder("utf-8").decode(result.bytes),',
     "}; }",
+    "async function completeConversion(attempt, converted) {",
+    '    if (converted.kind === "message")',
+    "        return converted.text;",
+    "}",
+    "async function completeEmptyConversion(attempt) {",
+    "    return createEmptyContentWarning(attempt.url);",
+    "}",
     "async function read() {",
     '    return await convertUrlAttempt(mcpServer, parsedUrl, timeoutMs, paginationOptions, signal, {',
     '        cacheKey: url, shouldCacheResult: browserSolverConfigs.length === 0,',

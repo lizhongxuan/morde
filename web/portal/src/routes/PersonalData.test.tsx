@@ -600,6 +600,45 @@ describe('PersonalData', () => {
     expect(window.confirm).not.toHaveBeenCalled();
   });
 
+  it('keeps task source identity when editing and lets the user stop or revoke a sourced skill', async () => {
+    const user = userEvent.setup();
+    const source = { kind: 'task_validation_result' as const, task_id: 'q1234567', conversation_id: 'c1234567',
+      task_revision: 4, result_sequence: 12, result_sha256: 'a'.repeat(64), message_id: 'm1234567',
+      claim_id: 'claim-1', shadow_version: 1 as const };
+    apiMocks.snapshot.mockResolvedValue({ watermark: 1, items: [{ object_type: 'skill_candidate', object_id: 'sk_source01', revision: 3,
+      body: { scope: 'personal', status: 'candidate', name: '任务方法', description: '整理任务结果', content: '先整理结论。', source } }], next_cursor: null });
+    renderPage();
+    await screen.findByText(/保存后自动更新云端/);
+    await user.click(screen.getByRole('link', { name: '技能' }));
+    await user.click(await screen.findByRole('button', { name: '查看 任务方法' }));
+    expect(screen.getByRole('dialog', { name: '任务方法' })).toHaveTextContent('来自任务中的已核验结论');
+    await user.click(screen.getByRole('button', { name: '编辑草稿' }));
+    await user.clear(screen.getByLabelText('怎么做'));
+    await user.type(screen.getByLabelText('怎么做'), '先整理结论，再记录依据。');
+    await user.click(screen.getByRole('button', { name: '保存草稿' }));
+    await waitFor(() => expect(apiMocks.replace).toHaveBeenCalledWith('skill_candidate', 'sk_source01', 3,
+      { scope: 'personal', status: 'candidate', name: '任务方法', description: '整理任务结果', content: '先整理结论，再记录依据。', source },
+      expect.any(String), currentUser.id, 'service-personal-test'));
+  });
+
+  it('lets the user disable or revoke an active sourced skill', async () => {
+    const user = userEvent.setup();
+    const source = { kind: 'task_validation_result' as const, task_id: 'q1234567', conversation_id: 'c1234567',
+      task_revision: 4, result_sequence: 12, result_sha256: 'a'.repeat(64), message_id: 'm1234567',
+      claim_id: 'claim-1', shadow_version: 1 as const };
+    apiMocks.snapshot.mockResolvedValue({ watermark: 4, items: [{ object_type: 'skill_candidate', object_id: 'sk_source01', revision: 3,
+      body: { scope: 'personal', status: 'active', name: '任务方法', description: '整理任务结果', content: '先整理结论。', source } }], next_cursor: null });
+    renderPage();
+    await screen.findByText(/保存后自动更新云端/);
+    await user.click(screen.getByRole('link', { name: '技能' }));
+    await user.click(await screen.findByRole('button', { name: '查看 任务方法' }));
+    await user.click(screen.getByRole('button', { name: '停用' }));
+    await waitFor(() => expect(apiMocks.replace).toHaveBeenCalledWith('skill_candidate', 'sk_source01', 3,
+      { scope: 'personal', status: 'candidate', name: '任务方法', description: '整理任务结果', content: '先整理结论。', source },
+      expect.any(String), currentUser.id, 'service-personal-test'));
+    expect(screen.getByRole('dialog', { name: '任务方法' })).toHaveTextContent('每次使用前都会重新核对来源');
+  });
+
   it('edits an existing memory with its current revision', async () => {
     const user = userEvent.setup();
     apiMocks.snapshot.mockResolvedValue({

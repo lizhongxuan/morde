@@ -25,12 +25,39 @@ func TestLoadReadsConfigExpandsEnvironmentAndConvertsDurations(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Instance != "test-instance" || cfg.HTTP.ReadTimeout != 10*time.Second || cfg.Orchestrator.Profiles["container"].RequestTimeout != 7*time.Second || cfg.Orchestrator.Profiles["container"].NetworkPolicyEnabled || cfg.CloudDSH.Enabled || cfg.CloudDSH.OutputCaptureEnabled || !cfg.Models.GPT6LunaMaxReasoning || cfg.Models.OutputBudgetShadow.Enabled ||
-		cfg.Models.OutputBudgetAdmissionEnabled || cfg.SiteStorage.RootDir == "" || cfg.SiteStorage.MaxReleaseBytes != 10737418240 ||
+		cfg.Models.InteractiveModelCallReserve != 1 || cfg.Models.OutputBudgetAdmissionEnabled || cfg.SiteStorage.RootDir == "" || cfg.SiteStorage.MaxReleaseBytes != 10737418240 ||
 		cfg.SiteStorage.MaxOwnerBytes != 53687091200 || cfg.SiteStorage.MinFreeBytes != 10737418240 {
 		t.Fatalf("loaded config values are incomplete: instance=%q read_timeout=%s profile_timeout=%s model_max_reasoning=%t output_budget_shadow=%+v site_storage=%+v", cfg.Instance, cfg.HTTP.ReadTimeout, cfg.Orchestrator.Profiles["container"].RequestTimeout, cfg.Models.GPT6LunaMaxReasoning, cfg.Models.OutputBudgetShadow, cfg.SiteStorage)
 	}
 	if cfg.MCP != (MCP{Enabled: true, MaxOutputBytes: 65536, ScreenshotMaxWidth: 1280}) {
 		t.Fatalf("MCP defaults = %+v", cfg.MCP)
+	}
+}
+
+func TestInteractiveModelCallReserveBounds(t *testing.T) {
+	t.Setenv("T02_TEST_INSTANCE", "test-instance")
+	zeroYAML := strings.Replace(validConfigYAML(t.TempDir()), "models:\n  allowed_hosts: [api.openai.com]\n",
+		"models:\n  allowed_hosts: [api.openai.com]\n  interactive_model_call_reserve: 0\n", 1)
+	loadedZero, err := parseConfig(os.ExpandEnv(zeroYAML))
+	if err != nil || loadedZero.Models.InteractiveModelCallReserve != 0 {
+		t.Fatalf("explicit zero reserve loaded as %d, err=%v", loadedZero.Models.InteractiveModelCallReserve, err)
+	}
+	zero := validConfig(t)
+	zero.Models.InteractiveModelCallReserve = 0
+	if err := zero.validate(); err != nil {
+		t.Fatalf("zero interactive reserve must disable the reserve: %v", err)
+	}
+	maximum := validConfig(t)
+	maximum.Models.InteractiveModelCallReserve = maxInteractiveModelCallReserve
+	if err := maximum.validate(); err != nil {
+		t.Fatalf("maximum interactive reserve must be accepted: %v", err)
+	}
+	for _, value := range []int{-1, maxInteractiveModelCallReserve + 1} {
+		invalid := validConfig(t)
+		invalid.Models.InteractiveModelCallReserve = value
+		if err := invalid.validate(); err == nil || !strings.Contains(err.Error(), "interactive_model_call_reserve") {
+			t.Fatalf("reserve %d validation error = %v, want bounded reserve rejection", value, err)
+		}
 	}
 }
 

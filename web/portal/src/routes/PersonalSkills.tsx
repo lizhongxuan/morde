@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Modal } from '../components/Modal';
 import { MordeIcon } from '../components/MordeIcon';
+import type { components } from '../api/schema';
 import type { PersonalObject } from './personal-data-store';
 import './PersonalSkills.css';
 
@@ -9,6 +10,7 @@ export type SkillFields = { name: string; description: string; content: string }
 export type PersonalSkillBody = SkillFields & {
   scope: 'personal';
   status: 'candidate' | 'validated' | 'active';
+  source?: components['schemas']['PersonalSkillCandidateSource'];
 };
 
 const builtinExamples = [
@@ -58,17 +60,19 @@ type SkillDialog =
   | { kind: 'create' }
   | { kind: 'details' | 'edit' | 'delete'; item: PersonalObject };
 
-export function PersonalSkills({ items, pendingIDs, canChange, syncing, onSave, onEnable, onDelete }: {
+export function PersonalSkills({ items, pendingIDs, canChange, syncing, onSave, onEnable, onDisable, onDelete }: {
   items: PersonalObject[];
   pendingIDs: ReadonlySet<string>;
   canChange: boolean;
   syncing: boolean;
   onSave: (fields: SkillFields, item?: PersonalObject) => Promise<boolean>;
   onEnable: (item: PersonalObject) => Promise<void>;
+  onDisable: (item: PersonalObject) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
 }) {
   const [dialog, setDialog] = useState<SkillDialog | null>(null);
   const [enablingID, setEnablingID] = useState<string | null>(null);
+  const [disablingID, setDisablingID] = useState<string | null>(null);
   const close = () => setDialog(null);
   const originalDialogItem = dialog && dialog.kind !== 'create' ? dialog.item : undefined;
   const currentDialogItem = originalDialogItem && items.find((item) => item.object_id === originalDialogItem.object_id);
@@ -83,6 +87,15 @@ export function PersonalSkills({ items, pendingIDs, canChange, syncing, onSave, 
       await onEnable(item);
     } finally {
       setEnablingID(null);
+    }
+  };
+
+  const disable = async (item: PersonalObject) => {
+    setDisablingID(item.object_id);
+    try {
+      await onDisable(item);
+    } finally {
+      setDisablingID(null);
     }
   };
 
@@ -108,8 +121,9 @@ export function PersonalSkills({ items, pendingIDs, canChange, syncing, onSave, 
             const body = item.body as PersonalSkillBody;
             const pending = pendingIDs.has(item.object_id);
             const enabling = enablingID === item.object_id;
-            const active = body.status === 'active' && !pending && !enabling;
-            const status = enabling ? '正在启用' : pending ? (syncing ? '正在同步' : '待同步') : active ? '已启用' : '未启用';
+            const disabling = disablingID === item.object_id;
+            const active = body.status === 'active' && !pending && !enabling && !disabling;
+            const status = enabling ? '正在启用' : disabling ? '正在停用' : pending ? (syncing ? '正在同步' : '待同步') : active ? '已启用' : '未启用';
             return <li key={item.object_id} className="personal-skill-row">
               <button type="button" className="personal-skill-open" aria-label={`查看 ${body.name}`}
                 onClick={() => setDialog({ kind: 'details', item })}>
@@ -144,18 +158,27 @@ export function PersonalSkills({ items, pendingIDs, canChange, syncing, onSave, 
       <div className="modal-body personal-skills-detail">
         <div><h3>什么时候使用</h3><p>{dialogBody.description}</p></div>
         <div><h3>怎么做</h3><p>{dialogBody.content}</p></div>
+        {dialogBody.source && <div className="personal-skill-source">
+          <h3>来源</h3>
+          <p>来自任务中的已核验结论（任务修订 {dialogBody.source.task_revision}）。</p>
+          <p className="muted">每次使用前都会重新核对来源；来源变化或失效时，这项技能将停止提供。</p>
+        </div>}
       </div>
       <footer className="modal-actions">
+        {dialogBody.source && dialogBody.status === 'active' && <button type="button" className="button button-secondary"
+          disabled={!canChangeDialogItem || disablingID !== null} onClick={() => void disable(dialogItem)}>
+          {disablingID === dialogItem.object_id ? '正在停用…' : '停用'}
+        </button>}
         <button type="button" className="button button-secondary" disabled={!canChangeDialogItem}
-          onClick={() => setDialog({ kind: 'delete', item: dialogItem })}>{dialogBody.status === 'active' ? '停用并删除' : '删除草稿'}</button>
+          onClick={() => setDialog({ kind: 'delete', item: dialogItem })}>{dialogBody.source ? '撤回并删除' : dialogBody.status === 'active' ? '停用并删除' : '删除草稿'}</button>
         {dialogBody.status === 'candidate' && <button type="button" className="button button-primary"
           disabled={!canChangeDialogItem} onClick={() => setDialog({ kind: 'edit', item: dialogItem })}>编辑草稿</button>}
       </footer>
     </Modal>}
 
     {dialog?.kind === 'delete' && dialogItem && dialogBody && <ConfirmDialog title={`删除「${dialogBody.name}」`}
-      description={dialogBody.status === 'active' ? '删除后，Morde 会停止使用这项技能。' : '删除后，这份草稿将无法找回。'}
-      confirmLabel="删除" danger confirmDisabled={!canChangeDialogItem}
+      description={dialogBody.source ? '撤回后，Morde 会停止使用这项技能，并撤销它的任务来源授权。' : dialogBody.status === 'active' ? '删除后，Morde 会停止使用这项技能。' : '删除后，这份草稿将无法找回。'}
+      confirmLabel={dialogBody.source ? '撤回并删除' : '删除'} danger confirmDisabled={!canChangeDialogItem}
       onClose={close} onConfirm={() => { void onDelete(dialogItem.object_id); close(); }} />}
   </section>;
 }

@@ -833,10 +833,10 @@ VALUES ($1,'task',$2,$3,$4,'p1234567','test-provider','test-model',$5,'USD',1000
 		!reflect.DeepEqual(unknownUSD.RateVersions, []int64{9}) {
 		t.Fatalf("unknown-rate Task cost = %+v", unknownUSD)
 	}
-	if unknown := costs["unknown/"]; unknown.Calls != 1 || unknown.ReservedMicros != 0 || len(unknown.RateVersions) != 0 || unknown.ActualMicros != nil {
+	if unknown := costs["unknown/"]; unknown.Calls != 2 || unknown.ReservedMicros != 0 || len(unknown.RateVersions) != 0 || unknown.ActualMicros != nil {
 		t.Fatalf("unpriced Task cost = %+v", unknown)
 	}
-	if byok := costs["byok/"]; byok.Calls != 6 || byok.ReservedMicros != 0 || len(byok.RateVersions) != 0 || byok.ActualMicros != nil {
+	if byok := costs["byok/"]; byok.Calls != 5 || byok.ReservedMicros != 0 || len(byok.RateVersions) != 0 || byok.ActualMicros != nil {
 		t.Fatalf("BYOK Task cost = %+v", byok)
 	}
 }

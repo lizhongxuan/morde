@@ -46,6 +46,22 @@ type scheduleRoutesServiceStub struct {
 	err          error
 }
 
+type scheduleRoutesFollowupServiceStub struct {
+	*scheduleRoutesServiceStub
+	followup      schedule.FollowupSpec
+	followupCalls int
+}
+
+func (s *scheduleRoutesFollowupServiceStub) CreateFollowup(_ context.Context, principal identity.Principal, command app.CreateScheduleCommand,
+	followup schedule.FollowupSpec, key string) (schedule.Schedule, error) {
+	s.followupCalls++
+	s.followup = followup
+	s.principal, s.create, s.createKey = principal, command, key
+	value := s.value
+	value.Followup = &schedule.Followup{FollowupSpec: followup, Enabled: true}
+	return value, s.err
+}
+
 func (s *scheduleRoutesServiceStub) List(_ context.Context, principal identity.Principal, status schedule.Status, page app.PageRequest) (app.SchedulePage, error) {
 	s.listCalls++
 	s.principal, s.status, s.page = principal, status, page
@@ -162,6 +178,32 @@ func TestScheduleCreatePassesTypedCommandPrincipalAndIdempotencyKey(t *testing.T
 		service.create.Observation == nil || service.create.Observation.Selector != "main h1" ||
 		!strings.Contains(response.Body.String(), `"title":"Weekly report"`) || !strings.Contains(response.Body.String(), `"file_delivery_intent":"none"`) {
 		t.Fatalf("POST schedules status=%d calls=%d command=%+v body=%s", response.Code, service.createCalls, service.create, response.Body)
+	}
+}
+
+func TestScheduleCreateFollowupUsesTypedExistingWaitBinding(t *testing.T) {
+	base := &scheduleRoutesServiceStub{value: scheduleRoutesTestValue()}
+	service := &scheduleRoutesFollowupServiceStub{scheduleRoutesServiceStub: base}
+	principal := identity.Principal{UserID: "u1234567", Kind: identity.KindSession, TokenID: "t1234567"}
+	body := `{"host_id":"h1234567","model_id":"model-a","title":"Continue build check","objective":"resume the blocked task","file_delivery_intent":"none","timing":{"kind":"once","run_at":"2026-12-09T10:00:00Z","time_zone":"UTC"},"budget":{"active_seconds":300,"tool_calls":12,"model_tokens":9000},"followup":{"conversation_id":"c1234567","task_id":"q1234567","task_revision":4,"wait_sequence":2,"event_type":"workspace_changed"}}`
+	request := httptest.NewRequest(http.MethodPost, "/api/schedules", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Idempotency-Key", "schedule-followup-1")
+	response := httptest.NewRecorder()
+	scheduleRoutesRouter(&principal, service).ServeHTTP(response, request)
+	if response.Code != http.StatusCreated || service.followupCalls != 1 || service.createCalls != 0 ||
+		service.followup.TaskID != "q1234567" || service.followup.EventType != "workspace_changed" ||
+		service.create.OriginConversationID != "" {
+		t.Fatalf("POST follow-up Schedule status=%d followup_calls=%d ordinary_calls=%d command=%#v body=%s",
+			response.Code, service.followupCalls, service.createCalls, service.create, response.Body)
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	var followup map[string]json.RawMessage
+	if err := json.Unmarshal(payload["followup"], &followup); err != nil || string(followup["task_id"]) != `"q1234567"` || string(followup["enabled"]) != "true" {
+		t.Fatalf("follow-up response = %s err=%v", payload["followup"], err)
 	}
 }
 
@@ -370,7 +412,11 @@ func TestScheduleActionForwardsExpectedVersionAndIdempotencyKey(t *testing.T) {
 }
 
 func TestScheduleRunsPaginationAndNonNullArrays(t *testing.T) {
-	service := &scheduleRoutesServiceStub{runsResult: app.ScheduleRunPage{NextCursor: ""}}
+	budgetSkipReason := schedule.SkipBudgetProtection
+	service := &scheduleRoutesServiceStub{runsResult: app.ScheduleRunPage{NextCursor: "", Items: []schedule.Run{{
+		ID: "y1234567", ScheduleID: "j1234567", ScheduleVersion: 1, OccurrenceKey: "2026-12-07T12:00",
+		Status: schedule.RunSkipped, SkipReason: &budgetSkipReason,
+	}}}}
 	principal := identity.Principal{UserID: "u1234567", Kind: identity.KindClient, TokenID: "t1234567"}
 	response := httptest.NewRecorder()
 	scheduleRoutesRouter(&principal, service).ServeHTTP(response,
@@ -385,6 +431,9 @@ func TestScheduleRunsPaginationAndNonNullArrays(t *testing.T) {
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &runPage); err != nil || runPage.Items == nil || string(runPage.NextCursor) != `""` {
 		t.Fatalf("run arrays/cursor are not normalized: %+v err=%v body=%s", runPage, err, response.Body)
+	}
+	if !strings.Contains(response.Body.String(), `"skip_reason":"budget_protection"`) {
+		t.Fatalf("budget protection skip reason was not serialized: %s", response.Body)
 	}
 
 	emptyService := &scheduleRoutesServiceStub{listResult: app.SchedulePage{Items: nil}, runsResult: app.ScheduleRunPage{Items: nil}}
@@ -411,6 +460,7 @@ func TestScheduleRejectsInvalidBodiesHeadersAndQueriesBeforeCallingService(t *te
 		{name: "duplicate status", method: http.MethodGet, path: "/api/schedules?status=enabled&status=disabled"},
 		{name: "empty status", method: http.MethodGet, path: "/api/schedules?status="},
 		{name: "unknown create field", method: http.MethodPost, path: "/api/schedules", body: `{"unexpected":true}`, contentType: "application/json"},
+		{name: "unapproved budget policy", method: http.MethodPost, path: "/api/schedules", body: `{"budget_policy_version":"morde.auto_renew.v1"}`, contentType: "application/json"},
 		{name: "unknown nested timing field", method: http.MethodPost, path: "/api/schedules", body: `{"timing":{"kind":"daily","time_zone":"UTC","unexpected":true}}`, contentType: "application/json"},
 		{name: "wrong content type", method: http.MethodPost, path: "/api/schedules", body: `{}`, contentType: "text/plain"},
 		{name: "missing create key", method: http.MethodPost, path: "/api/schedules", body: `{}`, contentType: "application/json"},

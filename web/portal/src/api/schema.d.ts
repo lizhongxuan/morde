@@ -2830,6 +2830,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/conversations/{conversation_id}/forks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["ProjectId"];
+                conversation_id: components["parameters"]["ProjectConversationId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create an independent project conversation from a visible message version
+         * @description Requires current project member access. Copies stable text history through the exact anchor version into a new conversation; attachments and active Task relationships, approvals, waits, routes and external operations are not copied. The source boundary remains stored with the fork.
+         */
+        post: operations["createProjectConversationFork"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/conversations/{conversation_id}": {
         parameters: {
             query?: never;
@@ -3686,6 +3709,376 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/hooks/{trigger_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept a signed external event into the durable delivery queue
+         * @description Public webhook endpoint. It requires HTTPS at a trusted edge and exactly the complete signature header group selected in the trigger's immutable protocol binding. A request signed with the other protocol is rejected even if its signature is valid. The generic Morde group signs a timestamp, delivery ID, and exact raw JSON body; its top-level event_type is read from the signed body. The GitHub group verifies X-Hub-Signature-256 over the exact raw JSON body and reads the provider event from X-GitHub-Event and the stable identity from X-GitHub-Delivery. For GitHub repository_dispatch wake_wait, client_payload must contain task_id, task_revision, and wait_sequence for an existing Task wait; the configured action_event_type remains the internal wait event. Use the one-time base64url secret exactly as displayed as GitHub's UTF-8 secret. GitHub application/x-www-form-urlencoded bodies are not accepted. A 202 confirms durable receipt only; it does not confirm Task or message completion. No Portal session or forwarded client identity is trusted.
+         */
+        post: operations["receiveEventTriggerWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/event-triggers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the current user's event trigger configurations
+         * @description Returns configuration metadata only; secrets and delivery payloads are never returned from this route.
+         */
+        get: operations["listEventTriggers"];
+        put?: never;
+        /**
+         * Create an event trigger and display its secret once
+         * @description The generated secret is returned only in this response. Exact retries do not reveal it again; inspect the trigger and rotate the secret if the original response was lost.
+         */
+        post: operations["createEventTrigger"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/event-triggers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** Get an event trigger configuration */
+        get: operations["getEventTrigger"];
+        put?: never;
+        post?: never;
+        /** Revoke and delete an event trigger */
+        delete: operations["deleteEventTrigger"];
+        options?: never;
+        head?: never;
+        /**
+         * Update event trigger configuration using optimistic concurrency
+         * @description The request replaces the editable configuration. expected_revision must match the current revision. Updating configuration invalidates an earlier revision for future delivery processing.
+         */
+        patch: operations["updateEventTrigger"];
+        trace?: never;
+    };
+    "/api/event-triggers/{id}/actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enable, disable, or rotate an event trigger secret
+         * @description Rotation returns the new secret once and permanently invalidates the former secret. Every action requires the current expected revision.
+         */
+        post: operations["applyEventTriggerAction"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/event-triggers/{id}/deliveries": {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * List recent owner-scoped delivery receipt metadata
+         * @description Returns status and bounded operational metadata only. Webhook bodies, signatures, secrets and payload hashes are not exposed.
+         */
+        get: operations["listEventTriggerDeliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/skill-imports/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview an owner-scoped skill import from personal attachments
+         * @description Reads only the current user's committed attachments. The response contains normalized paths, sizes and hashes, never file contents. The encrypted preview expires after a short interval and is bound to its idempotency key.
+         */
+        post: operations["previewPersonalSkillImport"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/skill-imports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm a reviewed personal skill import
+         * @description Confirms the exact preview digest and stores one immutable, owner-scoped skill version. Imported skills start disabled. Exact retries return metadata only.
+         */
+        post: operations["confirmPersonalSkillImport"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the current user's imported skills
+         * @description Returns version and enablement metadata only. Skill contents are not returned by this route.
+         */
+        get: operations["listPersonalSkills"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/skills/{id}/actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Enable or disable an imported skill using its expected revision */
+        post: operations["setPersonalSkillEnabled"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/skills/{id}/shares": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * List grants for the current user's imported skill
+         * @description Returns owner-scoped grant metadata only. A grant is bound to one immutable skill version and a project-wide or member-specific audience. Revoked and membership-stale grants remain visible to the owner; available is false when the grant cannot currently authorize reads.
+         */
+        get: operations["listPersonalSkillShares"];
+        put?: never;
+        /**
+         * Grant a project or member access to one fixed skill version
+         * @description The authenticated skill owner must still be an eligible project member; a member-specific target must also be a current project member. Omitting member_id grants current project members access. The grant pins the requested enabled version and digest; it does not share newer versions automatically. Repeating the same idempotency key and body returns the original grant.
+         */
+        post: operations["sharePersonalSkillWithProject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/skills/{id}/shares/{share_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                share_id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Revoke one owner-managed skill grant
+         * @description Revocation is owner-scoped and revision-fenced. A concurrent Task commit rechecks the active grant and project membership in its database transaction; either the Task commit locks the still-active grant first or revocation wins and the read is rejected.
+         */
+        delete: operations["revokePersonalSkillShare"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/vault/secrets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the current user's secret metadata
+         * @description Lists name, scope, version and status only. Secret values and ciphertext are never returned.
+         */
+        get: operations["listPersonalVaultSecrets"];
+        put?: never;
+        /**
+         * Create an encrypted owner-scoped secret
+         * @description Stores the value encrypted and bound to its declared target scope. The response contains metadata only. Secret use is restricted to registered target scopes and is not exposed through this management API.
+         */
+        post: operations["createPersonalVaultSecret"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/vault/secrets/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Rotate an encrypted secret using its expected version
+         * @description Replaces the encrypted value and advances the version. The response contains metadata only.
+         */
+        put: operations["rotatePersonalVaultSecret"];
+        post?: never;
+        /** Revoke an owner-scoped secret using its expected version */
+        delete: operations["revokePersonalVaultSecret"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/monitors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the current user's condition monitors */
+        get: operations["listMonitors"];
+        put?: never;
+        /**
+         * Create a durable condition monitor
+         * @description Creates one enabled monitor bound to the current account and a visible conversation. The condition and action are validated against current target access; repeated checks never call a model. Repeating mode must be explicitly selected.
+         */
+        post: operations["createMonitor"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/monitors/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** Get one owner-scoped condition monitor */
+        get: operations["getMonitor"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/monitors/{id}/actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Pause, resume, or stop a condition monitor
+         * @description expected_version prevents stale control. Resume rechecks current target authorization before the monitor becomes due again.
+         */
+        post: operations["controlMonitor"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/monitors/{id}/observations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** Get recent bounded condition observations */
+        get: operations["getMonitorObservations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/conversations": {
         parameters: {
             query?: never;
@@ -3701,6 +4094,28 @@ export interface paths {
          * @description A conversation is independent of any Host. A Host may be selected separately for each task.
          */
         post: operations["createConversation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/conversations/{id}/forks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["ConversationId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create an independent personal conversation from a visible message version
+         * @description Copies stable text history through the exact anchor version into a new conversation. Attachments and active Task relationships, approvals, waits, routes and external operations are not copied. The source boundary remains stored with the fork and exact retries are idempotent.
+         */
+        post: operations["createConversationFork"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3739,6 +4154,46 @@ export interface paths {
         get: operations["listConversationTasks"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/conversation-result-read-receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Record an initiator's read of a published final Task result
+         * @description Idempotent per Task revision. The service resolves the final publication slot and verifies the exact message; this is an explicit client-reported read event, separate from Task completion and message delivery.
+         */
+        post: operations["recordConversationResultReadReceipt"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/conversation-result-confirmations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm receipt of a published final Task result
+         * @description Records an explicit click by the Task initiator. It is idempotent per Task revision and exact final message, and is independent of message delivery or automatic read receipts.
+         */
+        post: operations["confirmConversationResult"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4045,6 +4500,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tasks/{id}/skill-candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create an inactive personal Skill candidate from one verified Task claim
+         * @description Requires an authenticated Task reader and an Idempotency-Key. The request may select only a claim_id; Task, published result, source identity, and candidate content are re-read and constructed by the server. Only current completed personal Tasks with a PASS validation and mapped evidence can produce candidates. The result remains a candidate until the account owner reviews and explicitly enables it.
+         */
+        post: operations["createTaskExperienceSkillCandidate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tasks/{id}/requirement-manifest/confirm": {
         parameters: {
             query?: never;
@@ -4152,7 +4629,7 @@ export interface paths {
         };
         /**
          * Read an authorized, paginated Task activity projection
-         * @description Each page rechecks Task read permissions. Cursors are bound to the caller, Task, and selected scope. Activity is read-only and never executes tools. Responses are never shared-cacheable.
+         * @description Each page rechecks Task read permissions. Cursors are bound to the caller, Task, and selected scope. Tool activity uses allowlisted action labels and committed step status; raw tool arguments, outputs, and private reasoning are not included. Evidence and supplemental output capture states distinguish available, missing, expired, truncated, unknown, and failed records. Activity is read-only and never executes tools. Responses are never shared-cacheable.
          */
         get: operations["getTaskActivityPage"];
         put?: never;
@@ -4178,7 +4655,7 @@ export interface paths {
         };
         /**
          * Read one page of a saved Task activity record
-         * @description Each page rechecks Task read permissions. Record identifiers and cursors cannot be used to read another Task. Content pages are limited to 32 KiB and are never shared-cacheable.
+         * @description Each page rechecks Task read permissions. Step details are reread through the existing Task step authorization and revocation checks, and the saved step is matched to the referenced task event, Agent, revision, work item, and call. Record identifiers and cursors cannot be used to read another Task. Missing, expired, unknown, restricted, or truncated evidence is reported explicitly. Supplemental Shell output is not returned through this activity content endpoint; its separate authorized endpoint reports not_recorded when capture was not enabled or retained. Content pages are limited to 32 KiB and are never shared-cacheable.
          */
         get: operations["getTaskActivityContentPage"];
         put?: never;
@@ -4676,6 +5153,26 @@ export interface paths {
          * @description Disconnecting the event stream does not cancel the task. If the cursor expires, the stream emits task.snapshot_required and the client must fetch the task snapshot.
          */
         get: operations["streamTaskEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tasks/events/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream events for the current PC conversation tasks
+         * @description Streams durable events for up to eight authorized Tasks and, when requested, change hints for one authorized personal conversation over one connection. The after query is a JSON object mapping Task IDs to their individual event sequences. A conversation.changed event contains no message data and requires an authorized message read; one is also sent on connection so clients recover missed hints. Hints are process-local and clients must retain a periodic fallback read. Disconnecting the stream does not cancel any Task; expired cursors emit task.snapshot_required for the affected Task. At least one Task ID or conversation_id is required.
+         */
+        get: operations["streamTaskEventsMultiplex"];
         put?: never;
         post?: never;
         delete?: never;
@@ -8797,6 +9294,8 @@ export interface components {
             observation?: components["schemas"]["ScheduleObservation"] | null;
             /** @description Optional explicit opt-in to one active personal rule revision. The server resolves and stores the exact source memory revision. */
             personal_rule?: components["schemas"]["SchedulePersonalRuleSelection"] | null;
+            /** @description Optional one-time reminder bound to an exact existing Task wait. At the due time the server only wakes that still-current wait; if it is no longer eligible, the receipt is paused. This does not create a replacement Task. */
+            followup?: components["schemas"]["ScheduleFollowupSpec"] | null;
         } & unknown;
         ScheduleUpdateRequest: {
             /** Format: int64 */
@@ -8831,9 +9330,52 @@ export interface components {
             expected_run_id?: string;
         };
         /** @enum {string} */
-        ScheduleRunStatus: "queued" | "running" | "waiting_user" | "pausing" | "paused" | "stopping" | "completed" | "failed" | "cancelled" | "skipped" | "missed";
+        ScheduleRunStatus: "queued" | "running" | "waiting_user" | "pausing" | "paused" | "stopping" | "completed" | "failed" | "cancelled" | "skipped" | "missed" | "followup_pending" | "followup_dispatched" | "followup_paused" | "followup_unknown";
+        /**
+         * @description The occurrence was blocked by the schedule's cross-run budget protection.
+         * @enum {string}
+         */
+        ScheduleRunSkipReason: "dst_gap" | "overlap" | "authorization_ended" | "personal_rule_revoked" | "budget_protection";
         /** @enum {string} */
-        ScheduleRunSkipReason: "dst_gap" | "overlap" | "authorization_ended" | "personal_rule_revoked";
+        ScheduleFollowupReceiptStatus: "pending" | "dispatched" | "paused" | "unknown";
+        /** @enum {string} */
+        ScheduleFollowupEventType: "connector_state_changed" | "device_online" | "external_confirmation" | "resource_changed" | "workspace_changed";
+        ScheduleFollowupSpec: {
+            conversation_id: components["schemas"]["ConversationId"];
+            task_id: components["schemas"]["TaskId"];
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            wait_sequence: number;
+            event_type: components["schemas"]["ScheduleFollowupEventType"];
+        };
+        ScheduleFollowupReceipt: {
+            id: components["schemas"]["OperationId"];
+            occurrence_key: string;
+            status: components["schemas"]["ScheduleFollowupReceiptStatus"];
+            /** Format: int32 */
+            attempt: number;
+            failure_code: string;
+            /** Format: date-time */
+            next_attempt_at: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: date-time */
+            dispatched_at: string | null;
+        };
+        ScheduleFollowup: {
+            conversation_id: components["schemas"]["ConversationId"];
+            task_id: components["schemas"]["TaskId"];
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            wait_sequence: number;
+            event_type: components["schemas"]["ScheduleFollowupEventType"];
+            enabled: boolean;
+            last_receipt?: components["schemas"]["ScheduleFollowupReceipt"] | null;
+        };
         /** @enum {string} */
         SchedulePersonalRuleValidationStatus: "not_bound" | "validated" | "revoked";
         SchedulePersonalRuleSelection: {
@@ -8878,6 +9420,13 @@ export interface components {
             updated_at: string;
             /** Format: date-time */
             finished_at: string | null;
+            followup_receipt_id?: components["schemas"]["OperationId"];
+            followup_status?: components["schemas"]["ScheduleFollowupReceiptStatus"];
+            followup_failure_code?: string;
+            /** Format: int32 */
+            followup_attempt?: number;
+            /** Format: date-time */
+            followup_next_attempt_at?: string | null;
         };
         Schedule: {
             id: components["schemas"]["ScheduleId"];
@@ -8901,6 +9450,7 @@ export interface components {
             notification_events: components["schemas"]["ScheduleNotificationEvent"][];
             observation: components["schemas"]["ScheduleObservation"] | null;
             personal_rule: components["schemas"]["SchedulePersonalRuleBinding"] | null;
+            followup?: components["schemas"]["ScheduleFollowup"] | null;
             /** Format: date-time */
             next_run_at: string | null;
             last_run: components["schemas"]["ScheduleRun"] | null;
@@ -8940,6 +9490,38 @@ export interface components {
             /** @enum {string} */
             state: "saved" | "dismissed";
         };
+        PersonalSkillCandidateSource: {
+            /** @constant */
+            kind: "task_validation_result";
+            task_id: components["schemas"]["TaskId"];
+            conversation_id: components["schemas"]["ConversationId"];
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            result_sequence: number;
+            result_sha256: string;
+            message_id: components["schemas"]["MessageId"];
+            claim_id: string;
+            /** @constant */
+            shadow_version: 1;
+        };
+        PersonalSkillCandidate: {
+            /** @constant */
+            scope: "personal";
+            /** @enum {string} */
+            status: "candidate" | "validated" | "active";
+            name: string;
+            description: string;
+            content: string;
+            /** @description Optional server-bound immutable Task identity. PersonalData writes cannot add, change, or remove it. */
+            source?: components["schemas"]["PersonalSkillCandidateSource"];
+        };
+        TaskExperienceSkillCandidateRequest: {
+            claim_id: string;
+        };
+        TaskExperienceSkillCandidateResponse: {
+            object: components["schemas"]["PersonalObject"];
+        };
         PersonalLibraryItem: {
             name: string;
             /** @enum {string} */
@@ -8960,7 +9542,7 @@ export interface components {
         PersonalObjectPutRequest: {
             /** Format: int64 */
             base_revision: number;
-            body: components["schemas"]["PersonalProfile"] | components["schemas"]["PersonalMemory"] | components["schemas"]["PersonalSoul"] | components["schemas"]["PersonalDiary"] | components["schemas"]["GoalBody"] | components["schemas"]["PersonalFeedPost"] | components["schemas"]["PersonalFeedPreferences"] | components["schemas"]["PersonalIdeaMark"] | components["schemas"]["PersonalLibraryItem"] | components["schemas"]["PersonalSkillSetting"] | components["schemas"]["PersonalConnectorSetting"];
+            body: components["schemas"]["PersonalProfile"] | components["schemas"]["PersonalMemory"] | components["schemas"]["PersonalSoul"] | components["schemas"]["PersonalDiary"] | components["schemas"]["GoalBody"] | components["schemas"]["PersonalFeedPost"] | components["schemas"]["PersonalFeedPreferences"] | components["schemas"]["PersonalIdeaMark"] | components["schemas"]["PersonalSkillCandidate"] | components["schemas"]["PersonalLibraryItem"] | components["schemas"]["PersonalSkillSetting"] | components["schemas"]["PersonalConnectorSetting"];
         };
         PersonalObjectDeleteRequest: {
             /** Format: int64 */
@@ -8971,7 +9553,7 @@ export interface components {
             object_id: components["schemas"]["PersonalObjectId"];
             /** Format: int64 */
             revision: number;
-            body: components["schemas"]["PersonalProfile"] | components["schemas"]["PersonalMemory"] | components["schemas"]["PersonalSoul"] | components["schemas"]["PersonalDiary"] | components["schemas"]["GoalBody"] | components["schemas"]["ScheduleSyncDefinition"] | components["schemas"]["PersonalFeedPost"] | components["schemas"]["PersonalFeedPreferences"] | components["schemas"]["PersonalIdeaMark"] | components["schemas"]["PersonalLibraryItem"] | components["schemas"]["PersonalSkillSetting"] | components["schemas"]["PersonalConnectorSetting"];
+            body: components["schemas"]["PersonalProfile"] | components["schemas"]["PersonalMemory"] | components["schemas"]["PersonalSoul"] | components["schemas"]["PersonalDiary"] | components["schemas"]["GoalBody"] | components["schemas"]["ScheduleSyncDefinition"] | components["schemas"]["PersonalFeedPost"] | components["schemas"]["PersonalFeedPreferences"] | components["schemas"]["PersonalIdeaMark"] | components["schemas"]["PersonalSkillCandidate"] | components["schemas"]["PersonalLibraryItem"] | components["schemas"]["PersonalSkillSetting"] | components["schemas"]["PersonalConnectorSetting"];
         };
         PersonalMemoryHistorySource: {
             /** @enum {string} */
@@ -9285,6 +9867,296 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        ConversationForkSource: {
+            conversation_id: components["schemas"]["ConversationId"];
+            message_id: components["schemas"]["MessageId"];
+            variant_group_id: components["schemas"]["MessageId"];
+            /** Format: int64 */
+            variant_version: number;
+            /** Format: int64 */
+            sequence: number;
+        };
+        ConversationForkResponse: {
+            conversation: components["schemas"]["Conversation"];
+            source: components["schemas"]["ConversationForkSource"];
+            copied_message_count: number;
+            /** @description True when history limits or excluded in-flight content shortened the copied context. */
+            context_truncated: boolean;
+            replayed: boolean;
+        };
+        EventTrigger: {
+            id: string;
+            name: string;
+            target_conversation_id: components["schemas"]["ConversationId"];
+            /**
+             * @description Existing triggers migrated from an unbound protocol are disabled with their prior secret revoked. Select generic or github
+             * @enum {string}
+             */
+            protocol: "unconfigured" | "generic" | "github";
+            event_types: string[];
+            /** @enum {string} */
+            action: "create_task" | "wake_wait" | "post_only";
+            /** @description Required when action is wake_wait. */
+            action_event_type?: string;
+            instruction: string;
+            allowed_tools: string[];
+            resource_ids: string[];
+            enabled: boolean;
+            /** Format: int64 */
+            revision: number;
+            /** Format: int64 */
+            secret_version: number;
+            has_secret: boolean;
+            /** Format: date-time */
+            expires_at?: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        EventTriggerWebhookBody: components["schemas"]["GenericEventTriggerWebhookBody"] | components["schemas"]["GitHubRepositoryDispatchWebhookBody"];
+        GenericEventTriggerWebhookBody: {
+            /** @description Top-level value is included in the exact raw body covered by the HMAC signature. */
+            event_type: string;
+        } & {
+            [key: string]: unknown;
+        };
+        GitHubRepositoryDispatchWebhookBody: {
+            /** @description GitHub repository_dispatch activity type from its API request. */
+            action: string;
+            client_payload: components["schemas"]["GitHubRepositoryDispatchClientPayload"];
+        } & {
+            [key: string]: unknown;
+        };
+        GitHubRepositoryDispatchClientPayload: {
+            task_id: components["schemas"]["TaskId"];
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            wait_sequence: number;
+        } & {
+            [key: string]: unknown;
+        };
+        EventTriggerDeliveryReceipt: {
+            receipt_id: string;
+            /** @enum {string} */
+            status: "pending" | "ignored" | "pending_review" | "processing" | "dispatched" | "failed" | "unknown";
+            duplicate: boolean;
+            /** Format: date-time */
+            received_at: string;
+        };
+        EventTriggerDeliverySummary: {
+            receipt_id: string;
+            event_type: string;
+            /** @enum {string} */
+            status: "pending" | "ignored" | "pending_review" | "processing" | "dispatched" | "failed" | "unknown";
+            attempts: number;
+            error_code?: string;
+            /** Format: date-time */
+            received_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: date-time */
+            dispatched_at?: string;
+        };
+        EventTriggerDeliveryList: {
+            items: components["schemas"]["EventTriggerDeliverySummary"][];
+        };
+        EventTriggerList: {
+            items: components["schemas"]["EventTrigger"][];
+        };
+        EventTriggerMutationResponse: {
+            trigger: components["schemas"]["EventTrigger"];
+            /** @description One-time base64url secret */
+            secret?: string;
+        };
+        CreateEventTriggerRequest: {
+            name: string;
+            target_conversation_id: components["schemas"]["ConversationId"];
+            /**
+             * @description Immutable signing protocol for this trigger.
+             * @enum {string}
+             */
+            protocol: "generic" | "github";
+            event_types: string[];
+            /** @enum {string} */
+            action: "create_task" | "wake_wait" | "post_only";
+            action_event_type?: string;
+            instruction: string;
+            allowed_tools: string[];
+            resource_ids: string[];
+            /** Format: date-time */
+            expires_at?: string;
+        };
+        UpdateEventTriggerRequest: {
+            /** Format: int64 */
+            expected_revision: number;
+            name: string;
+            target_conversation_id: components["schemas"]["ConversationId"];
+            /**
+             * @description A previously unconfigured migrated trigger must select its protocol here before rotating its revoked secret. Protocol changes are rejected after a secret is issued.
+             * @enum {string}
+             */
+            protocol: "generic" | "github";
+            event_types: string[];
+            /** @enum {string} */
+            action: "create_task" | "wake_wait" | "post_only";
+            action_event_type?: string;
+            instruction: string;
+            allowed_tools: string[];
+            resource_ids: string[];
+            /** Format: date-time */
+            expires_at?: string;
+        };
+        EventTriggerRevisionRequest: {
+            /** Format: int64 */
+            expected_revision: number;
+        };
+        EventTriggerActionRequest: {
+            /** @enum {string} */
+            action: "enable" | "disable" | "rotate_secret";
+            /** Format: int64 */
+            expected_revision: number;
+        };
+        MonitorTarget: {
+            /** @enum {string} */
+            kind: "host" | "workspace" | "device" | "vm";
+            id: string;
+        };
+        MonitorFileCondition: {
+            root: components["schemas"]["MonitorTarget"];
+            /** @description Normalized relative path within the authorized root. */
+            path: string;
+            /** @enum {string} */
+            predicate: "appears" | "disappears" | "changes";
+            /** @description Server-observed baseline returned with a saved monitor. Omit this field when creating a monitor. */
+            readonly baseline?: {
+                /** @constant */
+                exists: true;
+                sha256_hex?: string;
+            };
+        };
+        MonitorProcessCondition: {
+            target: components["schemas"]["MonitorTarget"];
+            /** Format: int64 */
+            pid: number;
+            /** @description Stable process start identity used to detect PID reuse. */
+            start_identity: string;
+            /** @enum {string} */
+            predicate: "runs" | "exits";
+        };
+        MonitorWebCondition: {
+            /**
+             * Format: uri
+             * @description Public HTTPS URL without credentials. The server reads a bounded text window through its fixed public web reader; private destinations and private redirects are rejected.
+             */
+            url: string;
+            text: string;
+            /** @enum {string} */
+            predicate: "contains" | "not_contains";
+        };
+        MonitorTaskCondition: {
+            task_id: components["schemas"]["TaskId"];
+            /** Format: int64 */
+            task_revision: number;
+            /** @enum {string} */
+            subject: "task" | "agent";
+            agent_session_id?: string;
+            expected_task_state?: components["schemas"]["TaskStatus"];
+            /** @enum {string} */
+            expected_agent_state?: "queued" | "running" | "waiting_user" | "succeeded" | "failed" | "cancelled";
+        };
+        MonitorCondition: {
+            /** @constant */
+            kind: "file";
+            file: components["schemas"]["MonitorFileCondition"];
+        } | {
+            /** @constant */
+            kind: "process";
+            process: components["schemas"]["MonitorProcessCondition"];
+        } | {
+            /** @constant */
+            kind: "web";
+            web: components["schemas"]["MonitorWebCondition"];
+        } | {
+            /** @constant */
+            kind: "task";
+            task: components["schemas"]["MonitorTaskCondition"];
+        };
+        MonitorPolicy: {
+            /** @enum {string} */
+            mode: "once" | "repeat";
+            /** Format: int64 */
+            check_interval_seconds?: number;
+            /** Format: date-time */
+            expires_at: string;
+        };
+        MonitorAction: {
+            /** @enum {string} */
+            kind: "notify" | "resume_wait" | "create_task";
+            conversation_id?: components["schemas"]["ConversationId"];
+            task_id?: components["schemas"]["TaskId"];
+            /** Format: int64 */
+            task_revision?: number;
+            /** Format: int64 */
+            wait_sequence?: number;
+            event_type?: string;
+            objective?: string;
+        };
+        CreateMonitorRequest: {
+            conversation_id: components["schemas"]["ConversationId"];
+            condition: components["schemas"]["MonitorCondition"];
+            policy: components["schemas"]["MonitorPolicy"];
+            action: components["schemas"]["MonitorAction"];
+        };
+        MonitorObservation: {
+            /** @enum {string} */
+            outcome: "unknown" | "unsatisfied" | "satisfied" | "uncheckable";
+            reason?: string;
+            evidence: {
+                state_code?: string;
+                /** Format: int64 */
+                target_revision?: number;
+                /** Format: int64 */
+                elapsed_millis?: number;
+                response_truncated?: boolean;
+            };
+            /** Format: date-time */
+            checked_at: string;
+        };
+        Monitor: {
+            id: string;
+            conversation_id: components["schemas"]["ConversationId"];
+            /** @enum {string} */
+            status: "enabled" | "paused" | "satisfied" | "expired" | "stopped";
+            condition: components["schemas"]["MonitorCondition"];
+            policy: components["schemas"]["MonitorPolicy"];
+            action: components["schemas"]["MonitorAction"];
+            /** Format: int64 */
+            version: number;
+            /** Format: int64 */
+            generation: number;
+            /** Format: date-time */
+            next_check_at?: string;
+            last_observation?: components["schemas"]["MonitorObservation"];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        MonitorPage: {
+            items: components["schemas"]["Monitor"][];
+            next_cursor: string | null;
+        };
+        MonitorObservationList: {
+            items: components["schemas"]["MonitorObservation"][];
+        };
+        MonitorControlRequest: {
+            /** @enum {string} */
+            action: "pause" | "resume" | "stop";
+            /** Format: int64 */
+            expected_version: number;
+        };
         MainConversation: {
             /** @enum {string} */
             status: "ready" | "uninitialized" | "selection_required";
@@ -9323,6 +10195,13 @@ export interface components {
             created_at: string;
             /** Format: date-time */
             updated_at: string;
+        };
+        ProjectConversationForkResponse: {
+            conversation: components["schemas"]["ProjectConversation"];
+            source: components["schemas"]["ConversationForkSource"];
+            copied_message_count: number;
+            context_truncated: boolean;
+            replayed: boolean;
         };
         ProjectConversationPage: {
             items: components["schemas"]["ProjectConversation"][];
@@ -9733,15 +10612,15 @@ export interface components {
             /** @enum {string} */
             role: "user" | "assistant";
             /**
-             * @description Present only when the caller opts in with X-Morde-Conversation-Message-Kinds. The plan is not a final result or evidence of execution.
+             * @description Present only when the caller opts in with X-Morde-Conversation-Message-Kinds. task_start_plan is an intent
              * @enum {string}
              */
-            message_kind?: "task_start_plan";
+            message_kind?: "task_start_plan" | "task_progress";
             content: string;
             task_id?: components["schemas"]["TaskId"];
             /** @description Authorized original user message for a repeated request; the current message remains a separate timeline entry. */
             duplicate_of_message_id?: components["schemas"]["MessageId"];
-            /** @description Task associated through the original request */
+            /** @description Task associated with a repeated user request or a uniquely published assistant outcome */
             related_task_id?: components["schemas"]["TaskId"];
             client_message_id?: string;
             /**
@@ -9752,7 +10631,7 @@ export interface components {
             /** @enum {string} */
             routing_status?: "pending" | "processing" | "cancel_requested" | "routed" | "waiting_user" | "waiting_adjustment" | "partial" | "cancelled" | "failed";
             /** @enum {string} */
-            routing_failure_reason?: "model_unavailable" | "runtime_unavailable" | "routing_context_unavailable" | "routing_action_unavailable" | "message_too_long";
+            routing_failure_reason?: "model_unavailable" | "runtime_unavailable" | "routing_context_unavailable" | "routing_action_unavailable" | "message_too_long" | "partial_reply_interrupted" | "privacy_context_reset_required";
             /** @description True only after the Main Agent chose to acknowledge this message and its associated background Task actually started. Clients cannot set this field. */
             agent_acknowledged?: boolean;
             tool_activity?: components["schemas"]["ConversationToolActivity"];
@@ -9816,6 +10695,14 @@ export interface components {
             host_id?: components["schemas"]["HostId"];
             title?: string;
         };
+        CreateConversationForkRequest: {
+            anchor_message_id: components["schemas"]["MessageId"];
+            anchor_variant_group_id: components["schemas"]["MessageId"];
+            /** Format: int64 */
+            anchor_variant_version: number;
+            /** @description Defaults to “会话分支”. */
+            title?: string;
+        };
         AcceptConversationMessageRequest: {
             /** @description Must equal the Idempotency-Key header. */
             client_message_id: string;
@@ -9849,7 +10736,7 @@ export interface components {
             /** @description Whether the saved source message currently passes the server retry gate. */
             retry_eligible: boolean;
             /** @enum {string} */
-            retry_reason: "retry_available" | "route_not_failed" | "task_already_created" | "message_too_long" | "reconciliation_required" | "route_processing" | "result_review_not_retryable" | "result_review_outcome_unknown" | "retry_limit_reached";
+            retry_reason: "retry_available" | "route_not_failed" | "task_already_created" | "message_too_long" | "partial_reply_interrupted" | "privacy_context_reset_required" | "reconciliation_required" | "route_processing" | "result_review_not_retryable" | "result_review_outcome_unknown" | "retry_limit_reached";
             /**
              * @description A previous personal model call has an unknown outcome. A new attempt is independent and does not prove the previous call settled.
              * @enum {string}
@@ -9982,7 +10869,9 @@ export interface components {
             model_tokens: number;
         };
         TaskBudget: {
+            /** @description Current Task allocation. The initial request remains capped at 1800 seconds; an authorized server-side renewal may raise this allocation up to one year */
             active_seconds: number;
+            /** @description Current Task allocation. The initial request remains capped at 100 calls; an authorized server-side renewal may raise this allocation */
             tool_calls: number;
             /** Format: int64 */
             model_tokens: number;
@@ -10061,6 +10950,13 @@ export interface components {
              */
             kind: "stage" | "final";
             message_id: components["schemas"]["MessageId"];
+            /** @description Explicit receipt acknowledgement by the Task initiator. It does not mean the result passed acceptance review. */
+            confirmation?: {
+                /** @enum {string} */
+                state: "pending" | "confirmed";
+                /** Format: date-time */
+                confirmed_at: string | null;
+            };
         };
         /** @description Independent review state, orthogonal to Task.status. The server emits pending until a trusted, revision-bound validation record exists; ResultReview is not a validation verdict. */
         TaskValidationSummary: {
@@ -10154,6 +11050,11 @@ export interface components {
             /** @description Optional model-authored display label. Never used as the execution objective. */
             display_title?: string;
             status: components["schemas"]["TaskStatus"];
+            /**
+             * @description The Task result cannot be delivered to its original conversation because its privacy context was interrupted. This is independent of Task status; use a new empty conversation and do not display the old result in that conversation.
+             * @enum {string|null}
+             */
+            conversation_delivery_blocked_reason?: "privacy_context_blocked" | null;
             /** @description Safe Task wait/pause reason used for status presentation; clients should not infer a user action from the reason alone. */
             waiting_reason?: string | null;
             /** @description User priority for queued work; tasks waiting for 15 minutes or longer are promoted into an age-ordered fairness band. */
@@ -10477,6 +11378,11 @@ export interface components {
             /** Format: date-time */
             observed_at: string | null;
             /**
+             * Format: date-time
+             * @description Last trusted state/activity transition for the current lease and Task revision. Heartbeats do not advance this timestamp; it does not prove business work completed.
+             */
+            activity_progressed_at?: string;
+            /**
              * @description Current Activity phase
              * @enum {string}
              */
@@ -10561,6 +11467,13 @@ export interface components {
             preview: string | null;
             status: string;
             content_state: string;
+            /** @enum {string} */
+            evidence_state?: "available" | "not_recorded" | "expired" | "unavailable" | "unknown";
+            /**
+             * @description For Shell operations only; not_recorded means no retained capture is available because it was disabled
+             * @enum {string}
+             */
+            output_capture_state?: "complete" | "source_truncated" | "capacity_truncated" | "not_recorded" | "expired" | "failed" | "unknown";
             created_at: string | null;
             step_id?: string;
             call_id?: string;
@@ -10579,7 +11492,8 @@ export interface components {
         TaskActivityContentPage: {
             id: string;
             source: string;
-            completeness: string;
+            /** @enum {string} */
+            completeness: "complete" | "partial" | "truncated" | "unavailable" | "not_recorded" | "expired" | "unknown";
             content: string | null;
             next_cursor: string | null;
         };
@@ -11211,7 +12125,7 @@ export interface components {
              * @description Safe category only; never a provider error
              * @enum {string}
              */
-            reason: "approval_required" | "clarification_required" | "recovery_scheduled" | "retry_available" | "execution_failed" | "outcome_unknown" | "unknown";
+            reason: "approval_required" | "clarification_required" | "recovery_scheduled" | "retry_available" | "execution_failed" | "outcome_unknown" | "step_wait_source_changed" | "step_wait_authorization_changed" | "step_wait_deadline_reached" | "unknown";
             /**
              * @description Null when no current authorized action exists.
              * @enum {string|null}
@@ -12352,6 +13266,146 @@ export interface components {
             expected_status: components["schemas"]["AccountStatus"];
             new_password: string;
         };
+        SkillImportPreviewRequest: {
+            files: components["schemas"]["SkillImportFileSelection"][];
+        };
+        SkillImportFileSelection: {
+            /** @description Relative path in the imported skill package. Absolute paths and traversal are rejected. */
+            path: string;
+            attachment_id: string;
+        };
+        SkillImportPreview: {
+            preview_id: string;
+            manifest_sha256: string;
+            files: components["schemas"]["SkillImportFileInfo"][];
+            file_count: number;
+            /** Format: int64 */
+            total_bytes: number;
+            /** Format: date-time */
+            expires_at: string;
+            /** @enum {string} */
+            state: "pending" | "confirmed" | "expired";
+            replay: boolean;
+        };
+        SkillImportFileInfo: {
+            path: string;
+            /** Format: int64 */
+            size_bytes: number;
+            sha256: string;
+        };
+        SkillImportConfirmRequest: {
+            preview_id: string;
+            manifest_sha256: string;
+        };
+        PersonalSkill: {
+            skill_id: string;
+            /** Format: int64 */
+            version: number;
+            digest: string;
+            name: string;
+            description: string;
+            enabled: boolean;
+            /** Format: int64 */
+            revision: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            replay: boolean;
+        };
+        PersonalSkillActionRequest: {
+            /** @enum {string} */
+            action: "enable" | "disable";
+            /** Format: int64 */
+            expected_revision: number;
+        };
+        PersonalSkillShareCreateRequest: {
+            /**
+             * Format: int64
+             * @description Exact immutable imported skill version to share.
+             */
+            version: number;
+            /**
+             * Format: int64
+             * @description Current owner skill revision used to reject a stale share request.
+             */
+            expected_skill_revision: number;
+            project_id: string;
+            /** @description Omit to grant current project members; otherwise the target must be a current member. */
+            member_id?: string;
+        };
+        PersonalSkillShareRevokeRequest: {
+            /** Format: int64 */
+            expected_revision: number;
+        };
+        PersonalSkillShare: {
+            share_id: string;
+            skill_id: string;
+            /** Format: int64 */
+            version: number;
+            digest: string;
+            name: string;
+            description: string;
+            project_id: string;
+            /** @description Empty string means grant to current project members. */
+            member_id: string;
+            /** @enum {string} */
+            state: "active" | "revoked";
+            /** @description False when revoked */
+            available: boolean;
+            /** Format: int64 */
+            revision: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: date-time */
+            revoked_at: string | null;
+            replay: boolean;
+        };
+        VaultSecretScope: {
+            /** @enum {string} */
+            target_kind: "host" | "device" | "workspace";
+            /** @description Target must be an owner-authorized */
+            target_id: string;
+            /** @enum {string} */
+            capability: "computer.observe" | "computer.operate" | "host.command" | "workspace.read" | "workspace.write" | "workspace.sync" | "workspace.restore";
+            /** @enum {string} */
+            purpose: "api_key" | "access_token" | "refresh_token" | "password" | "ssh_private_key" | "signing_secret" | "service_identity";
+        };
+        CreateVaultSecretRequest: {
+            name: string;
+            scope: components["schemas"]["VaultSecretScope"];
+            value: string;
+        };
+        RotateVaultSecretRequest: {
+            /** Format: int64 */
+            expected_version: number;
+            value: string;
+        };
+        RevokeVaultSecretRequest: {
+            /** Format: int64 */
+            expected_version: number;
+        };
+        VaultSecretMetadata: {
+            id: string;
+            name: string;
+            scope: components["schemas"]["VaultSecretScope"];
+            /** Format: int64 */
+            version: number;
+            /** @enum {string} */
+            status: "active" | "revoked";
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: date-time */
+            revoked_at?: string | null;
+        };
+        VaultSecretMutationResponse: {
+            secret: components["schemas"]["VaultSecretMetadata"];
+            replayed: boolean;
+        };
     };
     responses: {
         /** @description Invalid request */
@@ -12482,7 +13536,7 @@ export interface components {
         MessageActor: components["schemas"]["UserId"];
         /** @description Required for outbox reconciliation, scoped creation, and outbox personal-data writes; must match the authenticated account and be paired with the service instance header. */
         OptionalMessageActor: components["schemas"]["UserId"];
-        /** @description Opt in to structured conversation message kinds. Without task_start_plan, task start plan messages are omitted from message pages for compatibility with older clients. */
+        /** @description Comma-separated opt-in list of structured conversation message kinds. Message pages omit each unsupported kind for compatibility with older clients. task_progress is an interim, source-backed update and never a final Task result. */
         ConversationMessageKinds: string;
         PageLimit: number;
         /** @description Opaque cursor from the previous page. */
@@ -12517,7 +13571,7 @@ export interface operations {
                         hub_version: string | null;
                         event_version: string | null;
                         minimum_client_version: string | null;
-                        /** @description An absent feature is unavailable or not yet declared. workspace_sync_checkpoint_recovery means POST /api/workspaces/{id}/sync-sessions/recover is assembled; clients must require this feature before treating its 404 as a recovery miss instead of an older server's route-not-found response. On an authorized owner/workspace request, a missing idempotency record is tombstoned before the recovery miss is returned, preventing a delayed create from creating a session later. conversation_auto_routing_v1 means personal and project conversation messages can be durably accepted before asynchronous relationship classification and task execution; task_api means conversation and Task endpoints are assembled and may accept durable queued work; cloud_tasks means those client endpoints and cloud execution control are assembled; task_media_generation means server-managed image, video and speech generation plus token reservation/settlement, durable idempotent provider-operation recovery, owner-authorized preview, explicit save confirmation and verified Workspace artifact publication are assembled; project_budget_execution means project conversation, cloud Task, configured project model rates, platform-model project/account budget reservation and settlement, and work-item delivery evidence validation are assembled; hub means the installation-bound realtime endpoint is assembled; personal_sync means the snapshot and change-feed services for supported personal objects and schedules are assembled. Native login clients must require ordered_client_login before sending account credentials; the older client_login feature is no longer advertised. */
+                        /** @description An absent feature is unavailable or not yet declared. workspace_sync_checkpoint_recovery means POST /api/workspaces/{id}/sync-sessions/recover is assembled; clients must require this feature before treating its 404 as a recovery miss instead of an older server's route-not-found response. On an authorized owner/workspace request, a missing idempotency record is tombstoned before the recovery miss is returned, preventing a delayed create from creating a session later. conversation_auto_routing_v1 means personal and project conversation messages can be durably accepted before asynchronous relationship classification and task execution; conversation_change_stream_v1 adds content-free personal conversation hints to the multiplexed Task event stream, with reconnect and periodic reads required for recovery; task_api means conversation and Task endpoints are assembled and may accept durable queued work; cloud_tasks means those client endpoints and cloud execution control are assembled; task_media_generation means server-managed image, video and speech generation plus token reservation/settlement, durable idempotent provider-operation recovery, owner-authorized preview, explicit save confirmation and verified Workspace artifact publication are assembled; project_budget_execution means project conversation, cloud Task, configured project model rates, platform-model project/account budget reservation and settlement, and work-item delivery evidence validation are assembled; hub means the installation-bound realtime endpoint is assembled; personal_sync means the snapshot and change-feed services for supported personal objects and schedules are assembled. Native login clients must require ordered_client_login before sending account credentials; the older client_login feature is no longer advertised. */
                         supported_features: string[];
                         /** Format: int64 */
                         default_max_request_bytes: number;
@@ -17199,6 +18253,55 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    createProjectConversationFork: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Required for outbox reconciliation, scoped conversation creation, and outbox personal-data writes; must be paired with X-Morde-Actor-ID. */
+                "X-Morde-Service-Instance-ID"?: components["parameters"]["OptionalServiceInstanceID"];
+                /** @description Required for outbox reconciliation, scoped creation, and outbox personal-data writes; must match the authenticated account and be paired with the service instance header. */
+                "X-Morde-Actor-ID"?: components["parameters"]["OptionalMessageActor"];
+            };
+            path: {
+                id: components["parameters"]["ProjectId"];
+                conversation_id: components["parameters"]["ProjectConversationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateConversationForkRequest"];
+            };
+        };
+        responses: {
+            /** @description Exact idempotent replay */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectConversationForkResponse"];
+                };
+            };
+            /** @description Project conversation fork created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectConversationForkResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
     getProjectConversation: {
         parameters: {
             query?: never;
@@ -17300,7 +18403,7 @@ export interface operations {
                 "X-Morde-Service-Instance-ID"?: components["parameters"]["OptionalServiceInstanceID"];
                 /** @description Required for outbox reconciliation, scoped creation, and outbox personal-data writes; must match the authenticated account and be paired with the service instance header. */
                 "X-Morde-Actor-ID"?: components["parameters"]["OptionalMessageActor"];
-                /** @description Opt in to structured conversation message kinds. Without task_start_plan, task start plan messages are omitted from message pages for compatibility with older clients. */
+                /** @description Comma-separated opt-in list of structured conversation message kinds. Message pages omit each unsupported kind for compatibility with older clients. task_progress is an interim, source-backed update and never a final Task result. */
                 "X-Morde-Conversation-Message-Kinds"?: components["parameters"]["ConversationMessageKinds"];
             };
             path: {
@@ -18751,6 +19854,770 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    receiveEventTriggerWebhook: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Morde-Webhook-Timestamp"?: string;
+                "X-Morde-Webhook-Delivery-ID"?: string;
+                "X-Morde-Webhook-Signature"?: string;
+                /** @description Required with X-GitHub-Event and X-Hub-Signature-256 for GitHub protocol requests. */
+                "X-GitHub-Delivery"?: string;
+                /** @description Required with X-GitHub-Delivery and X-Hub-Signature-256 for GitHub protocol requests. GitHub wake_wait currently supports repository_dispatch. */
+                "X-GitHub-Event"?: string;
+                /** @description GitHub HMAC-SHA256 signature of the exact raw request body; required with X-GitHub-Delivery and X-GitHub-Event. */
+                "X-Hub-Signature-256"?: string;
+            };
+            path: {
+                trigger_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EventTriggerWebhookBody"];
+            };
+        };
+        responses: {
+            /** @description Delivery receipt and durable queue status; processing may continue asynchronously */
+            202: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventTriggerDeliveryReceipt"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["RequestTooLarge"];
+            415: components["responses"]["Error"];
+            429: components["responses"]["Error"];
+            503: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listEventTriggers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner-scoped event trigger configurations */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventTriggerList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createEventTrigger: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateEventTriggerRequest"];
+            };
+        };
+        responses: {
+            /** @description Event trigger created with one-time secret */
+            201: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventTriggerMutationResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["RequestTooLarge"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getEventTrigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Event trigger metadata without secret material */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventTrigger"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteEventTrigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EventTriggerRevisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Trigger revoked and deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["RequestTooLarge"];
+            default: components["responses"]["Error"];
+        };
+    };
+    updateEventTrigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateEventTriggerRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated event trigger */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventTrigger"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["RequestTooLarge"];
+            default: components["responses"]["Error"];
+        };
+    };
+    applyEventTriggerAction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EventTriggerActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated metadata; secret is included only for rotate_secret */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventTrigger"] | components["schemas"]["EventTriggerMutationResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["RequestTooLarge"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listEventTriggerDeliveries: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recent delivery receipt summaries for this trigger */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventTriggerDeliveryList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    previewPersonalSkillImport: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillImportPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Bounded file metadata for user review */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillImportPreview"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["RequestTooLarge"];
+            default: components["responses"]["Error"];
+        };
+    };
+    confirmPersonalSkillImport: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillImportConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Imported skill metadata */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalSkill"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listPersonalSkills: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner-scoped skill metadata */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalSkill"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            default: components["responses"]["Error"];
+        };
+    };
+    setPersonalSkillEnabled: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PersonalSkillActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated skill metadata */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalSkill"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listPersonalSkillShares: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner-scoped skill grant metadata */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalSkillShare"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            default: components["responses"]["Error"];
+        };
+    };
+    sharePersonalSkillWithProject: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PersonalSkillShareCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Created grant metadata; no package contents are returned */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalSkillShare"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    revokePersonalSkillShare: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                share_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PersonalSkillShareRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Revoked grant metadata */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalSkillShare"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listPersonalVaultSecrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner-scoped secret metadata */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultSecretMetadata"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createPersonalVaultSecret: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateVaultSecretRequest"];
+            };
+        };
+        responses: {
+            /** @description Secret metadata without the submitted value */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultSecretMutationResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    rotatePersonalVaultSecret: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RotateVaultSecretRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated secret metadata without secret material */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultSecretMutationResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    revokePersonalVaultSecret: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevokeVaultSecretRequest"];
+            };
+        };
+        responses: {
+            /** @description Revoked secret metadata */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultSecretMutationResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listMonitors: {
+        parameters: {
+            query?: {
+                status?: "enabled" | "paused" | "satisfied" | "expired" | "stopped";
+                limit?: components["parameters"]["PageLimit"];
+                /** @description Opaque cursor from the previous page. */
+                cursor?: components["parameters"]["PageCursor"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner-scoped monitor page with bounded latest evidence */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MonitorPage"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createMonitor: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateMonitorRequest"];
+            };
+        };
+        responses: {
+            /** @description Exact idempotent replay */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Monitor"];
+                };
+            };
+            /** @description Monitor created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Monitor"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["RequestTooLarge"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getMonitor: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Monitor configuration and latest bounded observation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Monitor"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    controlMonitor: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MonitorControlRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated monitor state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Monitor"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getMonitorObservations: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recent bounded observations without raw page, file, or process output */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MonitorObservationList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
     listConversations: {
         parameters: {
             query?: {
@@ -18820,6 +20687,54 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    createConversationFork: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Required for outbox reconciliation, scoped conversation creation, and outbox personal-data writes; must be paired with X-Morde-Actor-ID. */
+                "X-Morde-Service-Instance-ID"?: components["parameters"]["OptionalServiceInstanceID"];
+                /** @description Required for outbox reconciliation, scoped creation, and outbox personal-data writes; must match the authenticated account and be paired with the service instance header. */
+                "X-Morde-Actor-ID"?: components["parameters"]["OptionalMessageActor"];
+            };
+            path: {
+                id: components["schemas"]["ConversationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateConversationForkRequest"];
+            };
+        };
+        responses: {
+            /** @description Exact idempotent replay */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConversationForkResponse"];
+                };
+            };
+            /** @description Personal conversation fork created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConversationForkResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
     getConversation: {
         parameters: {
             query?: never;
@@ -18875,6 +20790,68 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    recordConversationResultReadReceipt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    conversation_id: components["schemas"]["ConversationId"];
+                    task_id: string;
+                    task_revision: number;
+                    message_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The exact published result read was recorded or this Task revision was already recorded */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    confirmConversationResult: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    conversation_id: components["schemas"]["ConversationId"];
+                    task_id: string;
+                    task_revision: number;
+                    message_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The exact published result confirmation was recorded or this Task revision was already confirmed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
     recordConversationDeliveryReceipt: {
         parameters: {
             query?: never;
@@ -18921,7 +20898,7 @@ export interface operations {
                 "X-Morde-Service-Instance-ID"?: components["parameters"]["OptionalServiceInstanceID"];
                 /** @description Required for outbox reconciliation, scoped creation, and outbox personal-data writes; must match the authenticated account and be paired with the service instance header. */
                 "X-Morde-Actor-ID"?: components["parameters"]["OptionalMessageActor"];
-                /** @description Opt in to structured conversation message kinds. Without task_start_plan, task start plan messages are omitted from message pages for compatibility with older clients. */
+                /** @description Comma-separated opt-in list of structured conversation message kinds. Message pages omit each unsupported kind for compatibility with older clients. task_progress is an interim, source-backed update and never a final Task result. */
                 "X-Morde-Conversation-Message-Kinds"?: components["parameters"]["ConversationMessageKinds"];
             };
             path: {
@@ -19381,6 +21358,40 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createTaskExperienceSkillCandidate: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskExperienceSkillCandidateRequest"];
+            };
+        };
+        responses: {
+            /** @description The owner-scoped, inactive personal Skill candidate. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskExperienceSkillCandidateResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             default: components["responses"]["Error"];
         };
     };
@@ -20362,6 +22373,43 @@ export interface operations {
                 };
             };
             /** @description No newer events for an already terminal task */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    streamTaskEventsMultiplex: {
+        parameters: {
+            query?: {
+                /** @description Comma-separated, unique Task IDs (maximum eight); may be empty when conversation_id is supplied. */
+                ids?: string;
+                /** @description JSON object mapping each Task ID to its nonnegative event sequence. */
+                after?: string;
+                /** @description An authorized personal conversation whose changes should trigger a content-free hint. */
+                conversation_id?: components["schemas"]["ConversationId"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-sent Task events and optional conversation change hints */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            /** @description All listed Tasks are terminal and their event cursors are current */
             204: {
                 headers: {
                     [name: string]: unknown;

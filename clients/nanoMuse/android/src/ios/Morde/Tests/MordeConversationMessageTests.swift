@@ -2,6 +2,42 @@ import XCTest
 @testable import MordeTaskPolicies
 
 final class MordeConversationMessageTests: XCTestCase {
+    func testPrivacyBlockedTaskKeepsItsFenceAndHidesOnlyLinkedAssistantContent() {
+        var fence = MordeTaskPrivacyFence()
+        XCTAssertFalse(fence.observe(taskID: "q1234567", reason: nil, scope: "account-a"))
+        XCTAssertTrue(fence.observe(taskID: "q1234567", reason: "privacy_context_blocked", scope: "account-a"))
+        XCTAssertFalse(fence.observe(taskID: "q1234567", reason: nil, scope: "account-a"))
+        XCTAssertTrue(fence.contains(taskID: "q1234567", scope: "account-a"))
+        XCTAssertFalse(fence.contains(taskID: "q1234567", scope: "account-b"))
+
+        let user = MordeClientMessage(id: "m1234567", conversation_id: "c1234567", task_id: "q1234567",
+                                      role: "user", content: "original user message")
+        let direct = MordeClientMessage(id: "m2345678", conversation_id: "c1234567", task_id: "q1234567",
+                                        role: "assistant", content: "private synthetic", status: "interrupted")
+        let related = MordeClientMessage(id: "m3456789", conversation_id: "c1234567", role: "assistant",
+                                         content: "private formal reply", related_task_id: "q1234567")
+        let source = MordeClientMessageSource(user_message_id: "m1234567", task_id: "q1234567",
+                                              task_revision: 0, event_sequence: 1, content: "private source")
+        let combined = MordeClientMessage(id: "m4567890", conversation_id: "c1234567", role: "assistant",
+                                          content: "combined private reply", sources: [source])
+        let other = MordeClientMessage(id: "m5678901", conversation_id: "c1234567", task_id: "q7654321",
+                                       role: "assistant", content: "unrelated")
+        let visible = MordeTaskPrivacyFence.visibleMessages([user, direct, related, combined, other],
+                                                            blockedTaskIDs: ["q1234567"])
+        XCTAssertEqual(visible.map(\.id), [user.id, direct.id, related.id, combined.id, other.id])
+        for item in visible[1...3] {
+            XCTAssertFalse(item.content.contains("private"))
+            XCTAssertNil(item.sources)
+            XCTAssertNil(item.output_status)
+            XCTAssertNil(item.status)
+        }
+        XCTAssertEqual(visible.first?.content, user.content)
+        XCTAssertEqual(visible.last?.content, other.content)
+        XCTAssertFalse(fence.observe(taskID: "q1234567", reason: "privacy_context_blocked", scope: "account-a"))
+        XCTAssertTrue(fence.observe(taskID: "q7654321", reason: "privacy_context_blocked", scope: "account-b"))
+        XCTAssertFalse(fence.contains(taskID: "q1234567", scope: "account-b"))
+    }
+
     func testFinalDeliveryReceiptNeedsAppliedForegroundCandidateAndExactRevision() {
         let id = "m1234567", conversation = "c1234567", task = "q1234567"
         let snapshot = MordeClientMessage(id: id, conversation_id: conversation, task_id: task, role: "assistant",
@@ -35,6 +71,9 @@ final class MordeConversationMessageTests: XCTestCase {
             content: "Reviewed reply", delivery_status: "applied", output_status: "completed", output_task_revision: 2)
         let outcome = MordeTaskOutcomeProjection(version: 1, state: "published", task_revision: 2,
             kind: "final", message_id: messageID)
+        let related = MordeClientMessage(id: messageID, conversation_id: conversation, role: "assistant",
+            content: "Reviewed reply", delivery_status: "applied", related_task_id: task,
+            output_status: "completed", output_task_revision: 2)
         func receipt(_ candidate: MordeClientMessage, _ formalOutcome: MordeTaskOutcomeProjection?) -> MordeConversationFinalReceipt? {
             MordeConversationFinalReceipt.candidate(message: candidate, confirmed: nil, conversationID: conversation,
                 taskID: task, currentRevision: 2, desiredRevision: 2, pending: false, published: true,
@@ -42,6 +81,13 @@ final class MordeConversationMessageTests: XCTestCase {
         }
 
         XCTAssertEqual(receipt(message, outcome)?.messageID, messageID)
+        XCTAssertEqual(receipt(related, outcome)?.messageID, messageID,
+                       "A server-published related Task may identify a formal assistant outcome without its own task_id or sources.")
+        XCTAssertNil(receipt(related, nil), "A related Task alone cannot create a final display receipt.")
+        let ambiguousRelated = MordeClientMessage(id: messageID, conversation_id: conversation, role: "assistant",
+            content: "Reviewed reply", delivery_status: "applied", related_task_id: "q7654321",
+            output_status: "completed", output_task_revision: 2)
+        XCTAssertNil(receipt(ambiguousRelated, outcome), "A related Task must match the current published outcome.")
         XCTAssertNil(receipt(message, MordeTaskOutcomeProjection(version: 1, state: "published", task_revision: 2,
             kind: "final", message_id: "m7654321")))
         XCTAssertNil(receipt(message, MordeTaskOutcomeProjection(version: 1, state: "published", task_revision: 1,
@@ -49,6 +95,22 @@ final class MordeConversationMessageTests: XCTestCase {
         XCTAssertNil(receipt(message, MordeTaskOutcomeProjection(version: 1, state: "published", task_revision: 2,
             kind: "unknown", message_id: messageID)))
         XCTAssertNotNil(receipt(message, nil), "Older Task responses keep their existing exact-revision fallback")
+    }
+
+    func testTaskOutcomeConfirmationDecodesSeparatelyFromDeliveryAndRead() throws {
+        let pendingJSON = #"{"version":1,"state":"published","task_revision":2,"kind":"final","message_id":"m1234567","confirmation":{"state":"pending","confirmed_at":null}}"#
+        let confirmedJSON = #"{"version":1,"state":"published","task_revision":2,"kind":"final","message_id":"m1234567","confirmation":{"state":"confirmed","confirmed_at":"2026-12-08T12:00:00Z"}}"#
+        let legacyJSON = #"{"version":1,"state":"published","task_revision":2,"kind":"final","message_id":"m1234567"}"#
+
+        let pending = try JSONDecoder().decode(MordeTaskOutcomeProjection.self, from: Data(pendingJSON.utf8))
+        let confirmed = try JSONDecoder().decode(MordeTaskOutcomeProjection.self, from: Data(confirmedJSON.utf8))
+        let legacy = try JSONDecoder().decode(MordeTaskOutcomeProjection.self, from: Data(legacyJSON.utf8))
+
+        XCTAssertEqual(pending.confirmation?.state, "pending")
+        XCTAssertNil(pending.confirmation?.confirmed_at)
+        XCTAssertEqual(confirmed.confirmation?.state, "confirmed")
+        XCTAssertEqual(confirmed.confirmation?.confirmed_at, "2026-12-08T12:00:00Z")
+        XCTAssertNil(legacy.confirmation, "Older servers keep their prior outcome contract")
     }
 
     func testColdReconnectCanReportPersistedFinalWithoutActiveTaskSnapshot() throws {
@@ -194,6 +256,47 @@ final class MordeConversationMessageTests: XCTestCase {
                 ]), Set(["m7654321"]))
     }
 
+    func testTaskProgressDecodesAsInterimUpdateWithoutFinalReceipts() throws {
+        let progressJSON = #"{"id":"m1234567","conversation_id":"c1234567","sequence":8,"task_id":"q1234567","actor_id":"u1234567","role":"assistant","content":"我先把几条新闻来源核对一下。","message_kind":"task_progress","delivery_status":"applied","output_status":"completed","output_task_revision":2,"output_result_event_sequence":17,"sources":[{"user_message_id":"m1234566","task_id":"q1234567","task_revision":2,"event_sequence":17,"content":"临时检索片段"}]}"#
+        let projectJSON = #"{"id":"m1234568","conversation_id":"c1234567","sequence":9,"task_id":"q1234567","actor_id":"u1234567","role":"assistant","content":"我已经找到候选来源，继续核对。","message_kind":"task_progress","delivery_status":"applied","output_status":"completed","output_task_revision":2,"output_result_event_sequence":18,"sources":[{"user_message_id":"m1234566","task_id":"q1234567","task_revision":2,"event_sequence":18,"content":"临时核对片段"}],"created_at":"2026-12-07T10:00:00Z","owner_id":"u1234567"}"#
+        let progress = try JSONDecoder().decode(MordeClientMessage.self, from: Data(progressJSON.utf8))
+        let project = try JSONDecoder().decode(MordeProjectConversationMessage.self, from: Data(projectJSON.utf8))
+        let projected = project.clientMessage
+        let userMessage = MordeClientMessage(id: "m1234566", role: "user", content: "帮我看看新闻")
+
+        for message in [progress, projected] {
+            XCTAssertTrue(message.isTaskProgress)
+            XCTAssertTrue(message.isTaskInterimUpdate)
+            XCTAssertFalse(message.isTerminalAssistantAnswer)
+            XCTAssertFalse(MordeTaskSnapshotMessageMerge.shouldIncludeSnapshot(
+                resultMessagePending: false, resultMessagePublished: false,
+                status: message.displayStatus, messageKind: message.message_kind))
+            XCTAssertTrue(MordeTaskSnapshotMessageMerge.shouldShowTaskResult(
+                resultMessagePending: false, resultMessagePublished: true, messageKind: message.message_kind))
+            XCTAssertTrue(MordeConversationMessageSourcePresentation.lines(for: message,
+                userMessages: [userMessage]).isEmpty, "Progress updates do not display source receipts")
+            XCTAssertNil(MordeConversationFinalReceipt.candidate(
+                message: message, confirmed: nil, conversationID: "c1234567", taskID: "q1234567",
+                currentRevision: 2, desiredRevision: 2, pending: false, published: true, terminal: true))
+            XCTAssertTrue(MordeConversationFinalReceipt.reconnectCandidates(message: message,
+                conversationID: "c1234567", actorID: "u1234567", knownTaskIDs: []).isEmpty)
+        }
+
+        XCTAssertEqual(projected.message_kind, "task_progress")
+        XCTAssertEqual(projected.content, "我已经找到候选来源，继续核对。")
+        XCTAssertFalse(MordeTaskSnapshotMessageMerge.sourceCoversSnapshot(
+            progress.sources![0], snapshot: progress, taskID: "q1234567"))
+        XCTAssertFalse(MordeTaskSnapshotMessageMerge.shouldDiscardPublishedSynthetic(progress,
+            taskID: "q1234567", currentRevision: 2, published: true))
+        XCTAssertEqual(MordeTaskSnapshotMessageMerge.deduplicatingPublished([progress]).map(\.id), [progress.id])
+        XCTAssertEqual(MordeTaskSnapshotMessageMerge.merge([], snapshot: progress,
+            taskID: "q1234567", conversationID: "c1234567"), [])
+        let final = MordeClientMessage(id: "m1234569", conversation_id: "c1234567", task_id: "q1234567",
+            role: "assistant", content: "最终结果", status: "completed")
+        XCTAssertEqual(MordeTaskSnapshotMessageMerge.merge([progress], snapshot: final,
+            taskID: "q1234567", conversationID: "c1234567").map(\.id), [progress.id, final.id])
+    }
+
     func testMessageReceiptMustMatchOriginalIdentityAndContent() {
         let receipt = MordeClientMessage(id: "m1234567", conversation_id: "c1234567", role: "user",
             content: "继续处理", client_message_id: "client-message-1")
@@ -322,6 +425,17 @@ final class MordeConversationMessageTests: XCTestCase {
         XCTAssertEqual(MordeRoutingPresentation.duplicateMessageLocalizationKey(
             originalMessageID: message.duplicate_of_message_id!, taskID: message.related_task_id),
             "Repeated request · related task q1234567")
+    }
+
+    func testClientMessageDecodesPublishedAssistantOutcomeAssociationWithoutOwnTask() throws {
+        let data = Data(#"{"id":"m1234567","conversation_id":"c1234567","sequence":4,"role":"assistant","content":"结果已发布","delivery_status":"applied","created_at":"2026-11-13T12:00:01Z","related_task_id":"q1234567"}"#.utf8)
+
+        let message = try JSONDecoder().decode(MordeClientMessage.self, from: data)
+
+        XCTAssertEqual(message.role, "assistant")
+        XCTAssertNil(message.task_id)
+        XCTAssertEqual(message.related_task_id, "q1234567")
+        XCTAssertEqual(message.delivery_status, "applied")
     }
 
     func testRoutineRoutingStatusesStayHiddenButAdjustmentRemainsVisible() {

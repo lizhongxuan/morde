@@ -68,6 +68,7 @@ test('account ready advertises a separate Task protocol revision', async t => {
 })
 
 test('account runtime accepts the server-validated web research profile and ordinary starts without one', async t => {
+  const profileAccount = { ...account, max_concurrent_tasks: 3 }
   const profile = taskStart('task_profile', 1)
   profile.agent_tool_profile = 'web_research'
   profile.tools = [
@@ -84,33 +85,54 @@ test('account runtime accepts the server-validated web research profile and ordi
       parameters: { type: 'object', properties: {}, additionalProperties: false },
     },
   ]
-  const ordinary = taskStart('task_ordinary', 2)
+  const ordinary = taskStart('task_ordinary', 3)
   assert.equal(Object.hasOwn(ordinary, 'agent_tool_profile'), false)
+
+  const parallel = taskStart('task_parallel', 2)
+  parallel.agent_tool_profile = 'web_research_parallel'
+  parallel.tools = [...profile.tools,
+    { name: 'dsh_delegate', description: 'Delegate a bounded source check.', parameters: {
+      type: 'object', properties: {
+        title: { type: 'string' }, objective: { type: 'string' }, run_in_background: { type: 'boolean' },
+        tool_names: { type: 'array', items: { type: 'string', enum: ['morde_web_search', 'morde_web_read'] }, uniqueItems: true },
+      }, required: ['title', 'objective', 'tool_names'], additionalProperties: false,
+    } },
+    { name: 'dsh_job_list', description: 'List jobs.', parameters: { type: 'object', properties: {}, required: [], additionalProperties: false } },
+    { name: 'dsh_job_get', description: 'Get one job.', parameters: { type: 'object', properties: { job_id: { type: 'string', minLength: 1, maxLength: 128 } }, required: ['job_id'], additionalProperties: false } },
+    { name: 'dsh_job_output', description: 'Read job output.', parameters: { type: 'object', properties: {
+      job_id: { type: 'string', minLength: 1, maxLength: 128 }, after_seq: { type: 'integer', minimum: -1 }, after_offset: { type: 'integer', minimum: 0 },
+    }, required: ['job_id', 'after_seq'], additionalProperties: false } },
+    { name: 'dsh_job_cancel', description: 'Cancel one job.', parameters: { type: 'object', properties: { job_id: { type: 'string', minLength: 1, maxLength: 128 } }, required: ['job_id'], additionalProperties: false } },
+    { name: 'dsh_job_message', description: 'Message one job.', parameters: { type: 'object', properties: {
+      job_id: { type: 'string', minLength: 1, maxLength: 128 }, message: { type: 'string', minLength: 1, maxLength: 32 * 1024 },
+    }, required: ['job_id', 'message'], additionalProperties: false } },
+  ]
 
   const started = new Set()
   const protocolErrors = []
   const { child, frames } = launchAccount((frame, proc) => {
     if (frame.type === 'runtime_ready') {
       send(proc, profile)
+      send(proc, parallel)
       send(proc, ordinary)
     }
     if (frame.type === 'task_process_ready') send(proc, taskProcessAdmission(frame))
     if (frame.type === 'protocol_error') {
       protocolErrors.push(frame.code)
-      send(proc, { ...account, type: 'runtime_shutdown' })
+      send(proc, { ...profileAccount, type: 'runtime_shutdown' })
     }
     if (frame.type === 'task_started') {
       started.add(frame.task_id)
-      if (started.size === 2) send(proc, { ...account, type: 'runtime_shutdown' })
+      if (started.size === 3) send(proc, { ...profileAccount, type: 'runtime_shutdown' })
     }
     if (frame.type === 'runtime_stopped') proc.stdin.end()
   })
   t.after(() => child.kill())
   const closed = once(child, 'close')
-  send(child, account)
+  send(child, profileAccount)
   const [code] = await closed
   assert.equal(code, 0, `frames: ${frames.map(frame => frame.type).join(', ')}`)
-  assert.deepEqual(started, new Set(['task_profile', 'task_ordinary']))
+  assert.deepEqual(started, new Set(['task_profile', 'task_parallel', 'task_ordinary']))
   assert.deepEqual(protocolErrors, [])
 })
 

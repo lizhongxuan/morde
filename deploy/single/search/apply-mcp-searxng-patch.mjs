@@ -6,6 +6,19 @@ export const PATCH_MARKER = "MORDE_PAGE_DATE_METADATA_PATCH_V1";
 export const GITHUB_CODE_VIEW_MARKER = "MORDE_GITHUB_CODE_VIEW_V1";
 const GITHUB_IMPORT = 'import { extractGitHubCodeView } from "../../../patches/github-code-view.mjs";';
 export const GITHUB_API_FALLBACK_MARKER = "MORDE_GITHUB_API_FALLBACK_V1";
+export const URL_READ_SKIP_HEAD_MARKER = "MORDE_URL_READ_SKIP_HEAD_V1";
+export const URL_READ_CONTENT_FAILURE_MARKER = "MORDE_URL_READ_CONTENT_FAILURE_V1";
+const UPSTREAM_MESSAGE_RESULT = [
+  '    if (converted.kind === "message")',
+  '        return converted.text;',
+].join("\n");
+const PATCHED_MESSAGE_RESULT = [
+  `    if (converted.kind === "message") { // ${URL_READ_CONTENT_FAILURE_MARKER}`,
+  '        throw createContentError("Website content is not readable text.", attempt.url);',
+  "    }",
+].join("\n");
+const UPSTREAM_EMPTY_WARNING = "return createEmptyContentWarning(attempt.url);";
+const PATCHED_EMPTY_ERROR = 'throw createContentError("Website returned no readable text after conversion.", attempt.url);';
 const GITHUB_API_IMPORT = 'import { extractGitHubAPIFile, githubFileAPIURL } from "../../../patches/github-code-view.mjs";';
 const UPSTREAM_URL_READ = [
   '    return await convertUrlAttempt(mcpServer, parsedUrl, timeoutMs, paginationOptions, signal, {',
@@ -14,10 +27,10 @@ const UPSTREAM_URL_READ = [
   '    });',
 ].join("\n");
 const GITHUB_API_URL_READ = [
-  `    try { // ${GITHUB_API_FALLBACK_MARKER}`,
+  `    try { // ${GITHUB_API_FALLBACK_MARKER} ${URL_READ_SKIP_HEAD_MARKER}`,
   '        return await convertUrlAttempt(mcpServer, parsedUrl, timeoutMs, paginationOptions, signal, {',
   '            cacheKey: url, shouldCacheResult: browserSolverConfigs.length === 0,',
-  '            skipHead: browserSolverConfigs.length > 0, maxContentLengthBytes,',
+  '            skipHead: true, maxContentLengthBytes,',
   '        });',
   '    } catch (error) {',
   '        const apiURL = githubFileAPIURL(parsedUrl.href);',
@@ -25,7 +38,7 @@ const GITHUB_API_URL_READ = [
   '        try {',
   '            const api = new URL(apiURL);',
   '            const json = await convertUrlAttempt(mcpServer, api, timeoutMs, {}, signal, {',
-  '                cacheKey: apiURL, shouldCacheResult: false, skipHead: false, maxContentLengthBytes,',
+  '                cacheKey: apiURL, shouldCacheResult: false, skipHead: true, maxContentLengthBytes,',
   '            });',
   '            const file = extractGitHubAPIFile(json, parsedUrl.href);',
   '            if (!file) throw error;',
@@ -36,6 +49,11 @@ const GITHUB_API_URL_READ = [
   '        }',
   '    }',
 ].join("\n");
+const LEGACY_GITHUB_API_URL_READ = GITHUB_API_URL_READ
+  .replace(` ${URL_READ_SKIP_HEAD_MARKER}`, "")
+  .replace('skipHead: true, maxContentLengthBytes,', 'skipHead: browserSolverConfigs.length > 0, maxContentLengthBytes,')
+  .replace('cacheKey: apiURL, shouldCacheResult: false, skipHead: true, maxContentLengthBytes,',
+    'cacheKey: apiURL, shouldCacheResult: false, skipHead: false, maxContentLengthBytes,');
 export const ARTICLE_CONTENT_MARKER = "MORDE_ARTICLE_CONTENT_V1";
 const ARTICLE_HELPER_MARKER = "MORDE_DATED_NEWS_CONTENT_V1";
 const ARTICLE_IMPORT = 'import { extractArticleHTML } from "../../../patches/article-content.mjs";';
@@ -116,6 +134,10 @@ export function patchUrlReader(source) {
     source = source
       .replace(GITHUB_IMPORT, `${GITHUB_API_IMPORT} // ${GITHUB_API_FALLBACK_MARKER}\n${GITHUB_IMPORT}`)
       .replace(UPSTREAM_URL_READ, GITHUB_API_URL_READ);
+  } else if (source.includes(LEGACY_GITHUB_API_URL_READ)) {
+    // Older patches made a HEAD request before each bounded GET. Upgrade them
+    // in place; the GET stream remains capped by maxContentLengthBytes.
+    source = source.replace(LEGACY_GITHUB_API_URL_READ, GITHUB_API_URL_READ);
   } else if (!source.includes(GITHUB_API_IMPORT) || !source.includes(GITHUB_API_URL_READ)) {
     throw new Error("The existing GitHub API fallback is incomplete; refusing to continue.");
   }
@@ -134,6 +156,16 @@ export function patchUrlReader(source) {
       .replace(UPSTREAM_DECODE, PATCHED_DECODE);
   } else if (!source.includes(ENCODING_IMPORT) || !source.includes(PATCHED_DECODE)) {
     throw new Error("The Morde encoding patch is incomplete; refusing to continue.");
+  }
+  if (!source.includes(URL_READ_CONTENT_FAILURE_MARKER)) {
+    if (!source.includes(UPSTREAM_MESSAGE_RESULT) || !source.includes(UPSTREAM_EMPTY_WARNING)) {
+      throw new Error("The Morde unreadable-page patch cannot find the expected URL reader behavior.");
+    }
+    source = source
+      .replace(UPSTREAM_MESSAGE_RESULT, PATCHED_MESSAGE_RESULT)
+      .replace(UPSTREAM_EMPTY_WARNING, PATCHED_EMPTY_ERROR);
+  } else if (!source.includes(PATCHED_MESSAGE_RESULT) || !source.includes(PATCHED_EMPTY_ERROR)) {
+    throw new Error("The Morde unreadable-page patch is incomplete; refusing to continue.");
   }
   return source;
 }

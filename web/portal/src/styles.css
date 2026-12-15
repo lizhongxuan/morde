@@ -1090,6 +1090,7 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .chat-message-expand-chevron { width: 7px; height: 7px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: translateY(-2px) rotate(45deg); transition: transform .15s ease; }
 .chat-message-expand-chevron.is-expanded { transform: translateY(2px) rotate(225deg); }
 .assistant-page .chat-message-assistant { border-radius: 17px 17px 17px 5px; background: #f1f2f4; }
+.assistant-page .chat-message-kind-label { display: inline-flex; align-items: center; margin: 0 0 5px; padding: 2px 7px; border-radius: 999px; color: #536780; background: #e9f1fb; font-size: 10px; font-weight: 650; line-height: 1.4; }
 .chat-thinking-row { align-items: center; }
 .thinking-bubble { padding: 10px 16px; display: inline-flex; align-items: center; border: 1px solid var(--line, #dbeafe); border-radius: 22px; background: #fff; }
 .thinking-dots { display: inline-flex; align-items: center; gap: 5px; }

@@ -142,3 +142,23 @@ func TestSourceEventNotificationUsesFixedSummaryAndNoTaskIdentity(t *testing.T) 
 		t.Fatal("source notification with user content was accepted")
 	}
 }
+
+func TestMonitorSourceNotificationUsesOwnerScopedFixedSummary(t *testing.T) {
+	created := time.Date(2026, 12, 8, 2, 3, 4, 0, time.UTC)
+	value, err := NewSourceEventNotification(SourceEvent{
+		ID: 9, RecipientID: "u1234567", SourceKind: SourceMonitor, SourceID: "n1234567",
+		SourceVersion: 4, Kind: KindMonitorSatisfied, CreatedAt: created,
+	}, "n7654321")
+	if err != nil || value.OwnerID != "u1234567" || value.SourceID != "n1234567" ||
+		value.Summary != "条件监控已满足" || value.TaskID != "" || value.EventSequence != 0 || value.Actionable {
+		t.Fatalf("monitor notification = %#v, %v", value, err)
+	}
+	if err := Validate(value); err != nil {
+		t.Fatal(err)
+	}
+	invalid := SourceEvent{ID: 10, RecipientID: "u1234567", SourceKind: SourceMonitor, SourceID: "n1234567",
+		SourceVersion: 5, Kind: KindGoalCompleted, CreatedAt: created}
+	if err := ValidateSourceEvent(invalid); err == nil {
+		t.Fatal("monitor source accepted a non-monitor event kind")
+	}
+}

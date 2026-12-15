@@ -583,6 +583,9 @@ WHERE project_id=$1 AND user_id=$2 AND version=$4`, projectID, userID, string(ro
 			return domain.NewError(domain.CodeConflict, "project member version changed")
 		}
 		if member.Role == project.RoleMember && role != project.RoleMember {
+			if err := recordProjectTurnPrivacyRevocationInTx(ctx, tx, projectID, userID); err != nil {
+				return err
+			}
 			if err := invalidateProjectConversationSummariesInTx(ctx, tx, projectID, userID); err != nil {
 				return err
 			}
@@ -648,6 +651,9 @@ func (s *Store) RemoveProjectMember(ctx context.Context, actorID, projectID, use
 		}
 		if tag.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "project membership changed")
+		}
+		if err := recordProjectTurnPrivacyRevocationInTx(ctx, tx, projectID, userID); err != nil {
+			return err
 		}
 		if err := invalidateProjectConversationSummariesInTx(ctx, tx, projectID, userID); err != nil {
 			return err
@@ -733,6 +739,9 @@ func (s *Store) TransferProjectOwner(ctx context.Context, actorID, projectID, us
 		if _, err := tx.Exec(ctx, `UPDATE project_members SET role='member',version=version+1,updated_at=clock_timestamp()
 WHERE project_id=$1 AND user_id=$2 AND role='owner' AND version=$3`, projectID, actorID, oldOwner.Version); err != nil {
 			return fmt.Errorf("demote former project owner: %w", err)
+		}
+		if err := recordProjectTurnPrivacyRevocationInTx(ctx, tx, projectID, actorID); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE project_members SET role='owner',version=version+1,updated_at=clock_timestamp()
 WHERE project_id=$1 AND user_id=$2 AND role='member' AND version=$3`, projectID, userID, target.Version); err != nil {

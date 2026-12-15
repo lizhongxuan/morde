@@ -63,6 +63,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
     static let taskActivityRestrictedContentFixtureLaunchArgument = "-morde.localTaskActivityRestrictedContentFixture"
     static let taskActivityAccountFixtureLaunchArgument = "-morde.localTaskActivityAccountIsolationFixture"
     static let taskK2FixtureLaunchArgument = "-morde.localTaskK2Fixture"
+    static let taskPublishedResultLinkFixtureLaunchArgument = "-morde.localTaskPublishedResultLinkFixture"
     static let taskExternalWaitFixtureLaunchArgument = "-morde.localTaskExternalWaitFixture"
     static let approvalPollingFixtureLaunchArgument = "-morde.localApprovalPollingFixture"
     static let taskPagesStepCountsFixtureLaunchArgument = "-morde.localTaskPagesStepCountsFixture"
@@ -1778,6 +1779,14 @@ private final class MordeAuthURLProtocol: URLProtocol {
         second["validation"] = ["state": "PASS"]
         second["steps"] = []
         second["artifacts"] = []
+        if ProcessInfo.processInfo.arguments.contains(Self.taskPublishedResultLinkFixtureLaunchArgument) {
+            second["status"] = "completed"
+            second["result"] = "The published result for Task B."
+            second["result_message_pending"] = false
+            second["result_message_published"] = true
+            second["outcome"] = ["version": 1, "state": "published", "task_revision": 1,
+                                 "kind": "final", "message_id": "m0000202"]
+        }
         if ProcessInfo.processInfo.arguments.contains(Self.taskExternalWaitFixtureLaunchArgument) {
             second["status"] = "queued"
             second["waiting_reason"] = "external_conditions"
@@ -1796,15 +1805,26 @@ private final class MordeAuthURLProtocol: URLProtocol {
     }
 
     private static func taskPagesK2Messages() -> [[String: Any]] {
-        [
-            ["id": "m0000201", "conversation_id": "c1234567", "task_id": NSNull(),
-             "role": "user", "content": "Research the two local sources.", "status": "completed",
-             "created_at": "2026-11-04T00:00:00Z"],
+        var reply: [String: Any] =
             ["id": "m0000202", "conversation_id": "c1234567", "task_id": "q0000201",
              "role": "assistant", "content": "Coordinator reply using the research result.", "status": "completed",
              "sources": [["user_message_id": "m0000201", "task_id": "q0000202", "task_revision": 1,
                           "event_sequence": 7, "content": "Raw child task result from local research." ]],
-             "created_at": "2026-11-04T00:00:02Z"],
+             "created_at": "2026-11-04T00:00:02Z"]
+        if ProcessInfo.processInfo.arguments.contains(Self.taskPublishedResultLinkFixtureLaunchArgument) {
+            reply["task_id"] = NSNull()
+            reply["related_task_id"] = "q0000202"
+            reply["sources"] = NSNull()
+            reply["status"] = NSNull()
+            reply["delivery_status"] = "applied"
+            reply["output_status"] = "completed"
+            reply["output_task_revision"] = 1
+        }
+        return [
+            ["id": "m0000201", "conversation_id": "c1234567", "task_id": NSNull(),
+             "role": "user", "content": "Research the two local sources.", "status": "completed",
+             "created_at": "2026-11-04T00:00:00Z"],
+            reply,
         ]
     }
 
@@ -5998,6 +6018,7 @@ struct MordeTask: Decodable, Identifiable {
     let plan_event_sequence: Int64?
     let current_revision: Int64?; let desired_revision: Int64?; let current_revision_started: Bool?
     let result: String?; let result_message_pending: Bool?; let result_message_published: Bool?
+    let conversation_delivery_blocked_reason: String?
     let outcome: MordeTaskOutcomeProjection?
     let current_step: String?; let waiting_reason: String?; let stop_request: StopRequest?
     let external_wait: ExternalWait?
@@ -6011,6 +6032,10 @@ struct MordeTask: Decodable, Identifiable {
     let requirement_rebase_review: RequirementRebaseReview?
     let steps: [Step]?; let agents: [MordeTaskAgentExecution]?; let artifacts: [Artifact]?; let updated_at: String
     let assistant_message: MordeClientMessage?
+
+    var isConversationDeliveryBlocked: Bool {
+        MordeTaskPrivacyFence.isBlocked(conversation_delivery_blocked_reason)
+    }
 
     func actionablePersonalClarification(actorID: String?, conversationID: String?) -> Clarification? {
         guard let actorID, let conversationID, initiator_id == actorID, conversation_id == conversationID,
@@ -6052,12 +6077,20 @@ struct MordeTask: Decodable, Identifiable {
     }
 
     var statusLabel: String {
+        if isConversationDeliveryBlocked { return AppLocalized("Task result delivery interrupted") }
         if let currentExternalWait {
             return MordeTaskExternalWaitPresentation.statusLabel(for: currentExternalWait)
         }
         if isWaitingForRevisionStart { return AppLocalized("Waiting to start") }
+        let safeAttentionReason: String? = {
+            guard let attention, attention.kind == "needs_user_action", attention.action == nil,
+                  let event_sequence, attention.event_sequence == event_sequence,
+                  let current_revision, let desired_revision, current_revision == desired_revision else { return nil }
+            return attention.reason
+        }()
         let key = MordeTaskStatusPresentation.localizationKey(
-            status: status, waitingReason: waiting_reason, stopRequestStatus: stop_request?.status)
+            status: status, waitingReason: waiting_reason, stopRequestStatus: stop_request?.status,
+            attentionReason: safeAttentionReason)
         return NSLocalizedString(key, comment: "Task status shown in the conversation")
     }
 }
@@ -7002,7 +7035,7 @@ struct MordeScheduleDTO: Codable, Equatable, Identifiable, Sendable {
     var id: String
     var version: Int64
     var status: String
-    var host_id: String
+    var host_id: String?
     var model_id: String
     var objective: String
     var timing: MordeScheduleTimingDTO
@@ -7010,6 +7043,7 @@ struct MordeScheduleDTO: Codable, Equatable, Identifiable, Sendable {
     var misfire_policy: String
     var notification_events: [String]
     var observation: MordeScheduleObservationDTO? = nil
+    var followup: MordeScheduleFollowup? = nil
     var next_run_at: String? = nil
     var last_run: MordeScheduleRunDTO? = nil
     var current_run: MordeScheduleRunDTO? = nil
@@ -7027,8 +7061,314 @@ struct MordeScheduleRunListPage: Codable, Equatable, Sendable {
     var next_cursor: String
 }
 
+struct MordeScheduleFollowupSpec: Codable, Equatable, Sendable {
+    var conversation_id: String
+    var task_id: String
+    var task_revision: Int64
+    var wait_sequence: Int64
+    var event_type: String
+}
+
+struct MordeScheduleFollowupReceipt: Codable, Equatable, Sendable {
+    var id: String
+    var occurrence_key: String
+    var status: String
+    var attempt: Int
+    var failure_code: String
+    var next_attempt_at: String?
+    var created_at: String
+    var updated_at: String
+    var dispatched_at: String?
+}
+
+struct MordeScheduleFollowup: Codable, Equatable, Sendable {
+    var conversation_id: String
+    var task_id: String
+    var task_revision: Int64
+    var wait_sequence: Int64
+    var event_type: String
+    var enabled: Bool
+    var last_receipt: MordeScheduleFollowupReceipt?
+}
+
+private struct MordeEventTrigger: Decodable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let target_conversation_id: String
+    let protocol_binding: String?
+    let event_types: [String]
+    let action: String
+    let action_event_type: String?
+    let instruction: String
+    let allowed_tools: [String]
+    let resource_ids: [String]
+    let enabled: Bool
+    let revision: Int64
+    let secret_version: Int64
+    let has_secret: Bool
+    let expires_at: String?
+    let created_at: String
+    let updated_at: String
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, target_conversation_id, event_types, action, action_event_type, instruction
+        case allowed_tools, resource_ids, enabled, revision, secret_version, has_secret, expires_at
+        case created_at, updated_at
+        case protocol_binding = "protocol"
+    }
+
+    var isUsableProtocol: Bool {
+        switch protocol_binding {
+        case "generic": true
+        case "github": event_types == ["repository_dispatch"]
+        default: false
+        }
+    }
+    var isSupportedAction: Bool {
+        action == "wake_wait" &&
+            ["connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed"]
+                .contains(action_event_type ?? "")
+    }
+    var isUsable: Bool { isUsableProtocol && isSupportedAction }
+    var protocolTitle: String {
+        switch protocol_binding {
+        case "generic": "Morde 通用签名"
+        case "github": "GitHub repository_dispatch"
+        default: "来源未绑定 · 不可用"
+        }
+    }
+
+    var availabilityTitle: String {
+        guard protocol_binding == "generic" || protocol_binding == "github" else { return "来源未绑定 · 不可用" }
+        if protocol_binding == "github" && event_types != ["repository_dispatch"] {
+            return "GitHub 仅支持 repository_dispatch · 不可用"
+        }
+        guard isUsableProtocol else { return "来源未绑定 · 不可用" }
+        guard isSupportedAction else { return "动作未接通 · 不可用" }
+        return protocolTitle
+    }
+}
+
+private struct MordeEventTriggerPage: Decodable {
+    let items: [MordeEventTrigger]
+}
+
+private struct MordeEventTriggerMutation: Decodable {
+    let trigger: MordeEventTrigger
+    let secret: String?
+}
+
+private struct MordeEventTriggerActionResult: Decodable {
+    let trigger: MordeEventTrigger
+    let secret: String?
+
+    private enum CodingKeys: String, CodingKey { case trigger, secret }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let wrapped = try container.decodeIfPresent(MordeEventTrigger.self, forKey: .trigger) {
+            trigger = wrapped
+            secret = try container.decodeIfPresent(String.self, forKey: .secret)
+        } else {
+            trigger = try MordeEventTrigger(from: decoder)
+            secret = nil
+        }
+    }
+}
+
+private struct MordeEventTriggerDelivery: Decodable, Identifiable {
+    let receipt_id: String
+    let event_type: String
+    let status: String
+    let attempts: Int
+    let error_code: String?
+    let received_at: String
+    let updated_at: String
+    let dispatched_at: String?
+    var id: String { receipt_id }
+}
+
+private struct MordeEventTriggerDeliveryPage: Decodable {
+    let items: [MordeEventTriggerDelivery]
+}
+
+private struct MordeEventTriggerCreateRequest: Encodable {
+    let name: String
+    let target_conversation_id: String
+    let protocol_binding: String
+    let event_types: [String]
+    let action: String
+    let action_event_type: String
+    let instruction: String
+    let allowed_tools: [String]
+    let resource_ids: [String]
+    let expires_at: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case name, target_conversation_id, event_types, action, action_event_type, instruction
+        case allowed_tools, resource_ids, expires_at
+        case protocol_binding = "protocol"
+    }
+}
+
+private struct MordeEventTriggerActionRequest: Encodable {
+    let action: String
+    let expected_revision: Int64
+}
+
+private struct MordeMonitorTarget: Codable, Equatable {
+    let kind: String
+    let id: String
+}
+
+private struct MordeMonitorFile: Codable, Equatable {
+    let root: MordeMonitorTarget
+    let path: String
+    let predicate: String
+    let baseline: MordeMonitorFileBaseline?
+}
+
+private struct MordeMonitorFileBaseline: Codable, Equatable {
+    let exists: Bool
+    let sha256_hex: String?
+}
+
+private struct MordeMonitorWeb: Codable, Equatable {
+    let url: String
+    let text: String
+    let predicate: String
+}
+
+private struct MordeMonitorTaskCondition: Codable, Equatable {
+    let task_id: String
+    let task_revision: Int64
+    let subject: String
+    let agent_session_id: String?
+    let expected_task_state: String?
+    let expected_agent_state: String?
+}
+
+private struct MordeMonitorProcess: Codable, Equatable {
+    let target: MordeMonitorTarget
+    let pid: Int64
+    let start_identity: String
+    let predicate: String
+}
+
+private enum MordeMonitorCondition: Codable, Equatable {
+    case file(MordeMonitorFile)
+    case web(MordeMonitorWeb)
+    case task(MordeMonitorTaskCondition)
+    case process(MordeMonitorProcess)
+
+    private enum CodingKeys: String, CodingKey { case kind, file, web, task, process }
+    private enum Kind: String, Codable { case file, web, task, process }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        switch try container.decode(Kind.self, forKey: .kind) {
+        case .file: self = .file(try container.decode(MordeMonitorFile.self, forKey: .file))
+        case .web: self = .web(try container.decode(MordeMonitorWeb.self, forKey: .web))
+        case .task: self = .task(try container.decode(MordeMonitorTaskCondition.self, forKey: .task))
+        case .process: self = .process(try container.decode(MordeMonitorProcess.self, forKey: .process))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .file(let value):
+            try container.encode(Kind.file, forKey: .kind); try container.encode(value, forKey: .file)
+        case .web(let value):
+            try container.encode(Kind.web, forKey: .kind); try container.encode(value, forKey: .web)
+        case .task(let value):
+            try container.encode(Kind.task, forKey: .kind); try container.encode(value, forKey: .task)
+        case .process(let value):
+            try container.encode(Kind.process, forKey: .kind); try container.encode(value, forKey: .process)
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .file(let value): "工作区文件 · \(value.path) · \(value.predicate)"
+        case .web(let value): "公开网页 · \(value.url) · \(value.predicate)"
+        case .task(let value): "Task · \(value.expected_task_state ?? value.expected_agent_state ?? "状态")"
+        case .process: "进程条件"
+        }
+    }
+}
+
+private struct MordeMonitorPolicy: Codable, Equatable {
+    let mode: String
+    let check_interval_seconds: Int
+    let expires_at: String
+}
+
+private struct MordeMonitorAction: Codable, Equatable {
+    let kind: String
+    let conversation_id: String?
+    let task_id: String?
+    let task_revision: Int64?
+    let wait_sequence: Int64?
+    let event_type: String?
+    let objective: String?
+}
+
+private struct MordeMonitorCreateRequest: Encodable {
+    let conversation_id: String
+    let condition: MordeMonitorCondition
+    let policy: MordeMonitorPolicy
+    let action: MordeMonitorAction
+}
+
+private struct MordeMonitorObservation: Decodable, Equatable {
+    struct Evidence: Decodable, Equatable {
+        let state_code: String?
+        let target_revision: Int64?
+        let elapsed_millis: Int64?
+        let response_truncated: Bool?
+    }
+    let outcome: String
+    let reason: String?
+    let evidence: Evidence?
+    let checked_at: String
+}
+
+private struct MordeMonitor: Decodable, Identifiable, Equatable {
+    let id: String
+    let conversation_id: String
+    let status: String
+    let condition: MordeMonitorCondition
+    let policy: MordeMonitorPolicy
+    let action: MordeMonitorAction
+    let version: Int64
+    let generation: Int64
+    let next_check_at: String?
+    let last_observation: MordeMonitorObservation?
+    let created_at: String
+    let updated_at: String
+}
+
+private struct MordeMonitorPage: Decodable {
+    let items: [MordeMonitor]
+    let next_cursor: String?
+}
+
+private struct MordeMonitorControlRequest: Encodable {
+    let action: String
+    let expected_version: Int64
+}
+
+private struct MordeMonitorObservationPage: Decodable {
+    let items: [MordeMonitorObservation]
+}
+
+private struct MordeMonitorCreateResponse: Decodable {
+    let monitor: MordeMonitor
+}
+
 struct MordeScheduleCreateRequest: Codable, Equatable, Sendable {
-    var host_id: String
+    var host_id: String? = nil
     var model_id: String
     var objective: String
     var timing: MordeScheduleTimingDTO
@@ -7036,6 +7376,7 @@ struct MordeScheduleCreateRequest: Codable, Equatable, Sendable {
     var misfire_policy: String
     var notification_events: [String]
     var observation: MordeScheduleObservationDTO? = nil
+    var followup: MordeScheduleFollowupSpec? = nil
 }
 
 struct MordeScheduleUpdateRequest: Codable, Equatable, Sendable {
@@ -7722,6 +8063,88 @@ private struct MordeIndependentSendTarget {
     let scope: MordeClientDataScope
 }
 
+private struct MordeSettingsConversationForkSource: Decodable {
+    let conversation_id: String
+    let message_id: String
+    let variant_group_id: String
+    let variant_version: Int64
+    let sequence: Int64
+}
+
+private struct MordeSettingsPersonalForkResponse: Decodable {
+    let conversation: MordeConversation
+    let source: MordeSettingsConversationForkSource
+    let copied_message_count: Int
+    let context_truncated: Bool
+    let replayed: Bool
+}
+
+private struct MordeSettingsProjectForkResponse: Decodable {
+    let conversation: MordeProjectConversation
+    let source: MordeSettingsConversationForkSource
+    let copied_message_count: Int
+    let context_truncated: Bool
+    let replayed: Bool
+}
+
+private struct MordeSettingsPersonalSkill: Decodable, Identifiable {
+    let skill_id: String
+    let version: Int64
+    let digest: String
+    let name: String
+    let description: String
+    let enabled: Bool
+    let revision: Int64
+    let created_at: String
+    let updated_at: String
+    let replay: Bool
+
+    var id: String { skill_id }
+}
+
+private struct MordeSettingsSkillShare: Decodable, Identifiable {
+    let share_id: String
+    let skill_id: String
+    let version: Int64
+    let digest: String
+    let name: String
+    let description: String
+    let project_id: String
+    let member_id: String
+    let state: String
+    let available: Bool
+    let revision: Int64
+    let created_at: String
+    let updated_at: String
+    let revoked_at: String?
+    let replay: Bool
+
+    var id: String { share_id }
+}
+
+private struct MordeSettingsVaultScope: Codable, Equatable {
+    let target_kind: String
+    let target_id: String
+    let capability: String
+    let purpose: String
+}
+
+private struct MordeSettingsVaultSecret: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let scope: MordeSettingsVaultScope
+    let version: Int64
+    let status: String
+    let created_at: String
+    let updated_at: String
+    let revoked_at: String?
+}
+
+private struct MordeSettingsVaultMutation: Decodable {
+    let secret: MordeSettingsVaultSecret
+    let replayed: Bool
+}
+
 @MainActor private final class MordeClient: ObservableObject {
     static let shared = MordeClient()
     private static let defaultServer = "https://portal.120.25.178.93.sslip.io"
@@ -7762,6 +8185,7 @@ private struct MordeIndependentSendTarget {
     @Published var loadingEarlierMessages = false
     @Published var messageHistoryError: String?
     @Published var tasks: [MordeTask] = []
+    @Published private(set) var taskPrivacyFence = MordeTaskPrivacyFence()
     @Published private(set) var taskAccessFence = MordeTaskAccessFence()
     @Published private(set) var taskContentInvalidations: [String: UUID] = [:]
     private enum TaskContentAccessCheck {
@@ -7821,6 +8245,7 @@ private struct MordeIndependentSendTarget {
     @Published var selectedProjectConversationID: String?
     @Published var projectConversationMessages: [MordeProjectConversationMessage] = []
     @Published var projectConversationMessagesState: MordeResourceLoadState = .loading
+    @Published private(set) var conversationTurnGateLoads: [String: MordeConversationTurnGateLoad] = [:]
     @Published private(set) var projectMessageHistory = MordeProjectMessageHistory()
     @Published private(set) var loadingEarlierProjectMessages = false
     @Published private(set) var earlierProjectMessagesError: String?
@@ -7843,6 +8268,7 @@ private struct MordeIndependentSendTarget {
     private var projectWorkItemsLoadGeneration = UUID()
     private var projectConversationLoadGeneration = UUID()
     private var projectConversationMessagesGeneration = UUID()
+    private var conversationTurnGateLoadGenerations: [String: UUID] = [:]
     private var earlierProjectMessagesRequest = UUID()
     private var notificationOpenGeneration = UUID()
     private var devicesLoadGeneration = UUID()
@@ -7856,13 +8282,21 @@ private struct MordeIndependentSendTarget {
     @Published var taskAPIAvailable: Bool?
     @Published private(set) var autoRoutingAvailable: Bool?
     @Published private(set) var conversationDeliveryReceiptsAvailable = false
+    @Published private(set) var conversationResultReadReceiptsAvailable = false
+    @Published private(set) var conversationResultConfirmationsAvailable = false
     private struct ScopedDeliveryReceipt: Hashable {
+        let scopeKey: String
+        let receipt: MordeConversationFinalReceipt
+    }
+    private struct ScopedResultReadReceipt: Hashable {
         let scopeKey: String
         let receipt: MordeConversationFinalReceipt
     }
     @Published private(set) var conversationReceiptReconnectGeneration = 0
     private var settledDeliveryReceipts: [ScopedDeliveryReceipt] = []
     private var activeDeliveryReceipts = Set<ScopedDeliveryReceipt>()
+    private var settledResultReadReceipts: [ScopedResultReadReceipt] = []
+    private var activeResultReadReceipts = Set<ScopedResultReadReceipt>()
 
     @Published private(set) var expiredConversationAvailable = false
     @Published private(set) var offlineRequiresLoginScreen = false
@@ -8053,7 +8487,7 @@ private struct MordeIndependentSendTarget {
     }
 
     private func validSchedule(_ value: MordeScheduleDTO) -> Bool {
-        validScheduleID(value.id) && value.version > 0 && !value.host_id.isEmpty &&
+        validScheduleID(value.id) && value.version > 0 && (value.host_id.map { !$0.isEmpty } ?? true) &&
             !value.model_id.isEmpty && !value.objective.isEmpty
     }
 
@@ -8149,6 +8583,203 @@ private struct MordeIndependentSendTarget {
         return page
     }
 
+    private func validAutomationConversationID(_ id: String) -> Bool {
+        MordeProjectPolicy.hasValidConversationID(id)
+    }
+
+    private func validEventTrigger(_ value: MordeEventTrigger) -> Bool {
+        let protocolValid = value.protocol_binding.map { ["unconfigured", "generic", "github"].contains($0) } ?? true
+        let unconfiguredIsInactive = value.protocol_binding != "unconfigured" ||
+            (!value.enabled && !value.has_secret && value.secret_version == 0)
+        return value.id.range(of: #"^e[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+            !value.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            value.name.utf8.count <= 80 && validAutomationConversationID(value.target_conversation_id) &&
+            protocolValid && unconfiguredIsInactive &&
+            (1...32).contains(value.event_types.count) && Set(value.event_types).count == value.event_types.count &&
+            value.event_types.allSatisfy({
+                $0.range(of: #"^[a-z][a-z0-9_.:-]{0,95}$"#, options: .regularExpression) != nil
+            }) &&
+            ["create_task", "wake_wait", "post_only"].contains(value.action) && value.revision > 0 &&
+            value.secret_version >= 0 && value.instruction.utf8.count <= 8_000 &&
+            value.allowed_tools.count <= 64 && value.resource_ids.count <= 64
+    }
+
+    func eventTriggers() async throws -> [MordeEventTrigger] {
+        guard signedIn, let scope = currentDataScope else { throw URLError(.userAuthenticationRequired) }
+        let page: MordeEventTriggerPage = try await call("/api/event-triggers")
+        guard scope == currentDataScope, page.items.allSatisfy(validEventTrigger),
+              Set(page.items.map(\.id)).count == page.items.count else { throw URLError(.cannotParseResponse) }
+        return page.items
+    }
+
+    func createEventTrigger(_ value: MordeEventTriggerCreateRequest,
+                            idempotencyKey: String) async throws -> MordeEventTriggerMutation {
+        guard signedIn, let scope = currentDataScope,
+              validAutomationConversationID(value.target_conversation_id),
+              ["generic", "github"].contains(value.protocol_binding), value.action == "wake_wait",
+              !value.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              value.name.utf8.count <= 80, (1...32).contains(value.event_types.count),
+              value.protocol_binding != "github" || value.event_types == ["repository_dispatch"],
+              value.event_types.allSatisfy({
+                  $0.range(of: #"^[a-z][a-z0-9_.:-]{0,95}$"#, options: .regularExpression) != nil
+              }),
+              Set(value.event_types).count == value.event_types.count,
+              Set(["connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed"])
+                .contains(value.action_event_type),
+              !value.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              value.instruction.utf8.count <= 8_000,
+              scheduleIdempotencyKeyIsValid(idempotencyKey) else { throw URLError(.badURL) }
+        let created: MordeEventTriggerMutation = try await call("/api/event-triggers", method: "POST",
+            body: jsonDictionary(value), key: idempotencyKey)
+        guard scope == currentDataScope, validEventTrigger(created.trigger),
+              created.trigger.target_conversation_id == value.target_conversation_id,
+              created.trigger.action == "wake_wait", created.secret?.count ?? 0 >= 40 else {
+            throw URLError(.cannotParseResponse)
+        }
+        return created
+    }
+
+    func eventTriggerAction(id: String, action: String,
+                            expectedRevision: Int64) async throws -> MordeEventTriggerActionResult {
+        guard signedIn, let scope = currentDataScope,
+              id.range(of: #"^e[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              ["enable", "disable", "rotate_secret"].contains(action), expectedRevision > 0 else {
+            throw URLError(.badURL)
+        }
+        let result: MordeEventTriggerActionResult = try await call("/api/event-triggers/\(id)/actions",
+            method: "POST", body: jsonDictionary(MordeEventTriggerActionRequest(
+                action: action, expected_revision: expectedRevision)))
+        guard scope == currentDataScope, validEventTrigger(result.trigger), result.trigger.id == id,
+              action != "rotate_secret" || (result.secret?.count ?? 0) >= 40 else {
+            throw URLError(.cannotParseResponse)
+        }
+        return result
+    }
+
+    func eventTriggerDeliveries(id: String, limit: Int = 50) async throws -> [MordeEventTriggerDelivery] {
+        guard signedIn, let scope = currentDataScope,
+              id.range(of: #"^e[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              (1...100).contains(limit) else { throw URLError(.badURL) }
+        var components = URLComponents()
+        components.path = "/api/event-triggers/\(id)/deliveries"
+        components.queryItems = [URLQueryItem(name: "limit", value: String(limit))]
+        guard let path = components.string else { throw URLError(.badURL) }
+        let page: MordeEventTriggerDeliveryPage = try await call(path)
+        guard scope == currentDataScope, page.items.allSatisfy({
+            $0.receipt_id.range(of: #"^o[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+                ["pending", "ignored", "pending_review", "processing", "dispatched", "failed", "unknown"].contains($0.status)
+        }) else { throw URLError(.cannotParseResponse) }
+        return page.items
+    }
+
+    func monitors(limit: Int = 100, cursor: String? = nil) async throws -> MordeMonitorPage {
+        guard signedIn, let scope = currentDataScope, (1...100).contains(limit),
+              cursor.map({ $0.count <= 2048 }) ?? true else { throw URLError(.badURL) }
+        var components = URLComponents()
+        components.path = "/api/monitors"
+        components.queryItems = [URLQueryItem(name: "limit", value: String(limit))]
+        if let cursor, !cursor.isEmpty { components.queryItems?.append(URLQueryItem(name: "cursor", value: cursor)) }
+        guard let path = components.string else { throw URLError(.badURL) }
+        let page: MordeMonitorPage = try await call(path)
+        guard scope == currentDataScope, page.next_cursor.map({ $0.count <= 2048 }) ?? true,
+              page.items.allSatisfy({ $0.id.range(of: #"^n[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+                  validAutomationConversationID($0.conversation_id) && $0.version > 0 && $0.generation > 0 }) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return page
+    }
+
+    func createMonitor(_ value: MordeMonitorCreateRequest,
+                       idempotencyKey: String) async throws -> MordeMonitor {
+        let actionIsValid: Bool
+        switch value.action.kind {
+        case "notify":
+            actionIsValid = value.action.conversation_id == value.conversation_id && value.action.task_id == nil &&
+                value.action.task_revision == nil && value.action.wait_sequence == nil &&
+                value.action.event_type == nil && value.action.objective == nil
+        case "resume_wait":
+            let allowedEventTypes: Set<String> = [
+                "connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed",
+            ]
+            actionIsValid = value.action.conversation_id == nil &&
+                value.action.task_id.map(MordeTaskResponsePolicy.hasValidTaskID) == true &&
+                (value.action.task_revision ?? -1) >= 0 && (value.action.wait_sequence ?? 0) > 0 &&
+                value.action.event_type.map(allowedEventTypes.contains) == true && value.action.objective == nil &&
+                value.policy.mode == "once"
+        default:
+            actionIsValid = false
+        }
+        if case .task(let condition) = value.condition, value.action.kind == "resume_wait" {
+            guard condition.task_id == value.action.task_id, condition.task_revision == value.action.task_revision else {
+                throw URLError(.badURL)
+            }
+        }
+        guard signedIn, let scope = currentDataScope,
+              validAutomationConversationID(value.conversation_id), actionIsValid,
+              scheduleIdempotencyKeyIsValid(idempotencyKey),
+              let expiresAt = Self.parseISO8601(value.policy.expires_at), expiresAt > Date(),
+              ["once", "repeat"].contains(value.policy.mode),
+              (value.policy.mode == "once" && value.policy.check_interval_seconds == 0) ||
+                (value.policy.mode == "repeat" && (10...86_400).contains(value.policy.check_interval_seconds)) else {
+            throw URLError(.badURL)
+        }
+        let created: MordeMonitor = try await call("/api/monitors", method: "POST",
+            body: jsonDictionary(value), key: idempotencyKey)
+        guard scope == currentDataScope,
+              created.id.range(of: #"^n[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              created.conversation_id == value.conversation_id, created.version > 0,
+              created.condition == value.condition, created.policy == value.policy,
+              created.action == value.action else {
+            throw URLError(.cannotParseResponse)
+        }
+        return created
+    }
+
+    func controlMonitor(id: String, action: String, expectedVersion: Int64,
+                        idempotencyKey: String) async throws -> MordeMonitor {
+        guard signedIn, let scope = currentDataScope,
+              id.range(of: #"^n[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              ["pause", "resume", "stop"].contains(action), expectedVersion > 0,
+              scheduleIdempotencyKeyIsValid(idempotencyKey) else { throw URLError(.badURL) }
+        let updated: MordeMonitor = try await call("/api/monitors/\(id)/actions", method: "POST",
+            body: jsonDictionary(MordeMonitorControlRequest(action: action, expected_version: expectedVersion)),
+            key: idempotencyKey)
+        guard scope == currentDataScope, updated.id == id, updated.version >= expectedVersion else {
+            throw URLError(.cannotParseResponse)
+        }
+        return updated
+    }
+
+    func monitorObservations(id: String, limit: Int = 50) async throws -> [MordeMonitorObservation] {
+        guard signedIn, let scope = currentDataScope,
+              id.range(of: #"^n[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              (1...100).contains(limit) else { throw URLError(.badURL) }
+        var components = URLComponents()
+        components.path = "/api/monitors/\(id)/observations"
+        components.queryItems = [URLQueryItem(name: "limit", value: String(limit))]
+        guard let path = components.string else { throw URLError(.badURL) }
+        let page: MordeMonitorObservationPage = try await call(path)
+        guard scope == currentDataScope, page.items.count <= limit else { throw URLError(.cannotParseResponse) }
+        return page.items
+    }
+
+    func createScheduleFollowup(_ value: MordeScheduleCreateRequest,
+                                idempotencyKey: String) async throws -> MordeScheduleDTO {
+        guard let spec = value.followup,
+              MordeTaskResponsePolicy.hasValidTaskID(spec.task_id),
+              validAutomationConversationID(spec.conversation_id), spec.task_revision >= 0,
+              spec.wait_sequence > 0,
+              ["connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed"].contains(spec.event_type) else {
+            throw URLError(.badURL)
+        }
+        let created = try await createSchedule(value, idempotencyKey: idempotencyKey)
+        guard let returned = created.followup, returned.enabled,
+              returned.conversation_id == spec.conversation_id, returned.task_id == spec.task_id,
+              returned.task_revision == spec.task_revision, returned.wait_sequence == spec.wait_sequence,
+              returned.event_type == spec.event_type else { throw URLError(.cannotParseResponse) }
+        return created
+    }
+
     func taskPage(status: String? = nil, cursor: String? = nil) async throws -> MordePage<MordeTask> {
         let statuses = ["queued", "running", "waiting_user", "pausing", "paused", "cancelling",
                         "completed", "failed", "cancelled"]
@@ -8207,6 +8838,8 @@ private struct MordeIndependentSendTarget {
               requiredSequence.map({ (value.event_sequence ?? -1) >= $0 }) ?? true else {
             throw URLError(.cannotParseResponse)
         }
+        if taskConversationDeliveryBlocked(value) && !value.isConversationDeliveryBlocked { throw CancellationError() }
+        observeTaskPrivacy(value)
         taskPageDetails[id] = value
         taskAccessFence.confirm([id], requestToken: accessToken)
         return value
@@ -8575,7 +9208,51 @@ private struct MordeIndependentSendTarget {
         resourceStates = updated
     }
 
+    func taskConversationDeliveryBlocked(_ task: MordeTask) -> Bool {
+        guard let scope = currentDataScope else { return task.isConversationDeliveryBlocked }
+        return task.isConversationDeliveryBlocked || taskPrivacyFence.contains(taskID: task.id, scope: scope.storageKey)
+    }
+
+    private func observeTaskPrivacy(_ task: MordeTask) {
+        guard let scope = currentDataScope, task.isConversationDeliveryBlocked,
+              taskPrivacyFence.observe(taskID: task.id, reason: task.conversation_delivery_blocked_reason,
+                                       scope: scope.storageKey) else { return }
+        taskContentInvalidations[task.id] = UUID()
+        taskDetailLoadGenerations.removeValue(forKey: task.id)
+        taskStepDetailLoadGenerations = taskStepDetailLoadGenerations.filter { !$0.key.hasPrefix("\(task.id):") }
+        taskActivityLoadGenerations = taskActivityLoadGenerations.filter { !$0.key.hasPrefix("\(task.id):") }
+        taskActivityContentLoadGenerations = taskActivityContentLoadGenerations.filter { !$0.key.hasPrefix("\(task.id):") }
+        taskFileFetchLoadGenerations.removeValue(forKey: task.id)
+        taskFileFetches.removeValue(forKey: task.id)
+        taskTimelineEvents.removeValue(forKey: task.id)
+        taskPageDetails[task.id] = task
+        if currentTask?.id == task.id { currentTask = task }
+        if projectConversationTask?.id == task.id { projectConversationTask = task }
+        if let index = conversationTasks.firstIndex(where: { $0.id == task.id }) { conversationTasks[index] = task }
+        else if currentConversation == task.conversation_id { conversationTasks.append(task) }
+        if let index = projectConversationTasks.firstIndex(where: { $0.id == task.id }) { projectConversationTasks[index] = task }
+        else if selectedProjectConversationID == task.conversation_id { projectConversationTasks.append(task) }
+        if let index = tasks.firstIndex(where: { $0.id == task.id }) { tasks[index] = task }
+        if currentConversation == task.conversation_id {
+            conversationMessagesRefreshGeneration = UUID()
+            messageLoadMoreGeneration = UUID()
+            messageHistoryCursorState.reset()
+            messageNextCursor = nil
+            messages.removeAll { $0.conversation_id == task.conversation_id && $0.local_send_status == nil }
+        }
+        if selectedProjectConversationID == task.conversation_id {
+            projectConversationMessagesGeneration = UUID()
+            earlierProjectMessagesRequest = UUID()
+            projectMessageHistory.reset()
+            projectConversationMessages.removeAll { $0.conversation_id == task.conversation_id && $0.local_send_status == nil }
+            projectAssistantSnapshots.removeAll { $0.conversation_id == task.conversation_id }
+        }
+    }
+
     private func messagesIncludingAssistantSnapshot(_ task: MordeTask, in messages: [MordeClientMessage]) -> [MordeClientMessage] {
+        if taskConversationDeliveryBlocked(task) {
+            return MordeTaskPrivacyFence.visibleMessages(messages, blockedTaskIDs: [task.id])
+        }
         let assistantSnapshot = MordeTaskSnapshotMessageMerge.reconcilingStreamingSnapshot(
             task.assistant_message, taskStatus: task.status)
         let retained = messages.filter {
@@ -8590,6 +9267,19 @@ private struct MordeIndependentSendTarget {
         }
         return MordeTaskSnapshotMessageMerge.merge(retained, snapshot: assistantSnapshot,
                                                    taskID: task.id, conversationID: task.conversation_id)
+    }
+
+    private func refreshVisibleTerminalTaskPrivacy(_ messages: [MordeClientMessage], conversationID: String,
+                                                   scope: MordeClientDataScope) async {
+        let ids = Set(messages.flatMap { message in
+            [message.task_id, message.related_task_id].compactMap { $0 } + (message.sources ?? []).map(\.task_id)
+        })
+        for id in ids {
+            guard !Task.isCancelled, scope == currentDataScope else { return }
+            guard let previous = taskPageDetails[id], previous.conversation_id == conversationID,
+                  ["completed", "failed", "cancelled"].contains(previous.status) else { continue }
+            _ = try? await task(id: id, minimumEventSequence: previous.event_sequence)
+        }
     }
 
     private func applyCurrentTaskAssistantSnapshot(_ task: MordeTask) {
@@ -8826,6 +9516,7 @@ private struct MordeIndependentSendTarget {
                                     accountID: user.id, installationID: installation.id)
     }
     var taskPageScopeKey: String? { currentDataScope?.storageKey }
+    var settingsDataScopeKey: String { currentDataScope?.storageKey ?? "\(server)|\(user?.id ?? "")|unverified" }
     var chatDraftScopeKey: String? { currentDataScope?.messageOutboxKey }
     var canRecoverUnconfirmedMessage: Bool { currentDataScope != nil }
     private var matchingUnconfirmedMessages: [MordeUnconfirmedMessage] {
@@ -8921,7 +9612,8 @@ private struct MordeIndependentSendTarget {
             conversationID = currentConversation
             tasks = conversationTasks
         }
-        let taskIDs = Set((message.sources?.map(\.task_id) ?? []) + [message.task_id].compactMap { $0 })
+        let linkedTaskIDs = message.task_id.map { [$0] } ?? (message.sources?.map(\.task_id) ?? [])
+        let taskIDs = Set(linkedTaskIDs)
         let confirmed: [MordeConversationFinalReceipt] = tasks.compactMap { task in
             guard taskIDs.contains(task.id), task.conversation_id == conversationID, task.initiator_id == actorID,
                   projectID != nil || task.owner_id == actorID else { return nil }
@@ -8935,6 +9627,118 @@ private struct MordeIndependentSendTarget {
             message: message, conversationID: conversationID, actorID: actorID,
             knownTaskIDs: Set(tasks.map(\.id)))
         return (confirmed + reconnect).sorted { $0.taskID < $1.taskID }
+    }
+
+    func displayedFinalReadReceipts(_ message: MordeClientMessage,
+                                    projectID: String? = nil) -> [MordeConversationFinalReceipt] {
+        guard conversationResultReadReceiptsAvailable, let actorID = user?.id,
+              currentDataScope != nil, message.role == "assistant",
+              let messageConversationID = message.conversation_id else { return [] }
+        let conversationID: String
+        let tasks: [MordeTask]
+        if let projectID {
+            guard projectID == selectedProjectID, let selectedProjectConversationID,
+                  projectConversationMessagesState.isLoaded else { return [] }
+            conversationID = selectedProjectConversationID
+            tasks = projectConversationTasks
+        } else {
+            guard let currentConversation, resourceState(.messages).isLoaded else { return [] }
+            conversationID = currentConversation
+            tasks = conversationTasks
+        }
+        guard messageConversationID == conversationID else { return [] }
+        let linkedTaskIDs = Set((message.sources?.map(\.task_id) ?? []) +
+            [message.task_id, message.related_task_id].compactMap { $0 })
+        return tasks.compactMap { task in
+            guard linkedTaskIDs.contains(task.id), task.conversation_id == conversationID,
+                  task.initiator_id == actorID,
+                  !taskAccessFence.deniedTaskIDs.contains(task.id), taskTimelineErrors[task.id] == nil,
+                  let revision = task.current_revision, revision >= 0, task.desired_revision == revision,
+                  task.result_message_pending != true, task.result_message_published == true,
+                  ["completed", "failed", "cancelled"].contains(task.status),
+                  let outcome = task.outcome, outcome.version == 1, outcome.state == "published",
+                  outcome.kind == "final", outcome.task_revision == revision, outcome.message_id == message.id,
+                  let receipt = MordeConversationFinalReceipt.candidate(
+                      message: message, confirmed: task.assistant_message, conversationID: conversationID,
+                      taskID: task.id, currentRevision: revision, desiredRevision: task.desired_revision,
+                      pending: task.result_message_pending, published: task.result_message_published,
+                      terminal: true, formalOutcome: outcome) else { return nil }
+            return receipt
+        }.sorted { $0.taskID < $1.taskID }
+    }
+
+    func displayedFinalResultConfirmationItems(_ message: MordeClientMessage,
+                                               projectID: String? = nil) -> [MordeTaskResultConfirmationItem] {
+        guard conversationResultConfirmationsAvailable, let actorID = user?.id,
+              currentDataScope != nil, message.role == "assistant",
+              let messageConversationID = message.conversation_id else { return [] }
+        let conversationID: String
+        let tasks: [MordeTask]
+        if let projectID {
+            guard projectID == selectedProjectID, let selectedProjectConversationID,
+                  projectConversationMessagesState.isLoaded else { return [] }
+            conversationID = selectedProjectConversationID
+            tasks = projectConversationTasks
+        } else {
+            guard let currentConversation, resourceState(.messages).isLoaded else { return [] }
+            conversationID = currentConversation
+            tasks = conversationTasks
+        }
+        guard messageConversationID == conversationID else { return [] }
+        let linkedTaskIDs = Set((message.sources?.map(\.task_id) ?? []) +
+            [message.task_id, message.related_task_id].compactMap { $0 })
+        return tasks.compactMap { task in
+            guard linkedTaskIDs.contains(task.id), task.conversation_id == conversationID,
+                  task.initiator_id == actorID,
+                  !taskAccessFence.deniedTaskIDs.contains(task.id), taskTimelineErrors[task.id] == nil,
+                  let revision = task.current_revision, revision >= 0, task.desired_revision == revision,
+                  task.result_message_pending != true, task.result_message_published == true,
+                  ["completed", "failed", "cancelled"].contains(task.status),
+                  let outcome = task.outcome, outcome.version == 1, outcome.state == "published",
+                  outcome.kind == "final", outcome.task_revision == revision, outcome.message_id == message.id else { return nil }
+            guard let receipt = MordeConversationFinalReceipt.candidate(
+                message: message, confirmed: task.assistant_message, conversationID: conversationID,
+                taskID: task.id, currentRevision: revision, desiredRevision: task.desired_revision,
+                pending: task.result_message_pending, published: task.result_message_published,
+                terminal: true, formalOutcome: outcome) else { return nil }
+            return MordeTaskResultConfirmationItem(receipt: receipt, title: task.display_title ?? task.objective,
+                confirmed: outcome.confirmation?.state == "confirmed")
+        }.sorted { $0.receipt.taskID < $1.receipt.taskID }
+    }
+
+    func publishedOutcomeTask(for message: MordeClientMessage, projectID: String? = nil) -> MordeTask? {
+        guard message.role == "assistant", let messageConversationID = message.conversation_id else { return nil }
+        let conversationID: String
+        let candidateTasks: [MordeTask]
+        if let projectID {
+            guard projectID == selectedProjectID, let selectedProjectConversationID,
+                  projectConversationMessagesState.isLoaded else { return nil }
+            conversationID = selectedProjectConversationID
+            candidateTasks = projectConversationTasks
+        } else {
+            guard let currentConversation, resourceState(.messages).isLoaded else { return nil }
+            conversationID = currentConversation
+            candidateTasks = conversationTasks
+        }
+        guard messageConversationID == conversationID else { return nil }
+        let taskIDs = Set((message.sources?.map(\.task_id) ?? []) +
+            [message.task_id, message.related_task_id].compactMap { $0 })
+        let matches = candidateTasks.filter { task in
+            guard taskIDs.contains(task.id), task.conversation_id == conversationID,
+                  !taskAccessFence.deniedTaskIDs.contains(task.id), taskTimelineErrors[task.id] == nil,
+                  let revision = task.current_revision, task.desired_revision == revision,
+                  task.result_message_pending != true, task.result_message_published == true,
+                  let outcome = task.outcome, outcome.version == 1, outcome.state == "published",
+                  outcome.task_revision == revision, outcome.message_id == message.id,
+                  ["stage", "final"].contains(outcome.kind) else { return false }
+            return MordeConversationFinalReceipt.candidate(
+                message: message, confirmed: task.assistant_message, conversationID: conversationID,
+                taskID: task.id, currentRevision: revision, desiredRevision: task.desired_revision,
+                pending: task.result_message_pending, published: task.result_message_published,
+                terminal: ["completed", "failed", "cancelled"].contains(task.status),
+                formalOutcome: outcome) != nil
+        }
+        return matches.count == 1 ? matches.first : nil
     }
 
     func recordDisplayedFinalReceipt(_ receipt: MordeConversationFinalReceipt, projectID: String?,
@@ -8978,9 +9782,80 @@ private struct MordeIndependentSendTarget {
         // this chat. Reporting never changes the actual message or task.
     }
 
+    func recordDisplayedResultReadReceipt(_ receipt: MordeConversationFinalReceipt, projectID: String?,
+                                          expectedScopeKey: String?) async {
+        guard let scope = currentDataScope, scope.storageKey == expectedScopeKey else { return }
+        let key = ScopedResultReadReceipt(scopeKey: scope.storageKey, receipt: receipt)
+        for _ in 0..<8 {
+            if Task.isCancelled || scope != currentDataScope || settledResultReadReceipts.contains(key) { return }
+            if activeResultReadReceipts.count < 4, !activeResultReadReceipts.contains(key) { break }
+            do { try await Task.sleep(nanoseconds: 125_000_000) } catch { return }
+        }
+        guard !Task.isCancelled, scope == currentDataScope, !settledResultReadReceipts.contains(key),
+              activeResultReadReceipts.count < 4, activeResultReadReceipts.insert(key).inserted else { return }
+        defer { activeResultReadReceipts.remove(key) }
+        for delay: UInt64 in [0, 2_000_000_000] {
+            if delay > 0 {
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            }
+            guard !Task.isCancelled, UIApplication.shared.applicationState == .active, scope == currentDataScope else { return }
+            let displayed = projectID == nil
+                ? displayedConversationMessages.first(where: { $0.id == receipt.messageID })
+                : displayedProjectConversationMessages.first(where: { $0.id == receipt.messageID })?.clientMessage
+            guard let displayed, displayedFinalReadReceipts(displayed, projectID: projectID).contains(receipt) else { return }
+            do {
+                let (_, response) = try await responseData("/api/conversation-result-read-receipts", method: "POST",
+                    body: ["conversation_id": receipt.conversationID, "task_id": receipt.taskID,
+                          "task_revision": receipt.revision, "message_id": receipt.messageID],
+                    key: nil, authorized: true, handleUnauthorized: false, scheduleAuthorized: false)
+                guard !Task.isCancelled, scope == currentDataScope else { return }
+                if response.statusCode == 204 { settleDisplayedResultReadReceipt(key) }
+                return
+            } catch {
+                if Task.isCancelled || scope != currentDataScope { return }
+                let readError = error as NSError
+                if MordeConversationFinalReceipt.isDefinitivelyRejected(readError) {
+                    settleDisplayedResultReadReceipt(key)
+                    return
+                }
+                if !MordeConversationFinalReceipt.isRetryable(readError) { return }
+            }
+        }
+    }
+
+    func confirmDisplayedTaskResult(_ item: MordeTaskResultConfirmationItem, projectID: String?,
+                                    expectedScopeKey: String?) async throws {
+        guard let scope = currentDataScope, scope.storageKey == expectedScopeKey,
+              conversationResultConfirmationsAvailable, !Task.isCancelled else {
+            throw NSError(domain: "Morde.TaskResultConfirmation", code: 409,
+                          userInfo: [NSLocalizedDescriptionKey: "任务结果已变化，请刷新后重试。"])
+        }
+        let displayed = projectID == nil
+            ? displayedConversationMessages.first(where: { $0.id == item.receipt.messageID })
+            : displayedProjectConversationMessages.first(where: { $0.id == item.receipt.messageID })?.clientMessage
+        guard let displayed,
+              displayedFinalResultConfirmationItems(displayed, projectID: projectID).contains(item) else {
+            throw NSError(domain: "Morde.TaskResultConfirmation", code: 409,
+                          userInfo: [NSLocalizedDescriptionKey: "任务结果已变化，请刷新后重试。"])
+        }
+        let (_, response) = try await responseData("/api/conversation-result-confirmations", method: "POST",
+            body: ["conversation_id": item.receipt.conversationID, "task_id": item.receipt.taskID,
+                  "task_revision": item.receipt.revision, "message_id": item.receipt.messageID],
+            key: nil, authorized: true, handleUnauthorized: false, scheduleAuthorized: false)
+        guard response.statusCode == 204, scope == currentDataScope else {
+            throw NSError(domain: "Morde.TaskResultConfirmation", code: response.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey: "暂时无法记录确认，请重试。"])
+        }
+    }
+
     private func settleDisplayedFinalReceipt(_ key: ScopedDeliveryReceipt) {
         settledDeliveryReceipts.append(key)
         if settledDeliveryReceipts.count > 200 { settledDeliveryReceipts.removeFirst() }
+    }
+
+    private func settleDisplayedResultReadReceipt(_ key: ScopedResultReadReceipt) {
+        settledResultReadReceipts.append(key)
+        if settledResultReadReceipts.count > 200 { settledResultReadReceipts.removeFirst() }
     }
 
     var displayedConversationMessages: [MordeClientMessage] {
@@ -8994,8 +9869,9 @@ private struct MordeIndependentSendTarget {
                                attachment_ids: $0.attachments.compactMap(\.attachmentID), created_at: $0.createdAt,
                                client_message_id: $0.id, local_send_status: $0.state.rawValue)
         }
+        let safeMessages = MordeTaskPrivacyFence.visibleMessages(messages, blockedTaskIDs: taskPrivacyFence.blockedIDs(scope: scope.storageKey))
         let visible = MordeConversationVariantPresentation.visibleMessages(
-            orderedConversationMessages(messages),
+            orderedConversationMessages(safeMessages),
             selectedVersions: selectedVariantVersions(scope: scope, projectID: nil, conversationID: conversationID))
         return visible + pending
     }
@@ -9012,9 +9888,11 @@ private struct MordeIndependentSendTarget {
             return projectConversationMessages
         }
         let originals = Dictionary(uniqueKeysWithValues: projectConversationMessages.map { ($0.id, $0) })
-        var combined = projectConversationMessages.map(\.clientMessage)
+        let blocked = taskPrivacyFence.blockedIDs(scope: scope.storageKey)
+        var combined = MordeTaskPrivacyFence.visibleMessages(projectConversationMessages.map(\.clientMessage), blockedTaskIDs: blocked)
         for snapshot in projectAssistantSnapshots where snapshot.conversation_id == conversationID {
             guard let taskID = snapshot.task_id else { continue }
+            guard !blocked.contains(taskID) else { continue }
             combined = MordeTaskSnapshotMessageMerge.merge(combined, snapshot: snapshot,
                                                            taskID: taskID, conversationID: conversationID)
         }
@@ -9029,7 +9907,7 @@ private struct MordeIndependentSendTarget {
                 client_message_id: message.client_message_id, routing_status: message.routing_status,
                 routing_failure_reason: message.routing_failure_reason,
                 duplicate_of_message_id: message.duplicate_of_message_id, related_task_id: message.related_task_id,
-                attachment_ids: original?.attachment_ids,
+                attachment_ids: message.attachment_ids,
                 output_status: message.displayStatus, output_task_revision: message.displayTaskRevision,
                 output_result_event_sequence: message.displayResultEventSequence,
                 local_send_status: message.local_send_status, sources: message.sources,
@@ -10024,6 +10902,8 @@ private struct MordeIndependentSendTarget {
             }
             autoRoutingAvailable = capabilities.supported_features.contains("conversation_auto_routing_v1")
             conversationDeliveryReceiptsAvailable = capabilities.supported_features.contains("conversation_delivery_receipts_v1")
+            conversationResultReadReceiptsAvailable = capabilities.supported_features.contains("conversation_result_read_receipts_v1")
+            conversationResultConfirmationsAvailable = capabilities.supported_features.contains("conversation_result_confirmations_v1")
             guard signedIn, currentDataScope?.hasSameAccount(as: scope) == true else { return }
             if queued.awaitingAttachmentBatch == true {
                 // Recover messages persisted by the former preparation-first client without losing their sources.
@@ -10323,6 +11203,8 @@ private struct MordeIndependentSendTarget {
         if preserveConversation {
             autoRoutingAvailable = nil
             conversationDeliveryReceiptsAvailable = false
+            conversationResultReadReceiptsAvailable = false
+            conversationResultConfirmationsAvailable = false
             modelConfigurationStatus = "unknown"
             modelConfigurationCheckedAt = nil
             publishShellAuthorization()
@@ -10342,6 +11224,8 @@ private struct MordeIndependentSendTarget {
         taskAPIAvailable = nil
         autoRoutingAvailable = nil
         conversationDeliveryReceiptsAvailable = false
+        conversationResultReadReceiptsAvailable = false
+        conversationResultConfirmationsAvailable = false
         workspaceSyncAvailable = nil
         projectBudgetExecutionAvailable = nil
         projectWorkItemsV2Available = nil
@@ -10374,6 +11258,8 @@ private struct MordeIndependentSendTarget {
         taskAPIAvailable = MordeTaskCapability.taskAPIIsAvailable(capabilities.supported_features)
         autoRoutingAvailable = capabilities.supported_features.contains("conversation_auto_routing_v1")
         conversationDeliveryReceiptsAvailable = capabilities.supported_features.contains("conversation_delivery_receipts_v1")
+        conversationResultReadReceiptsAvailable = capabilities.supported_features.contains("conversation_result_read_receipts_v1")
+        conversationResultConfirmationsAvailable = capabilities.supported_features.contains("conversation_result_confirmations_v1")
         workspaceSyncAvailable = MordeWorkspaceSyncCapability.isAvailable(capabilities.supported_features)
         projectBudgetExecutionAvailable = MordeProjectExecutionCapability.isAvailable(capabilities.supported_features)
         projectWorkItemsV2Available = capabilities.supported_features.contains("project_work_items_v2")
@@ -10468,6 +11354,8 @@ private struct MordeIndependentSendTarget {
         projectConversationLoadGeneration = UUID()
         projectConversationMessagesGeneration = UUID()
         hostControlLoadGenerations = [:]
+        conversationTurnGateLoads = [:]
+        conversationTurnGateLoadGenerations = [:]
         hostRestoreInFlightID = nil
         hostControlActionGeneration = UUID()
         user = nil; hosts = []; sharedHosts = []; workspaces = []; models = []
@@ -10524,6 +11412,8 @@ private struct MordeIndependentSendTarget {
         taskAPIAvailable = nil
         autoRoutingAvailable = nil
         conversationDeliveryReceiptsAvailable = false
+        conversationResultReadReceiptsAvailable = false
+        conversationResultConfirmationsAvailable = false
         workspaceSyncAvailable = nil
         projectBudgetExecutionAvailable = nil
         projectWorkItemsV2Available = nil
@@ -11584,6 +12474,295 @@ private struct MordeIndependentSendTarget {
         return try JSONDecoder().decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
     }
 
+    private func requireSettingsScope() throws -> MordeClientDataScope {
+        guard signedIn, let scope = currentDataScope else {
+            throw NSError(domain: "Morde.Settings", code: 401,
+                          userInfo: [NSLocalizedDescriptionKey: "请先登录 Morde。"])
+        }
+        return scope
+    }
+
+    private func validSettingsForkAnchor(conversationID: String, messageID: String,
+                                         groupID: String, version: Int64, sequence: Int64) -> Bool {
+        MordeProjectPolicy.hasValidConversationID(conversationID) &&
+            messageID.range(of: #"^m[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+            groupID.range(of: #"^m[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+            version >= 1 && sequence >= 1
+    }
+
+    func createSettingsPersonalFork(conversationID: String, messageID: String, groupID: String,
+                                    version: Int64, sequence: Int64, title: String,
+                                    idempotencyKey: String) async throws -> MordeSettingsPersonalForkResponse {
+        let scope = try requireSettingsScope()
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard validSettingsForkAnchor(conversationID: conversationID, messageID: messageID,
+                                      groupID: groupID, version: version, sequence: sequence),
+              currentConversation == conversationID, resourceState(.messages).isLoaded,
+              displayedConversationMessages.contains(where: {
+                  $0.id == messageID && $0.variant_group_id == groupID && $0.variant_version == version &&
+                      $0.sequence == sequence && $0.local_send_status == nil
+              }),
+              cleanTitle.unicodeScalars.count <= 120,
+              idempotencyKey.range(of: #"^[A-Za-z0-9._~-]{8,128}$"#, options: .regularExpression) != nil else {
+            throw URLError(.badURL)
+        }
+        var body: [String: Any] = ["anchor_message_id": messageID,
+                                   "anchor_variant_group_id": groupID,
+                                   "anchor_variant_version": version]
+        if !cleanTitle.isEmpty { body["title"] = cleanTitle }
+        let result: MordeSettingsPersonalForkResponse = try await portalCall(
+            "/api/conversations/\(conversationID)/forks", method: "POST", body: body,
+            key: idempotencyKey, expectedScope: scope)
+        guard scope == currentDataScope,
+              MordeProjectPolicy.hasValidConversationID(result.conversation.id),
+              result.source.conversation_id == conversationID, result.source.message_id == messageID,
+              result.source.variant_group_id == groupID, result.source.variant_version == version,
+              result.source.sequence == sequence, (1...256).contains(result.copied_message_count) else {
+            throw URLError(.cannotParseResponse)
+        }
+        if !conversations.contains(where: { $0.id == result.conversation.id }) {
+            conversations.insert(result.conversation, at: 0)
+        }
+        return result
+    }
+
+    func createSettingsProjectFork(projectID: String, conversationID: String, messageID: String,
+                                   groupID: String, version: Int64, sequence: Int64, title: String,
+                                   idempotencyKey: String) async throws -> MordeSettingsProjectForkResponse {
+        let scope = try requireSettingsScope()
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard MordeProjectPolicy.hasValidID(projectID),
+              validSettingsForkAnchor(conversationID: conversationID, messageID: messageID,
+                                      groupID: groupID, version: version, sequence: sequence),
+              selectedProjectID == projectID, selectedProjectConversationID == conversationID,
+              projectConversationMessagesState.isLoaded,
+              displayedProjectConversationMessages.contains(where: {
+                  $0.id == messageID && $0.variant_group_id == groupID && $0.variant_version == version &&
+                      $0.sequence == sequence && $0.local_send_status == nil
+              }),
+              cleanTitle.unicodeScalars.count <= 120,
+              idempotencyKey.range(of: #"^[A-Za-z0-9._~-]{8,128}$"#, options: .regularExpression) != nil else {
+            throw URLError(.badURL)
+        }
+        var body: [String: Any] = ["anchor_message_id": messageID,
+                                   "anchor_variant_group_id": groupID,
+                                   "anchor_variant_version": version]
+        if !cleanTitle.isEmpty { body["title"] = cleanTitle }
+        let result: MordeSettingsProjectForkResponse = try await portalCall(
+            "/api/projects/\(projectID)/conversations/\(conversationID)/forks", method: "POST",
+            body: body, key: idempotencyKey, expectedScope: scope)
+        guard scope == currentDataScope,
+              MordeProjectPolicy.hasValidConversationID(result.conversation.id),
+              result.conversation.project_id == projectID,
+              result.source.conversation_id == conversationID, result.source.message_id == messageID,
+              result.source.variant_group_id == groupID, result.source.variant_version == version,
+              result.source.sequence == sequence, (1...256).contains(result.copied_message_count) else {
+            throw URLError(.cannotParseResponse)
+        }
+        if selectedProjectID == projectID,
+           !projectConversations.contains(where: { $0.id == result.conversation.id }) {
+            projectConversations.insert(result.conversation, at: 0)
+        }
+        return result
+    }
+
+    func loadSettingsPersonalSkills() async throws -> [MordeSettingsPersonalSkill] {
+        let scope = try requireSettingsScope()
+        let values: [MordeSettingsPersonalSkill] = try await portalCall("/api/skills", expectedScope: scope)
+        guard scope == currentDataScope,
+              values.allSatisfy({ skill in
+                  skill.skill_id.range(of: #"^si_[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+                      skill.version >= 1 && skill.digest.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil &&
+                      (1...80).contains(skill.name.unicodeScalars.count) && skill.description.unicodeScalars.count <= 240 &&
+                      skill.revision >= 1
+              }), Set(values.map(\.skill_id)).count == values.count else { throw URLError(.cannotParseResponse) }
+        return values.sorted {
+            let order = $0.name.localizedCaseInsensitiveCompare($1.name)
+            return order == .orderedSame ? $0.skill_id < $1.skill_id : order == .orderedAscending
+        }
+    }
+
+    func setSettingsPersonalSkillEnabled(_ skill: MordeSettingsPersonalSkill,
+                                        enabled: Bool) async throws -> MordeSettingsPersonalSkill {
+        let scope = try requireSettingsScope()
+        guard skill.skill_id.range(of: #"^si_[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              skill.version >= 1, skill.revision >= 1,
+              skill.digest.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+              skill.enabled != enabled else { throw URLError(.badURL) }
+        let result: MordeSettingsPersonalSkill = try await portalCall(
+            "/api/skills/\(skill.skill_id)/actions", method: "POST",
+            body: ["action": enabled ? "enable" : "disable", "expected_revision": skill.revision],
+            expectedScope: scope)
+        guard scope == currentDataScope, result.skill_id == skill.skill_id,
+              result.version == skill.version, result.digest == skill.digest,
+              result.name == skill.name, result.enabled == enabled, result.revision > skill.revision else {
+            throw URLError(.cannotParseResponse)
+        }
+        return result
+    }
+
+    func loadSettingsProjects() async throws -> [MordeProject] {
+        let scope = try requireSettingsScope()
+        let values: [MordeProject] = try await projectPages("/api/projects", scope: scope)
+        guard scope == currentDataScope, values.allSatisfy(isValidProject),
+              Set(values.map(\.id)).count == values.count else { throw URLError(.cannotParseResponse) }
+        return values
+    }
+
+    func loadSettingsProjectMembers(projectID: String) async throws -> [MordeProjectMember] {
+        let scope = try requireSettingsScope()
+        guard MordeProjectPolicy.hasValidID(projectID) else { throw URLError(.badURL) }
+        let values: [MordeProjectMember] = try await projectPages("/api/projects/\(projectID)/members", scope: scope)
+        guard scope == currentDataScope,
+              values.allSatisfy({ $0.project_id == projectID && MordeProjectPolicy.hasValidUserID($0.user_id) &&
+                  ["owner", "member", "viewer"].contains($0.role) && $0.version > 0 }),
+              Set(values.map(\.user_id)).count == values.count else { throw URLError(.cannotParseResponse) }
+        return values
+    }
+
+    func loadSettingsSkillShares(skillID: String) async throws -> [MordeSettingsSkillShare] {
+        let scope = try requireSettingsScope()
+        guard skillID.range(of: #"^si_[a-z0-9]{7}$"#, options: .regularExpression) != nil else {
+            throw URLError(.badURL)
+        }
+        let values: [MordeSettingsSkillShare] = try await portalCall(
+            "/api/skills/\(skillID)/shares", expectedScope: scope)
+        guard scope == currentDataScope,
+              values.allSatisfy({ share in
+                  share.skill_id == skillID && share.share_id.range(of: #"^ss_[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+                      share.version >= 1 && share.digest.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil &&
+                      MordeProjectPolicy.hasValidID(share.project_id) &&
+                      (share.member_id.isEmpty || MordeProjectPolicy.hasValidUserID(share.member_id)) &&
+                      ["active", "revoked"].contains(share.state) && share.revision >= 1
+              }), Set(values.map(\.share_id)).count == values.count else { throw URLError(.cannotParseResponse) }
+        return values
+    }
+
+    func createSettingsSkillShare(skill: MordeSettingsPersonalSkill, projectID: String,
+                                  idempotencyKey: String) async throws -> MordeSettingsSkillShare {
+        let scope = try requireSettingsScope()
+        guard skill.enabled, skill.revision >= 1, skill.version >= 1,
+              skill.skill_id.range(of: #"^si_[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              MordeProjectPolicy.hasValidID(projectID),
+              idempotencyKey.range(of: #"^[A-Za-z0-9._~-]{8,128}$"#, options: .regularExpression) != nil else {
+            throw URLError(.badURL)
+        }
+        let result: MordeSettingsSkillShare = try await portalCall(
+            "/api/skills/\(skill.skill_id)/shares", method: "POST",
+            body: ["version": skill.version, "expected_skill_revision": skill.revision,
+                   "project_id": projectID], key: idempotencyKey, expectedScope: scope)
+        guard scope == currentDataScope, result.skill_id == skill.skill_id,
+              result.version == skill.version, result.digest == skill.digest,
+              result.project_id == projectID, result.member_id.isEmpty,
+              result.state == "active", result.revision >= 1 else { throw URLError(.cannotParseResponse) }
+        return result
+    }
+
+    func revokeSettingsSkillShare(_ share: MordeSettingsSkillShare, idempotencyKey: String) async throws -> MordeSettingsSkillShare {
+        let scope = try requireSettingsScope()
+        guard share.state == "active", share.revision >= 1,
+              share.share_id.range(of: #"^ss_[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              share.skill_id.range(of: #"^si_[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              idempotencyKey.range(of: #"^[A-Za-z0-9._~-]{8,128}$"#, options: .regularExpression) != nil else {
+            throw URLError(.badURL)
+        }
+        let result: MordeSettingsSkillShare = try await portalCall(
+            "/api/skills/\(share.skill_id)/shares/\(share.share_id)", method: "DELETE",
+            body: ["expected_revision": share.revision], key: idempotencyKey, expectedScope: scope)
+        guard scope == currentDataScope, result.skill_id == share.skill_id,
+              result.share_id == share.share_id, result.state == "revoked",
+              result.revision >= share.revision else { throw URLError(.cannotParseResponse) }
+        return result
+    }
+
+    func loadSettingsVaultSecrets() async throws -> [MordeSettingsVaultSecret] {
+        let scope = try requireSettingsScope()
+        let values: [MordeSettingsVaultSecret] = try await portalCall("/api/vault/secrets", expectedScope: scope)
+        guard scope == currentDataScope,
+              values.allSatisfy({ secret in
+                  secret.id.range(of: #"^v[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+                      (1...80).contains(secret.name.unicodeScalars.count) && secret.version >= 1 &&
+                      ["active", "revoked"].contains(secret.status) &&
+                      ["host", "device", "workspace"].contains(secret.scope.target_kind) &&
+                      secret.scope.target_id.unicodeScalars.count == 8 &&
+                      ["computer.observe", "computer.operate", "host.command", "workspace.read", "workspace.write",
+                       "workspace.sync", "workspace.restore"].contains(secret.scope.capability) &&
+                      ["api_key", "access_token", "refresh_token", "password", "ssh_private_key", "signing_secret",
+                       "service_identity"].contains(secret.scope.purpose) && validSettingsVaultScope(secret.scope)
+              }), Set(values.map(\.id)).count == values.count else { throw URLError(.cannotParseResponse) }
+        return values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private func validSettingsVaultScope(_ scope: MordeSettingsVaultScope) -> Bool {
+        guard scope.target_id.unicodeScalars.count == 8,
+              ["api_key", "access_token", "refresh_token", "password", "ssh_private_key", "signing_secret",
+               "service_identity"].contains(scope.purpose) else { return false }
+        switch scope.target_kind {
+        case "host": return ["computer.observe", "computer.operate", "host.command"].contains(scope.capability)
+        case "device": return ["computer.observe", "computer.operate"].contains(scope.capability)
+        case "workspace": return ["workspace.read", "workspace.write", "workspace.sync", "workspace.restore"].contains(scope.capability)
+        default: return false
+        }
+    }
+
+    func createSettingsVaultSecret(name: String, scope vaultScope: MordeSettingsVaultScope,
+                                   value: String, idempotencyKey: String) async throws -> MordeSettingsVaultMutation {
+        let scope = try requireSettingsScope()
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...80).contains(cleanName.unicodeScalars.count), validSettingsVaultScope(vaultScope),
+              (1...32_768).contains(value.utf8.count),
+              idempotencyKey.range(of: #"^[A-Za-z0-9._~-]{8,128}$"#, options: .regularExpression) != nil else {
+            throw URLError(.badURL)
+        }
+        let result: MordeSettingsVaultMutation = try await portalCall(
+            "/api/vault/secrets", method: "POST",
+            body: ["name": cleanName, "scope": ["target_kind": vaultScope.target_kind,
+                "target_id": vaultScope.target_id, "capability": vaultScope.capability,
+                "purpose": vaultScope.purpose], "value": value],
+            key: idempotencyKey, expectedScope: scope)
+        guard scope == currentDataScope, result.secret.status == "active",
+              result.secret.scope == vaultScope, result.secret.name == cleanName,
+              result.secret.version >= 1 else { throw URLError(.cannotParseResponse) }
+        return result
+    }
+
+    func rotateSettingsVaultSecret(_ secret: MordeSettingsVaultSecret, value: String,
+                                   idempotencyKey: String) async throws -> MordeSettingsVaultMutation {
+        let scope = try requireSettingsScope()
+        guard secret.status == "active", secret.version >= 1,
+              secret.id.range(of: #"^v[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              (1...32_768).contains(value.utf8.count), validSettingsVaultScope(secret.scope),
+              idempotencyKey.range(of: #"^[A-Za-z0-9._~-]{8,128}$"#, options: .regularExpression) != nil else {
+            throw URLError(.badURL)
+        }
+        let result: MordeSettingsVaultMutation = try await portalCall(
+            "/api/vault/secrets/\(secret.id)", method: "PUT",
+            body: ["expected_version": secret.version, "value": value],
+            key: idempotencyKey, expectedScope: scope)
+        guard scope == currentDataScope, result.secret.id == secret.id,
+              result.secret.status == "active", result.secret.version > secret.version,
+              result.secret.scope == secret.scope else { throw URLError(.cannotParseResponse) }
+        return result
+    }
+
+    func revokeSettingsVaultSecret(_ secret: MordeSettingsVaultSecret,
+                                  idempotencyKey: String) async throws -> MordeSettingsVaultMutation {
+        let scope = try requireSettingsScope()
+        guard secret.status == "active", secret.version >= 1,
+              secret.id.range(of: #"^v[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              validSettingsVaultScope(secret.scope),
+              idempotencyKey.range(of: #"^[A-Za-z0-9._~-]{8,128}$"#, options: .regularExpression) != nil else {
+            throw URLError(.badURL)
+        }
+        let result: MordeSettingsVaultMutation = try await portalCall(
+            "/api/vault/secrets/\(secret.id)", method: "DELETE",
+            body: ["expected_version": secret.version], key: idempotencyKey, expectedScope: scope)
+        guard scope == currentDataScope, result.secret.id == secret.id,
+              result.secret.status == "revoked", result.secret.version >= secret.version,
+              result.secret.scope == secret.scope else { throw URLError(.cannotParseResponse) }
+        return result
+    }
+
     private func executionAttemptStorageKey(_ scope: MordeClientDataScope) -> String {
         "morde.pendingExecutionControl.\(scope.storageKey)"
     }
@@ -11750,6 +12929,7 @@ private struct MordeIndependentSendTarget {
             guard let next = page.next_cursor else {
                 var snapshots: [MordeTask] = []
                 for summary in summaries {
+                    observeTaskPrivacy(summary)
                     let snapshot: MordeTask
                     do {
                         snapshot = try await call("/api/tasks/\(summary.id)")
@@ -11769,6 +12949,10 @@ private struct MordeIndependentSendTarget {
                           snapshotSequence >= max(summarySequence, taskPageDetails[summary.id]?.event_sequence ?? 0) else {
                         throw URLError(.cannotParseResponse)
                     }
+                    if taskConversationDeliveryBlocked(snapshot) && !snapshot.isConversationDeliveryBlocked {
+                        throw CancellationError()
+                    }
+                    observeTaskPrivacy(snapshot)
                     snapshots.append(snapshot)
                 }
                 guard taskAccessFence.token == accessToken else { throw CancellationError() }
@@ -11788,13 +12972,15 @@ private struct MordeIndependentSendTarget {
                                                conversationID: String, scope: MordeClientDataScope) async -> [MordeTask] {
         var result = tasks
         let existing = Set(tasks.map(\.id))
-        for old in previous where old.result_message_pending == true && !existing.contains(old.id) {
+        for old in previous where (old.result_message_pending == true || taskConversationDeliveryBlocked(old)) && !existing.contains(old.id) {
             do {
                 let snapshot: MordeTask = try await call("/api/tasks/\(old.id)")
                 guard scope == currentDataScope, snapshot.id == old.id, snapshot.conversation_id == conversationID,
                       (snapshot.event_sequence ?? -1) >= max(old.event_sequence ?? -1,
                                                                taskPageDetails[old.id]?.event_sequence ?? -1) else { continue }
-                if snapshot.result_message_pending == true || snapshot.result_message_published == true { result.append(snapshot) }
+                if taskConversationDeliveryBlocked(snapshot) && !snapshot.isConversationDeliveryBlocked { continue }
+                observeTaskPrivacy(snapshot)
+                if snapshot.isConversationDeliveryBlocked || snapshot.result_message_pending == true || snapshot.result_message_published == true { result.append(snapshot) }
             } catch {
                 let failure = error as NSError
                 if scope == currentDataScope && failure.domain == "Morde" && [403, 404].contains(failure.code) {
@@ -12090,6 +13276,8 @@ private struct MordeIndependentSendTarget {
         loadingEarlierProjectMessages = false
         earlierProjectMessagesError = nil
         projectConversationMessages = []
+        conversationTurnGateLoads = conversationTurnGateLoads.filter { $0.key.hasPrefix("personal:") }
+        conversationTurnGateLoadGenerations = conversationTurnGateLoadGenerations.filter { $0.key.hasPrefix("personal:") }
     }
 
     private func clearProjectConversationMessageAccess(_ error: Error) {
@@ -12214,6 +13402,10 @@ private struct MordeIndependentSendTarget {
             $0.conversation_id == conversationID && $0.task_id.map(activeIDs.contains) == true
         }
         for task in tasks where task.conversation_id == conversationID {
+            if taskConversationDeliveryBlocked(task) {
+                snapshots = MordeTaskPrivacyFence.visibleMessages(snapshots, blockedTaskIDs: [task.id])
+                continue
+            }
             let assistantSnapshot = MordeTaskSnapshotMessageMerge.reconcilingStreamingSnapshot(
                 task.assistant_message, taskStatus: task.status)
             snapshots.removeAll {
@@ -12242,6 +13434,8 @@ private struct MordeIndependentSendTarget {
             try? await Task.sleep(nanoseconds: delay)
             if Task.isCancelled { return }
             await loadProjectConversationMessages(projectID: projectID, conversationID: conversationID)
+            await refreshVisibleTerminalTaskPrivacy(projectConversationMessages.map(\.clientMessage) + projectAssistantSnapshots,
+                                                    conversationID: conversationID, scope: scope)
         }
     }
 
@@ -14209,7 +15403,10 @@ private struct MordeIndependentSendTarget {
             await loadResource(.tasks, generation: generation, fetch: {
                 let page: MordePage<MordeTask> = try await self.call("/api/tasks?limit=100")
                 return page.items
-            }, apply: { self.tasks = $0 }, clear: { self.tasks = [] })
+            }, apply: { values in
+                for task in values { self.observeTaskPrivacy(task) }
+                self.tasks = values.filter { !self.taskConversationDeliveryBlocked($0) || $0.isConversationDeliveryBlocked }
+            }, clear: { self.tasks = [] })
             var notificationsCursor: String?
             await loadResource(.notifications, generation: generation, fetch: {
                 let page: MordePage<MordeNotification> = try await self.call("/api/notifications?limit=100")
@@ -14450,6 +15647,10 @@ private struct MordeIndependentSendTarget {
         messageHistoryError = nil
         self.followsMainConversation = followsMain
         let selectedTaskID = currentConversation == id ? currentTask?.id : nil
+        if currentConversation != id {
+            conversationTurnGateLoads = conversationTurnGateLoads.filter { !$0.key.hasPrefix("personal:") }
+            conversationTurnGateLoadGenerations = conversationTurnGateLoadGenerations.filter { !$0.key.hasPrefix("personal:") }
+        }
         currentConversation = id
         saveRecentConversation(id)
         messages = []
@@ -14508,7 +15709,7 @@ private struct MordeIndependentSendTarget {
     }
 
     private var conversationMessageKindCapabilityHeaders: [String: String] {
-        ["X-Morde-Conversation-Message-Kinds": "task_start_plan"]
+        ["X-Morde-Conversation-Message-Kinds": "task_start_plan,task_progress"]
     }
 
     private func conversationMessagesPath(id: String, cursor: String? = nil) -> String? {
@@ -14527,6 +15728,146 @@ private struct MordeIndependentSendTarget {
     func retryCurrentConversationMessages() async {
         guard let id = currentConversation else { return }
         await showConversation(id, followsMain: followsMainConversation)
+    }
+
+    func conversationTurnGateLoad(for message: MordeClientMessage,
+                                  projectID: String? = nil) -> MordeConversationTurnGateLoad? {
+        guard let conversationID = message.conversation_id,
+              let key = MordeConversationTurnGatePolicy.messageKey(projectID: projectID,
+                  conversationID: conversationID, messageID: message.id) else { return nil }
+        return conversationTurnGateLoads[key]
+    }
+
+    func loadConversationTurnGates(for message: MordeClientMessage, projectID: String? = nil,
+                                   force: Bool = false) async {
+        guard let scope = currentDataScope, let conversationID = message.conversation_id,
+              MordeConversationTurnGatePolicy.isEligibleMessage(message, conversationID: conversationID,
+                  currentActorID: user?.id),
+              let key = MordeConversationTurnGatePolicy.messageKey(projectID: projectID,
+                  conversationID: conversationID, messageID: message.id),
+              let path = MordeConversationTurnGatePolicy.listPath(projectID: projectID,
+                  conversationID: conversationID, messageID: message.id) else { return }
+        if let projectID {
+            guard selectedProjectID == projectID, selectedProjectConversationID == conversationID,
+                  projectConversationMessages.contains(where: { $0.id == message.id && $0.actor_id == user?.id &&
+                      $0.routing_status == "waiting_user" && $0.local_send_status == nil }) else { return }
+        } else {
+            guard currentConversation == conversationID,
+                  messages.contains(where: { $0.id == message.id && $0.actor_id == user?.id &&
+                      $0.routing_status == "waiting_user" && $0.local_send_status == nil }) else { return }
+        }
+        if !force, let current = conversationTurnGateLoads[key], current.status != .failed { return }
+
+        let generation = UUID()
+        conversationTurnGateLoadGenerations[key] = generation
+        let submitted = conversationTurnGateLoads[key]?.gates.filter { $0.status == "answered" } ?? []
+        conversationTurnGateLoads[key] = MordeConversationTurnGateLoad(status: .loading, gates: submitted)
+        do {
+            let page: MordeConversationTurnGatePage
+            if let projectID {
+                page = try await portalCall(path, expectedScope: scope)
+            } else {
+                page = try await call(path)
+            }
+            guard conversationTurnGateLoadGenerations[key] == generation, scope == currentDataScope,
+                  turnGateMessageIsCurrent(messageID: message.id, conversationID: conversationID,
+                                           projectID: projectID) else { return }
+            guard let pending = MordeConversationTurnGatePolicy.validatedClarifications(page.items) else {
+                throw URLError(.cannotParseResponse)
+            }
+            let hasFinalReply = turnGateMessageHasFinalReply(messageID: message.id,
+                conversationID: conversationID, projectID: projectID)
+            var merged = pending
+            if !hasFinalReply {
+                let pendingIDs = Set(pending.map(\.gate_id))
+                merged += submitted.filter { !pendingIDs.contains($0.gate_id) }
+            }
+            conversationTurnGateLoads[key] = MordeConversationTurnGateLoad(status: .loaded, gates: merged)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard conversationTurnGateLoadGenerations[key] == generation, scope == currentDataScope else { return }
+            conversationTurnGateLoads[key] = MordeConversationTurnGateLoad(status: .failed, gates: submitted)
+        }
+    }
+
+    @discardableResult
+    func answerConversationTurnGate(_ gate: MordeConversationTurnGate, message: MordeClientMessage,
+                                    projectID: String? = nil, answer: String,
+                                    idempotencyKey: String) async -> Bool {
+        let cleanAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let scope = currentDataScope, let conversationID = message.conversation_id,
+              MordeConversationTurnGatePolicy.isEligibleMessage(message, conversationID: conversationID,
+                  currentActorID: user?.id),
+              MordeConversationTurnGatePolicy.canSubmitAnswer(cleanAnswer, for: gate),
+              idempotencyKey.range(of: #"^[A-Za-z0-9._~-]{8,128}$"#, options: .regularExpression) != nil,
+              let key = MordeConversationTurnGatePolicy.messageKey(projectID: projectID,
+                  conversationID: conversationID, messageID: message.id),
+              let path = MordeConversationTurnGatePolicy.responsePath(projectID: projectID,
+                  conversationID: conversationID, messageID: message.id, gateID: gate.gate_id),
+              let loaded = conversationTurnGateLoads[key], loaded.status == .loaded,
+              loaded.gates.contains(where: { $0.gate_id == gate.gate_id && $0.version == gate.version &&
+                  MordeConversationTurnGatePolicy.isPendingClarification($0) }) else { return false }
+        if let projectID {
+            guard selectedProjectID == projectID, selectedProjectConversationID == conversationID,
+                  projectConversationMessages.contains(where: { $0.id == message.id && $0.actor_id == user?.id &&
+                      $0.routing_status == "waiting_user" && $0.local_send_status == nil }) else { return false }
+        } else {
+            guard currentConversation == conversationID,
+                  messages.contains(where: { $0.id == message.id && $0.actor_id == user?.id &&
+                      $0.routing_status == "waiting_user" && $0.local_send_status == nil }) else { return false }
+        }
+        do {
+            let result: MordeConversationTurnGateResponse
+            if let projectID {
+                result = try await portalCall(path, method: "POST",
+                    body: ["version": gate.version, "answer": cleanAnswer], key: idempotencyKey,
+                    expectedScope: scope)
+            } else {
+                result = try await call(path, method: "POST",
+                    body: ["version": gate.version, "answer": cleanAnswer], key: idempotencyKey)
+            }
+            guard scope == currentDataScope, turnGateMessageIsCurrent(messageID: message.id,
+                  conversationID: conversationID, projectID: projectID),
+                  result.gate_id == gate.gate_id, result.version == gate.version,
+                  result.kind == "clarification", result.status == "answered" else { return false }
+            guard let latest = conversationTurnGateLoads[key], latest.status == .loaded,
+                  let index = latest.gates.firstIndex(where: { $0.gate_id == gate.gate_id && $0.version == gate.version }) else {
+                return false
+            }
+            var updated = latest.gates
+            updated[index] = updated[index].markedAnswered()
+            conversationTurnGateLoads[key] = MordeConversationTurnGateLoad(status: .loaded, gates: updated)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func turnGateMessageIsCurrent(messageID: String, conversationID: String,
+                                         projectID: String?) -> Bool {
+        if let projectID {
+            return selectedProjectID == projectID && selectedProjectConversationID == conversationID &&
+                projectConversationMessages.contains(where: { $0.id == messageID && $0.conversation_id == conversationID })
+        }
+        return currentConversation == conversationID && messages.contains(where: {
+            $0.id == messageID && $0.conversation_id == conversationID
+        })
+    }
+
+    private func turnGateMessageHasFinalReply(messageID: String, conversationID: String,
+                                              projectID: String?) -> Bool {
+        let transcript: [MordeClientMessage]
+        if let projectID {
+            guard selectedProjectID == projectID, selectedProjectConversationID == conversationID else { return false }
+            transcript = projectConversationMessages.filter { $0.conversation_id == conversationID }.map(\.clientMessage)
+        } else {
+            guard currentConversation == conversationID else { return false }
+            transcript = messages.filter { $0.conversation_id == conversationID }
+        }
+        let ordered = orderedConversationMessages(transcript)
+        guard let index = ordered.firstIndex(where: { $0.id == messageID }) else { return false }
+        return ordered.dropFirst(index + 1).contains { $0.role == "assistant" && $0.displayStatus == "completed" }
     }
 
     func loadEarlierMessages() async {
@@ -15199,6 +16540,8 @@ private struct MordeIndependentSendTarget {
 
     @discardableResult private func upsertConversationTask(_ task: MordeTask) -> Bool {
         guard task.conversation_id == currentConversation else { return false }
+        if taskConversationDeliveryBlocked(task) && !task.isConversationDeliveryBlocked { return false }
+        observeTaskPrivacy(task)
         if let index = conversationTasks.firstIndex(where: { $0.id == task.id }) {
             guard (task.event_sequence ?? -1) >= (conversationTasks[index].event_sequence ?? -1) else { return false }
             conversationTasks[index] = task
@@ -15296,6 +16639,7 @@ private struct MordeIndependentSendTarget {
             } catch {
                 // Task status is optional for reading conversation messages.
             }
+            await refreshVisibleTerminalTaskPrivacy(messages, conversationID: conversationID, scope: scope)
             let delay: UInt64 = conversationTasks.contains(where: {
                 $0.result_message_pending == true || $0.result_message_published == true
             })
@@ -19969,6 +21313,56 @@ private struct MordeRoot: View {
         return MordeAgentMessageStatusPresentation.processingMessageIDs(
             messages: client.displayedConversationMessages.filter { $0.conversation_id == conversationID }, tasks: tasks)
     }
+
+    @ViewBuilder
+    private func conversationTurnGateSection(for message: MordeClientMessage,
+                                             projectID: String? = nil,
+                                             refreshToken: String) -> some View {
+        if let conversationID = message.conversation_id,
+           MordeConversationTurnGatePolicy.isEligibleMessage(message, conversationID: conversationID,
+               currentActorID: client.user?.id) {
+            let load = client.conversationTurnGateLoad(for: message, projectID: projectID)
+            VStack(alignment: .leading, spacing: 8) {
+                switch load?.status {
+                case .loading, nil:
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在读取待回答问题…").font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(NanoMuseTones.hairline))
+                case .failed:
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("无法读取这条消息的待回答问题。")
+                            .font(.footnote).foregroundStyle(NanoMuseTones.warning)
+                        Button("重试读取") {
+                            Task { await client.loadConversationTurnGates(for: message, projectID: projectID, force: true) }
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("morde.turnGate.retryLoad.\(message.id)")
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(NanoMuseTones.hairline))
+                case .loaded:
+                    ForEach(load?.gates.filter { $0.kind == "clarification" } ?? []) { gate in
+                        MordeConversationTurnGateCard(gate: gate) { answer, idempotencyKey in
+                            await client.answerConversationTurnGate(gate, message: message, projectID: projectID,
+                                answer: answer, idempotencyKey: idempotencyKey)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 6)
+            .task(id: refreshToken) {
+                await client.loadConversationTurnGates(for: message, projectID: projectID, force: true)
+            }
+        }
+    }
+
     private var canQueueConversationFollowUp: Bool {
         guard let task = currentConversationTask else { return false }
         return ["queued", "running"].contains(task.status)
@@ -20333,6 +21727,7 @@ private struct MordeRoot: View {
     }
     private var conversationContent: some View {
         ScrollViewReader { proxy in
+            GeometryReader { viewport in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     LazyVStack(alignment: .leading, spacing: 18) {
@@ -20380,6 +21775,10 @@ private struct MordeRoot: View {
                         ForEach(client.displayedConversationMessages) { message in
                             let receipts = conversationReceiptScenePhase == .active
                                 ? client.displayedFinalReceipts(message) : []
+                            let readReceipts = conversationReceiptScenePhase == .active
+                                ? client.displayedFinalReadReceipts(message) : []
+                            let confirmationItems = conversationReceiptScenePhase == .active
+                                ? client.displayedFinalResultConfirmationItems(message) : []
                             let receiptScope = client.taskPageScopeKey
                             let isLatestMessage = message.id == client.displayedConversationMessages.last?.id
                             let pending = client.pendingMessages.first { $0.id == message.client_message_id }
@@ -20416,6 +21815,19 @@ private struct MordeRoot: View {
                                 },
                                 onAttachmentPreview: previewChatAttachment)
                                 .id(message.id)
+                                .background {
+                                    if readReceipts.isEmpty {
+                                        Color.clear
+                                    } else {
+                                        GeometryReader { proxy in
+                                            MordeTaskResultReadReceiptProbe(frame: proxy.frame(in: .global),
+                                                viewport: viewport.frame(in: .global), receipts: readReceipts) { receipt in
+                                                    await client.recordDisplayedResultReadReceipt(receipt, projectID: nil,
+                                                                                                  expectedScopeKey: receiptScope)
+                                                }
+                                        }
+                                    }
+                                }
                                 .task(id: receipts.map { [receiptScope ?? "", String(client.conversationReceiptReconnectGeneration),
                                                $0.taskID, String($0.revision), $0.messageID] }) {
                                     for receipt in receipts {
@@ -20424,6 +21836,8 @@ private struct MordeRoot: View {
                                 }
                                 .onAppear { if isLatestMessage { latestMessageVisible = true } }
                                 .onDisappear { if isLatestMessage { latestMessageVisible = false } }
+                            conversationTurnGateSection(for: message,
+                                refreshToken: "\(message.id):\(message.routing_status ?? ""):\(client.displayedConversationMessages.last?.id ?? "")")
                             MordeConversationVariantControls(message: message,
                                 versions: client.variantVersions(for: message),
                                 selectedVersion: client.selectedVariantVersion(for: message),
@@ -20438,9 +21852,18 @@ private struct MordeRoot: View {
                                                                                        content: content,
                                                                                        retryPending: retryPending) }
                                 })
+                            if !confirmationItems.isEmpty {
+                                MordeTaskResultConfirmationCards(rows: confirmationItems.map { item in
+                                    MordeTaskResultConfirmationRow(id: item.id, taskID: item.receipt.taskID,
+                                        title: item.title, confirmed: item.confirmed) {
+                                            try await client.confirmDisplayedTaskResult(item, projectID: nil,
+                                                                                       expectedScopeKey: receiptScope)
+                                        }
+                                })
+                            }
                         }
                         ForEach(client.conversationTasks.filter { $0.conversation_id == client.currentConversation }) { task in
-                            if let scopeKey = client.taskPageScopeKey,
+                            if !client.taskConversationDeliveryBlocked(task), let scopeKey = client.taskPageScopeKey,
                                let request = task.actionablePersonalClarification(
                                 actorID: client.user?.id, conversationID: client.currentConversation) {
                                 MordeChatClarificationCard(task: task, request: request, busy: client.busy,
@@ -20585,6 +22008,7 @@ private struct MordeRoot: View {
             .modifier(NanoMuseComposerHost(
                 stack: AnyView(conversationComposerStack), popup: AnyView(EmptyView()),
                 overlay: bottomOverlay, columnHeight: $composerColumnHeight, fade: false))
+            }
         }
         .background(ChatColors.background.ignoresSafeArea())
         .nmOnChange(of: taskSpeech.state) { state in
@@ -20689,21 +22113,27 @@ private struct MordeRoot: View {
     }
 
     private func conversationTaskCard(_ task: MordeTask) -> some View {
-        let showDetailedReason = task.status == "waiting_user" &&
+        let blocked = client.taskConversationDeliveryBlocked(task)
+        let showDetailedReason = !blocked && task.status == "waiting_user" &&
             ["model_context_limit", "computer_target_changed", "workspace_target_changed", "project_recovery_unavailable"].contains(task.waiting_reason ?? "")
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label(AppLocalized("Task"), systemImage: "checklist")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(showDetailedReason ? AppLocalized("Waiting for you") : task.statusLabel)
+                Text(blocked ? AppLocalized("Task result delivery interrupted") : showDetailedReason ? AppLocalized("Waiting for you") : task.statusLabel)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(NanoMuseTones.secondaryText)
             }
-            if showDetailedReason {
+            if blocked {
+                Text(AppLocalized("Task result delivery was interrupted because privacy settings changed. Start a new empty conversation and describe your request again."))
+                    .font(.footnote).foregroundStyle(NanoMuseTones.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if showDetailedReason {
                 Text(task.statusLabel).font(.footnote).foregroundStyle(NanoMuseTones.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if !blocked {
             let validationState = MIFTaskValidationPresentation.state(for: task.validation)
             Text(MIFTaskValidationPresentation.label(for: task.validation))
                 .font(.caption.weight(.semibold))
@@ -20718,6 +22148,7 @@ private struct MordeRoot: View {
                 .fixedSize(horizontal: false, vertical: true)
             if let externalWait = task.currentExternalWait {
                 MordeTaskExternalWaitCard(display: externalWait)
+            }
             }
             NavigationLink(value: MordeDesignRoute.task(task.id)) {
                 Label(AppLocalized("Open task details and activity"),
@@ -21553,13 +22984,18 @@ private struct MordeUnconfirmedMessageCard: View {
 }
 
 private enum MordeDesignSettingsDestination: String, CaseIterable, Identifiable {
-    case account, personalMemory, connectors, devices, credentials, permissions, approvalRules, notifications, appearance, about
+    case account, personalMemory, automation, conversationBranches, skillSharing, vault
+    case connectors, devices, credentials, permissions, approvalRules, notifications, appearance, about
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .account: AppLocalized("账号")
         case .personalMemory: AppLocalized("记忆与规则")
+        case .automation: "事件、监控与跟进"
+        case .conversationBranches: "会话分支"
+        case .skillSharing: "技能共享"
+        case .vault: "密钥保险库"
         case .connectors: AppLocalized("连接器")
         case .devices: AppLocalized("设备")
         case .credentials: AppLocalized("安全凭证")
@@ -21599,6 +23035,13 @@ private struct MordeDesignSettingsRoot: View {
                     sectionTitle("账号与连接", top: 8)
                     settingRow(.account, value: client.user?.name)
                     if client.signedIn { settingRow(.personalMemory) }
+                    if client.signedIn { settingRow(.automation) }
+                    if client.signedIn {
+                        sectionTitle("会话与个人能力")
+                        settingRow(.conversationBranches)
+                        settingRow(.skillSharing)
+                        settingRow(.vault)
+                    }
                     settingRow(.connectors)
                     settingRow(.devices)
                     settingRow(.credentials)
@@ -22324,6 +23767,14 @@ private struct MordeDesignSettingsDetail: View {
             MordeAccountSettingsView()
         case .personalMemory:
             MordePersonalMemoryManagementView()
+        case .automation:
+            MIFAutomationRoom()
+        case .conversationBranches:
+            MordeConversationBranchesSettingsView()
+        case .skillSharing:
+            MordeSkillSharingSettingsView()
+        case .vault:
+            MordeVaultSettingsView()
         case .devices:
             MordeClientInstallationsSettingsView()
         case .credentials:
@@ -22342,6 +23793,2345 @@ private struct MordeDesignSettingsDetail: View {
                 .foregroundStyle(NanoMuseTones.secondaryText)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityIdentifier("morde.settings.unavailable.\(destination.rawValue)")
+        }
+    }
+}
+
+private enum MordeResultReadVisibility {
+    static func isReadable(_ frame: CGRect, inside viewport: CGRect) -> Bool {
+        guard frame.width > 0, frame.height > 0, viewport.width > 0, viewport.height > 0 else { return false }
+        let visibleFrame = frame.intersection(viewport).intersection(UIScreen.main.bounds)
+        guard !visibleFrame.isNull else { return false }
+        return visibleFrame.width >= min(frame.width, 320) * 0.55 &&
+            visibleFrame.height >= min(frame.height, 240) * 0.55
+    }
+}
+
+private struct MordeResultReadVisibilityProbe: View {
+    @ObservedObject private var client = MordeClient.shared
+    let frame: CGRect
+    let viewport: CGRect
+    let receipts: [MordeConversationFinalReceipt]
+    let projectID: String?
+    let expectedScopeKey: String?
+    @State private var latestFrame = CGRect.zero
+    @State private var latestViewport = CGRect.zero
+
+    private var visible: Bool { MordeResultReadVisibility.isReadable(frame, inside: viewport) }
+    private var taskKey: String {
+        let receiptKeys = receipts.map { "\($0.taskID):\($0.revision):\($0.messageID)" }.joined(separator: ",")
+        return "\(visible)|\(expectedScopeKey ?? "")|\(projectID ?? "personal")|\(receiptKeys)"
+    }
+
+    var body: some View {
+        Color.clear
+            .frame(width: 1, height: 1)
+            .onChange(of: frame) { latestFrame = $0 }
+            .onChange(of: viewport) { latestViewport = $0 }
+            .task(id: taskKey) {
+                guard visible, !receipts.isEmpty else { return }
+                do { try await Task.sleep(nanoseconds: 1_200_000_000) } catch { return }
+                let currentFrame = latestFrame == .zero ? frame : latestFrame
+                let currentViewport = latestViewport == .zero ? viewport : latestViewport
+                guard MordeResultReadVisibility.isReadable(currentFrame, inside: currentViewport),
+                      UIApplication.shared.applicationState == .active else { return }
+                for receipt in receipts {
+                    await client.recordDisplayedResultReadReceipt(receipt, projectID: projectID,
+                                                                  expectedScopeKey: expectedScopeKey)
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+private struct MordeTaskResultConfirmationControls: View {
+    @ObservedObject private var client = MordeClient.shared
+    let items: [MordeTaskResultConfirmationItem]
+    let projectID: String?
+    let expectedScopeKey: String?
+    @State private var confirmingItemID: String?
+    @State private var confirmedItemIDs = Set<String>()
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("确认只表示你已收到结果，不代表结果已通过验收。")
+                .font(.caption)
+                .foregroundStyle(NanoMuseTones.secondaryText)
+            ForEach(items) { item in
+                HStack(spacing: 8) {
+                    if items.count > 1 {
+                        Text(item.title.isEmpty ? "任务" : item.title)
+                            .font(.caption)
+                            .lineLimit(2)
+                    }
+                    if item.confirmed || confirmedItemIDs.contains(item.id) {
+                        Label("已确认收到", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(NanoMuseTones.secondaryText)
+                            .accessibilityIdentifier("morde.chat.task-result.confirmed.\(item.receipt.taskID)")
+                    } else {
+                        Button {
+                            confirmingItemID = item.id
+                            errorMessage = nil
+                            Task {
+                                do {
+                                    try await client.confirmDisplayedTaskResult(item, projectID: projectID,
+                                                                                expectedScopeKey: expectedScopeKey)
+                                    confirmedItemIDs.insert(item.id)
+                                } catch {
+                                    errorMessage = "暂时无法记录确认，请重试。"
+                                }
+                                confirmingItemID = nil
+                            }
+                        } label: {
+                            if confirmingItemID == item.id {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("确认收到结果")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(confirmingItemID != nil)
+                        .accessibilityIdentifier("morde.chat.task-result.confirm.\(item.receipt.taskID)")
+                    }
+                }
+            }
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(NanoMuseTones.dangerInk)
+                    .accessibilityIdentifier("morde.chat.task-result.confirm.error")
+            }
+        }
+        .padding(.leading, 48)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private enum MordeSettingsForkScope: String, CaseIterable, Identifiable {
+    case personal, project
+    var id: String { rawValue }
+    var title: String { self == .personal ? "个人会话" : "项目会话" }
+}
+
+private struct MordeSettingsForkAnchor: Identifiable {
+    let messageID: String
+    let groupID: String
+    let version: Int64
+    let sequence: Int64
+    let role: String
+    let preview: String
+
+    var id: String { "\(messageID):\(groupID):\(version)" }
+
+    init?(message: MordeClientMessage) {
+        guard ["user", "assistant"].contains(message.role),
+              let groupID = message.variant_group_id, let version = message.variant_version,
+              let sequence = message.sequence, sequence > 0, version > 0,
+              message.local_send_status == nil,
+              message.id.range(of: #"^m[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              groupID.range(of: #"^m[a-z0-9]{7}$"#, options: .regularExpression) != nil else { return nil }
+        messageID = message.id
+        self.groupID = groupID
+        self.version = version
+        self.sequence = sequence
+        role = message.role == "user" ? "你" : "Morde"
+        preview = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+private struct MordeConversationBranchesSettingsView: View {
+    @ObservedObject private var client = MordeClient.shared
+    @State private var scope: MordeSettingsForkScope = .personal
+    @State private var selectedAnchorID = ""
+    @State private var title = ""
+    @State private var isWorking = false
+    @State private var errorMessage: String?
+    @State private var noticeMessage: String?
+    @State private var pendingFingerprint: String?
+    @State private var pendingIdempotencyKey: String?
+
+    private var personalConversation: MordeConversation? {
+        guard let id = client.currentConversation,
+              MordeProjectPolicy.hasValidConversationID(id) else { return nil }
+        return client.conversations.first(where: { $0.id == id })
+    }
+
+    private var personalConversationID: String? {
+        guard let id = client.currentConversation, MordeProjectPolicy.hasValidConversationID(id) else { return nil }
+        return id
+    }
+
+    private var projectConversation: MordeProjectConversation? {
+        guard let projectID = client.selectedProjectID, let conversationID = client.selectedProjectConversationID,
+              client.projectBudgetExecutionAvailable == true else { return nil }
+        return client.projectConversations.first(where: { $0.id == conversationID && $0.project_id == projectID })
+    }
+
+    private var anchors: [MordeSettingsForkAnchor] {
+        let messages = scope == .personal
+            ? client.displayedConversationMessages
+            : client.displayedProjectConversationMessages.map(\.clientMessage)
+        return messages.compactMap(MordeSettingsForkAnchor.init(message:))
+    }
+
+    private var sourceConversationID: String? {
+        scope == .personal ? personalConversationID : projectConversation?.id
+    }
+
+    private var selectedAnchor: MordeSettingsForkAnchor? {
+        anchors.first(where: { $0.id == selectedAnchorID })
+    }
+
+    private var sourceTitle: String {
+        if scope == .personal { return personalConversation?.title ?? "个人会话" }
+        return projectConversation?.title ?? "项目会话"
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Picker("分支来源", selection: $scope) {
+                    ForEach(MordeSettingsForkScope.allCases) { item in Text(item.title).tag(item) }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("morde.settings.branches.scope")
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("来源会话").font(.subheadline.weight(.semibold))
+                    Text(sourceConversationID == nil ? sourceUnavailableText :
+                        (scope == .personal ? (personalConversation?.title ?? "当前个人会话") : sourceTitle))
+                        .font(.body).foregroundStyle(NanoMuseTones.secondaryText)
+                    Text("请先在聊天中打开要分支的会话。选择一条已保存的消息版本作为分支边界。附件、活动中的 Task、审批和外部操作不会复制。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16))
+
+                Picker("分支起点", selection: $selectedAnchorID) {
+                    Text("选择一条消息").tag("")
+                    ForEach(anchors) { anchor in
+                        Text("\(anchor.role) · #\(anchor.sequence) · v\(anchor.version) · \(String(anchor.preview.prefix(54)))")
+                            .tag(anchor.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(sourceConversationID == nil || anchors.isEmpty)
+                .accessibilityIdentifier("morde.settings.branches.anchor")
+
+                TextField("分支名称（可选）", text: $title)
+                    .textFieldStyle(.roundedBorder)
+                    .textInputAutocapitalization(.sentences)
+                    .accessibilityIdentifier("morde.settings.branches.title")
+
+                if let noticeMessage { settingsNotice(noticeMessage, success: true) }
+                if let errorMessage { settingsNotice(errorMessage, success: false) }
+
+                Button {
+                    Task { await createFork() }
+                } label: {
+                    HStack {
+                        if isWorking { ProgressView().controlSize(.small) }
+                        Text(isWorking ? "正在创建…" : "创建独立分支")
+                    }
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(NanoMuseTones.action, in: RoundedRectangle(cornerRadius: 14))
+                    .foregroundStyle(NanoMuseTones.actionText)
+                }
+                .buttonStyle(.plain)
+                .disabled(isWorking || sourceConversationID == nil || selectedAnchor == nil ||
+                          title.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count > 120)
+                .accessibilityIdentifier("morde.settings.branches.create")
+            }
+            .padding(18)
+        }
+        .background(NanoMuseTones.canvas)
+        .task(id: client.settingsDataScopeKey) { resetState() }
+        .onChange(of: client.settingsDataScopeKey) { _ in resetState() }
+        .onChange(of: scope) { _ in clearAttempt() }
+        .onChange(of: selectedAnchorID) { _ in clearAttempt() }
+        .onChange(of: title) { _ in clearAttempt() }
+        .onDisappear { clearAttempt() }
+    }
+
+    private var sourceUnavailableText: String {
+        if scope == .project && client.projectBudgetExecutionAvailable != true {
+            return "当前服务未声明项目会话能力。"
+        }
+        return "当前未打开可用的\(scope.title)。"
+    }
+
+    private func resetState() {
+        selectedAnchorID = ""
+        title = ""
+        isWorking = false
+        errorMessage = nil
+        noticeMessage = nil
+        clearAttempt()
+    }
+
+    private func clearAttempt() {
+        pendingFingerprint = nil
+        pendingIdempotencyKey = nil
+        noticeMessage = nil
+    }
+
+    private func createFork() async {
+        guard !isWorking, let conversationID = sourceConversationID,
+              let anchor = selectedAnchor else { return }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fingerprint = [scope.rawValue, conversationID, anchor.id, cleanTitle].joined(separator: "|")
+        if pendingFingerprint != fingerprint {
+            pendingFingerprint = fingerprint
+            pendingIdempotencyKey = UUID().uuidString.lowercased()
+        }
+        guard let key = pendingIdempotencyKey else { return }
+        isWorking = true
+        errorMessage = nil
+        noticeMessage = nil
+        defer { isWorking = false }
+        do {
+            let copied: Int
+            let wasTruncated: Bool
+            if scope == .personal {
+                let result = try await client.createSettingsPersonalFork(
+                    conversationID: conversationID, messageID: anchor.messageID, groupID: anchor.groupID,
+                    version: anchor.version, sequence: anchor.sequence, title: cleanTitle, idempotencyKey: key)
+                copied = result.copied_message_count
+                wasTruncated = result.context_truncated
+            } else {
+                guard let projectID = client.selectedProjectID else { return }
+                let result = try await client.createSettingsProjectFork(
+                    projectID: projectID, conversationID: conversationID, messageID: anchor.messageID,
+                    groupID: anchor.groupID, version: anchor.version, sequence: anchor.sequence,
+                    title: cleanTitle, idempotencyKey: key)
+                copied = result.copied_message_count
+                wasTruncated = result.context_truncated
+            }
+            noticeMessage = "已创建独立分支，复制了 \(copied) 条文字消息。" +
+                (wasTruncated ? "较早的上下文按服务端限制截断。" : "")
+            errorMessage = nil
+            pendingFingerprint = nil
+            pendingIdempotencyKey = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct MordeSkillSharingSettingsView: View {
+    @ObservedObject private var client = MordeClient.shared
+    @State private var skills: [MordeSettingsPersonalSkill] = []
+    @State private var projects: [MordeProject] = []
+    @State private var members: [MordeProjectMember] = []
+    @State private var shares: [MordeSettingsSkillShare] = []
+    @State private var selectedSkillID = ""
+    @State private var selectedProjectID = ""
+    @State private var isLoading = false
+    @State private var isWorking = false
+    @State private var showingRevokeConfirmation = false
+    @State private var revokeTarget: MordeSettingsSkillShare?
+    @State private var errorMessage: String?
+    @State private var noticeMessage: String?
+    @State private var pendingShareFingerprint: String?
+    @State private var pendingShareKey: String?
+
+    private var selectedSkill: MordeSettingsPersonalSkill? { skills.first { $0.skill_id == selectedSkillID } }
+    private var selectedProject: MordeProject? { projects.first { $0.id == selectedProjectID } }
+    private var hasEligibleMembership: Bool {
+        members.contains { $0.project_id == selectedProjectID && $0.user_id == client.user?.id &&
+            MordeProjectPolicy.canManageWorkItems(role: $0.role) }
+    }
+    private var alreadyShared: Bool {
+        guard let selectedSkill else { return false }
+        return shares.contains { $0.skill_id == selectedSkill.skill_id && $0.version == selectedSkill.version &&
+            $0.project_id == selectedProjectID && $0.member_id.isEmpty && $0.state == "active" }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("只共享当前已启用的导入版本。共享固定到该版本，不会自动跟随后续更新；撤回后项目成员不能再读取该共享版本。")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Picker("已导入技能", selection: $selectedSkillID) {
+                    Text("选择技能").tag("")
+                    ForEach(skills) { skill in
+                        Text("\(skill.name) · v\(skill.version)\(skill.enabled ? "" : "（未启用）")").tag(skill.skill_id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(skills.isEmpty || isLoading)
+                .accessibilityIdentifier("morde.settings.skillSharing.skill")
+
+                Picker("目标项目", selection: $selectedProjectID) {
+                    Text("选择项目").tag("")
+                    ForEach(projects) { project in Text(project.name).tag(project.id) }
+                }
+                .pickerStyle(.menu)
+                .disabled(projects.isEmpty || isLoading)
+                .accessibilityIdentifier("morde.settings.skillSharing.project")
+
+                if let selectedSkill {
+                    Text("共享版本：v\(selectedSkill.version) · \(selectedSkill.enabled ? "已启用" : "未启用")")
+                        .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                    Button(selectedSkill.enabled ? "停用此技能" : "启用此技能") {
+                        Task { await toggleSelectedSkill() }
+                    }
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 14))
+                    .foregroundStyle(NanoMuseTones.action)
+                    .disabled(isWorking || isLoading)
+                    .accessibilityIdentifier("morde.settings.skillSharing.toggle")
+                }
+                if !selectedProjectID.isEmpty && !hasEligibleMembership && !isLoading {
+                    Text("当前账号不是此项目可共享技能的成员，请选择有权限的项目。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.dangerInk)
+                }
+
+                Button {
+                    Task { await shareSelectedSkill() }
+                } label: {
+                    HStack {
+                        if isWorking { ProgressView().controlSize(.small) }
+                        Text("共享给项目当前成员")
+                    }
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(NanoMuseTones.action, in: RoundedRectangle(cornerRadius: 14))
+                    .foregroundStyle(NanoMuseTones.actionText)
+                }
+                .buttonStyle(.plain)
+                .disabled(isWorking || isLoading || selectedSkill?.enabled != true || selectedProject == nil ||
+                          !hasEligibleMembership || alreadyShared)
+                .accessibilityIdentifier("morde.settings.skillSharing.share")
+
+                if let noticeMessage { settingsNotice(noticeMessage, success: true) }
+                if let errorMessage { settingsNotice(errorMessage, success: false) }
+
+                HStack {
+                    Text("共享记录").font(.headline)
+                    Spacer()
+                    if isLoading { ProgressView().controlSize(.small) }
+                }
+                if shares.isEmpty && !isLoading {
+                    Text(selectedSkill == nil ? "选择导入技能以查看共享记录。" : "此技能暂没有共享记录。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                ForEach(shares) { share in
+                    shareRow(share)
+                }
+            }
+            .padding(18)
+        }
+        .background(NanoMuseTones.canvas)
+        .task(id: client.settingsDataScopeKey) { await refreshAll() }
+        .onChange(of: client.settingsDataScopeKey) { _ in resetState() }
+        .onChange(of: selectedSkillID) { _ in
+            shares = []; clearAttempt(); errorMessage = nil
+            Task { await refreshShares() }
+        }
+        .onChange(of: selectedProjectID) { _ in
+            members = []; clearAttempt(); noticeMessage = nil; errorMessage = nil
+            Task { await refreshMembers() }
+        }
+        .onDisappear { clearAttempt() }
+        .confirmationDialog("撤回此技能共享？", isPresented: $showingRevokeConfirmation,
+                            titleVisibility: .visible) {
+            Button("撤回共享", role: .destructive) { Task { await revokeSelectedShare() } }
+            Button("取消", role: .cancel) { revokeTarget = nil }
+        } message: {
+            Text("撤回后，项目成员不能再读取固定版本的技能。")
+        }
+    }
+
+    private func shareRow(_ share: MordeSettingsSkillShare) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(share.name).font(.subheadline.weight(.semibold)).foregroundStyle(NanoMuseTones.ink)
+                    Text("\(projects.first(where: { $0.id == share.project_id })?.name ?? "项目") · v\(share.version) · \(share.state == "active" ? (share.available ? "可用" : "暂不可用") : "已撤回")")
+                        .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                Spacer(minLength: 8)
+                if share.state == "active" {
+                    Button("撤回", role: .destructive) {
+                        revokeTarget = share
+                        showingRevokeConfirmation = true
+                    }
+                    .font(.caption.weight(.semibold))
+                    .disabled(isWorking)
+                    .accessibilityIdentifier("morde.settings.skillSharing.revoke.\(share.share_id)")
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func refreshAll() async {
+        resetState()
+        guard client.signedIn else { return }
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            async let loadedSkills = client.loadSettingsPersonalSkills()
+            async let loadedProjects = client.loadSettingsProjects()
+            let (skillValues, projectValues) = try await (loadedSkills, loadedProjects)
+            guard client.signedIn else { return }
+            skills = skillValues
+            projects = projectValues
+            if selectedSkillID.isEmpty { selectedSkillID = skillValues.first?.skill_id ?? "" }
+            if selectedProjectID.isEmpty { selectedProjectID = projectValues.first?.id ?? "" }
+            async let loadedMembers = selectedProjectID.isEmpty
+                ? [] : client.loadSettingsProjectMembers(projectID: selectedProjectID)
+            async let loadedShares = selectedSkillID.isEmpty
+                ? [] : client.loadSettingsSkillShares(skillID: selectedSkillID)
+            members = try await loadedMembers
+            shares = try await loadedShares
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func refreshMembers() async {
+        guard !selectedProjectID.isEmpty else { members = []; return }
+        do {
+            let loaded = try await client.loadSettingsProjectMembers(projectID: selectedProjectID)
+            guard projects.contains(where: { $0.id == selectedProjectID }) else { return }
+            members = loaded
+        } catch { members = []; errorMessage = error.localizedDescription }
+    }
+
+    private func refreshShares() async {
+        guard !selectedSkillID.isEmpty else { shares = []; return }
+        do {
+            let loaded = try await client.loadSettingsSkillShares(skillID: selectedSkillID)
+            guard skills.contains(where: { $0.skill_id == selectedSkillID }) else { return }
+            shares = loaded
+        } catch { shares = []; errorMessage = error.localizedDescription }
+    }
+
+    private func shareSelectedSkill() async {
+        guard !isWorking, let skill = selectedSkill, skill.enabled, selectedProject != nil,
+              hasEligibleMembership, !alreadyShared else { return }
+        let fingerprint = "\(skill.skill_id):\(skill.version):\(skill.revision):\(selectedProjectID)"
+        if pendingShareFingerprint != fingerprint {
+            pendingShareFingerprint = fingerprint
+            pendingShareKey = UUID().uuidString.lowercased()
+        }
+        guard let key = pendingShareKey else { return }
+        isWorking = true
+        errorMessage = nil
+        noticeMessage = nil
+        defer { isWorking = false }
+        do {
+            let result = try await client.createSettingsSkillShare(
+                skill: skill, projectID: selectedProjectID, idempotencyKey: key)
+            guard selectedSkillID == skill.skill_id, selectedProjectID == result.project_id else { return }
+            noticeMessage = result.available
+                ? "已共享技能 v\(result.version) 给项目当前成员。后续技能版本需单独共享。"
+                : "共享记录已建立，但当前授权或技能状态变化，暂不可用。请刷新后检查项目权限。"
+            clearAttempt()
+            await refreshShares()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func toggleSelectedSkill() async {
+        guard !isWorking, let skill = selectedSkill else { return }
+        isWorking = true
+        errorMessage = nil
+        noticeMessage = nil
+        clearAttempt()
+        defer { isWorking = false }
+        do {
+            let updated = try await client.setSettingsPersonalSkillEnabled(skill, enabled: !skill.enabled)
+            guard selectedSkillID == updated.skill_id,
+                  let index = skills.firstIndex(where: { $0.skill_id == updated.skill_id }) else { return }
+            skills[index] = updated
+            noticeMessage = updated.enabled ? "技能已启用。" : "技能已停用；相关共享将不再可用。"
+            await refreshShares()
+        } catch {
+            errorMessage = error.localizedDescription
+            if let freshSkills = try? await client.loadSettingsPersonalSkills() {
+                skills = freshSkills
+            }
+        }
+    }
+
+    private func revokeSelectedShare() async {
+        guard !isWorking, let share = revokeTarget else { return }
+        isWorking = true
+        errorMessage = nil
+        noticeMessage = nil
+        defer { isWorking = false; revokeTarget = nil }
+        do {
+            let result = try await client.revokeSettingsSkillShare(
+                share, idempotencyKey: UUID().uuidString.lowercased())
+            if let index = shares.firstIndex(where: { $0.share_id == result.share_id }) { shares[index] = result }
+            noticeMessage = "技能共享已撤回。"
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func clearAttempt() {
+        pendingShareFingerprint = nil
+        pendingShareKey = nil
+    }
+
+    private func resetState() {
+        skills = []; projects = []; members = []; shares = []
+        selectedSkillID = ""; selectedProjectID = ""
+        isLoading = false; isWorking = false
+        errorMessage = nil; noticeMessage = nil; revokeTarget = nil
+        showingRevokeConfirmation = false
+        clearAttempt()
+    }
+}
+
+private enum MordeSettingsVaultTargetKind: String, CaseIterable, Identifiable {
+    case host, device, workspace
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .host: "云主机"
+        case .device: "已注册设备"
+        case .workspace: "工作区"
+        }
+    }
+}
+
+private struct MordeSettingsVaultTargetChoice: Identifiable, Hashable {
+    let kind: String
+    let id: String
+    let name: String
+    var title: String { name }
+}
+
+private enum MordeSettingsVaultLabels {
+    static func capability(_ value: String) -> String {
+        switch value {
+        case "computer.observe": "查看电脑"
+        case "computer.operate": "操作电脑"
+        case "host.command": "运行主机命令"
+        case "workspace.read": "读取工作区"
+        case "workspace.write": "写入工作区"
+        case "workspace.sync": "同步工作区"
+        case "workspace.restore": "恢复工作区"
+        default: "未知能力"
+        }
+    }
+
+    static func purpose(_ value: String) -> String {
+        switch value {
+        case "api_key": "API 密钥"
+        case "access_token": "访问令牌"
+        case "refresh_token": "刷新令牌"
+        case "password": "密码"
+        case "ssh_private_key": "SSH 私钥"
+        case "signing_secret": "签名密钥"
+        case "service_identity": "服务身份"
+        default: "未知用途"
+        }
+    }
+}
+
+private struct MordeVaultSettingsView: View {
+    @ObservedObject private var client = MordeClient.shared
+    @State private var secrets: [MordeSettingsVaultSecret] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var noticeMessage: String?
+    @State private var showingCreate = false
+    @State private var secretToRotate: MordeSettingsVaultSecret?
+    @State private var secretToRevoke: MordeSettingsVaultSecret?
+    @State private var showingRevokeConfirmation = false
+    @State private var pendingOneTimeValue: String?
+    @State private var oneTimeValue: String?
+    @State private var showingOneTimeValue = false
+
+    private var targets: [MordeSettingsVaultTargetChoice] {
+        let ownerID = client.user?.id
+        let hosts = client.hosts.filter { $0.owner_id == ownerID }.map {
+            MordeSettingsVaultTargetChoice(kind: "host", id: $0.id, name: $0.name)
+        }
+        let devices = client.clientInstallations.filter { !$0.revoked }.map {
+            MordeSettingsVaultTargetChoice(kind: "device", id: $0.id, name: $0.display_name)
+        }
+        let workspaces = client.workspaces.map {
+            MordeSettingsVaultTargetChoice(kind: "workspace", id: $0.id, name: $0.name)
+        }
+        return (hosts + devices + workspaces).filter { $0.id.unicodeScalars.count == 8 }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Vault 只显示密钥名称、授权目标、用途、版本和状态。创建或轮换成功后，提交的明文仅在本机展示一次；关闭后不能从列表再次查看。Agent 和连接器尚未接入自动注入，因此新建密钥不会自动用于任务。")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button { showingCreate = true } label: {
+                    HStack {
+                        Image(systemName: "plus.circle.fill")
+                        Text("创建密钥")
+                        Spacer()
+                    }
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(NanoMuseTones.action)
+                    .padding(14)
+                    .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 14))
+                }
+                .buttonStyle(.plain)
+                .disabled(targets.isEmpty || isLoading)
+                .accessibilityIdentifier("morde.settings.vault.create")
+                if targets.isEmpty && !isLoading {
+                    Text("没有可用的已授权主机、设备或工作区。先在设备与工作区设置中完成注册或授权。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+
+                if let noticeMessage { settingsNotice(noticeMessage, success: true) }
+                if let errorMessage { settingsNotice(errorMessage, success: false) }
+
+                HStack {
+                    Text("密钥元数据").font(.headline)
+                    Spacer()
+                    if isLoading { ProgressView().controlSize(.small) }
+                    Button("刷新") { Task { await refresh() } }
+                        .font(.caption.weight(.semibold))
+                        .disabled(isLoading)
+                }
+                if secrets.isEmpty && !isLoading {
+                    Text("暂时没有密钥元数据。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                ForEach(secrets) { secret in secretRow(secret) }
+            }
+            .padding(18)
+        }
+        .background(NanoMuseTones.canvas)
+        .task(id: client.settingsDataScopeKey) {
+            resetSensitiveState()
+            await refresh()
+        }
+        .onChange(of: client.settingsDataScopeKey) { _ in
+            resetSensitiveState()
+            showingCreate = false
+            secretToRotate = nil
+            showingOneTimeValue = false
+        }
+        .onDisappear { resetSensitiveState() }
+        .refreshable { await refresh() }
+        .sheet(isPresented: $showingCreate, onDismiss: finishVaultForm) {
+            MordeVaultSecretForm(targets: targets, secret: nil,
+                onCreate: { name, scope, value, key in
+                    try await client.createSettingsVaultSecret(name: name, scope: scope,
+                                                               value: value, idempotencyKey: key)
+                }, onRotate: nil, onSaved: { value, replayed in
+                    pendingOneTimeValue = replayed ? nil : value
+                    noticeMessage = replayed ? "操作已由服务端确认；重试不会再次显示密钥明文。" : nil
+                })
+        }
+        .sheet(item: $secretToRotate, onDismiss: finishVaultForm) { secret in
+            MordeVaultSecretForm(targets: targets, secret: secret, onCreate: nil,
+                onRotate: { value, key in
+                    try await client.rotateSettingsVaultSecret(secret, value: value, idempotencyKey: key)
+                }, onSaved: { value, replayed in
+                    pendingOneTimeValue = replayed ? nil : value
+                    noticeMessage = replayed ? "操作已由服务端确认；重试不会再次显示密钥明文。" : nil
+                })
+        }
+        .sheet(isPresented: $showingOneTimeValue, onDismiss: { oneTimeValue = nil }) {
+            if let oneTimeValue { MordeVaultOneTimeValueView(value: oneTimeValue) }
+        }
+        .confirmationDialog("撤销这把密钥？", isPresented: $showingRevokeConfirmation,
+                            titleVisibility: .visible) {
+            Button("撤销密钥", role: .destructive) { Task { await revokeSecret() } }
+            Button("取消", role: .cancel) { secretToRevoke = nil }
+        } message: {
+            Text("撤销后，绑定目标不能再使用这把密钥。")
+        }
+    }
+
+    private func secretRow(_ secret: MordeSettingsVaultSecret) -> some View {
+        let targetName = targets.first(where: { $0.kind == secret.scope.target_kind && $0.id == secret.scope.target_id })?.name
+            ?? "授权目标不可用"
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(secret.name).font(.subheadline.weight(.semibold)).foregroundStyle(NanoMuseTones.ink)
+                    Text("\(targetName) · \(MordeSettingsVaultLabels.capability(secret.scope.capability)) · \(MordeSettingsVaultLabels.purpose(secret.scope.purpose))")
+                        .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("版本 \(secret.version) · \(secret.status == "active" ? "有效" : "已撤销")")
+                        .font(.caption2).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                Spacer(minLength: 4)
+                if secret.status == "active" {
+                    Menu {
+                        Button("轮换密钥") { secretToRotate = secret }
+                        Button("撤销密钥", role: .destructive) {
+                            secretToRevoke = secret
+                            showingRevokeConfirmation = true
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.title3)
+                            .foregroundStyle(NanoMuseTones.action)
+                    }
+                    .accessibilityIdentifier("morde.settings.vault.actions.\(secret.id)")
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func finishVaultForm() {
+        Task { await refresh() }
+        guard let pendingOneTimeValue else { return }
+        oneTimeValue = pendingOneTimeValue
+        self.pendingOneTimeValue = nil
+        showingOneTimeValue = true
+    }
+
+    private func refresh() async {
+        guard client.signedIn else { secrets = []; return }
+        isLoading = true
+        defer { isLoading = false }
+        await client.refreshResourceLists()
+        await client.loadClientInstallations()
+        do { secrets = try await client.loadSettingsVaultSecrets(); errorMessage = nil }
+        catch { secrets = []; errorMessage = error.localizedDescription }
+    }
+
+    private func revokeSecret() async {
+        guard let secret = secretToRevoke else { return }
+        errorMessage = nil
+        noticeMessage = nil
+        do {
+            let result = try await client.revokeSettingsVaultSecret(
+                secret, idempotencyKey: UUID().uuidString.lowercased())
+            if let index = secrets.firstIndex(where: { $0.id == result.secret.id }) { secrets[index] = result.secret }
+            noticeMessage = "密钥已撤销。"
+        } catch { errorMessage = error.localizedDescription }
+        secretToRevoke = nil
+    }
+
+    private func resetSensitiveState() {
+        pendingOneTimeValue = nil
+        oneTimeValue = nil
+        showingOneTimeValue = false
+    }
+}
+
+private struct MordeVaultSecretForm: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var client = MordeClient.shared
+    let targets: [MordeSettingsVaultTargetChoice]
+    let secret: MordeSettingsVaultSecret?
+    let onCreate: ((String, MordeSettingsVaultScope, String, String) async throws -> MordeSettingsVaultMutation)?
+    let onRotate: ((String, String) async throws -> MordeSettingsVaultMutation)?
+    let onSaved: (String, Bool) -> Void
+    @State private var name = ""
+    @State private var targetKind = "host"
+    @State private var targetID = ""
+    @State private var capability = "computer.operate"
+    @State private var purpose = "api_key"
+    @State private var value = ""
+    @State private var idempotencyKey: String?
+    @State private var isWorking = false
+    @State private var errorMessage: String?
+
+    private var targetKinds: [MordeSettingsVaultTargetKind] {
+        MordeSettingsVaultTargetKind.allCases.filter { kind in targets.contains(where: { $0.kind == kind.rawValue }) }
+    }
+
+    private var matchingTargets: [MordeSettingsVaultTargetChoice] {
+        targets.filter { $0.kind == targetKind }
+    }
+
+    private var capabilities: [String] { capabilities(for: targetKind) }
+
+    private func capabilities(for kind: String) -> [String] {
+        switch kind {
+        case "host": ["computer.observe", "computer.operate", "host.command"]
+        case "device": ["computer.observe", "computer.operate"]
+        case "workspace": ["workspace.read", "workspace.write", "workspace.sync", "workspace.restore"]
+        default: []
+        }
+    }
+
+    private var purposes: [(String, String)] {
+        [("api_key", "API 密钥"), ("access_token", "访问令牌"), ("refresh_token", "刷新令牌"),
+         ("password", "密码"), ("ssh_private_key", "SSH 私钥"), ("signing_secret", "签名密钥"),
+         ("service_identity", "服务身份")]
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let secret {
+                    Section("密钥") {
+                        LabeledContent("名称", value: secret.name)
+                        LabeledContent("当前版本", value: "v\(secret.version)")
+                        LabeledContent("目标", value: targetLabel(for: secret.scope))
+                        LabeledContent("能力", value: MordeSettingsVaultLabels.capability(secret.scope.capability))
+                    }
+                } else {
+                    Section("授权范围") {
+                        TextField("密钥名称", text: $name)
+                            .textInputAutocapitalization(.never)
+                            .accessibilityIdentifier("morde.settings.vault.form.name")
+                        Picker("目标类型", selection: $targetKind) {
+                            ForEach(targetKinds) { kind in Text(kind.title).tag(kind.rawValue) }
+                        }
+                        .onChange(of: targetKind) { _ in
+                            targetID = matchingTargets.first?.id ?? ""
+                            capability = capabilities.first ?? ""
+                            idempotencyKey = nil
+                        }
+                        Picker("目标", selection: $targetID) {
+                            ForEach(matchingTargets) { target in Text(target.title).tag(target.id) }
+                        }
+                        .onChange(of: targetID) { _ in idempotencyKey = nil }
+                        Picker("允许用途", selection: $capability) {
+                            ForEach(capabilities, id: \.self) { option in
+                                Text(MordeSettingsVaultLabels.capability(option)).tag(option)
+                            }
+                        }
+                        Picker("凭据用途", selection: $purpose) {
+                            ForEach(purposes, id: \.0) { option in Text(option.1).tag(option.0) }
+                        }
+                    }
+                }
+
+                Section(secret == nil ? "密钥值" : "新密钥值") {
+                    SecureField("输入密钥明文", text: $value)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("morde.settings.vault.form.value")
+                        .onChange(of: value) { _ in idempotencyKey = nil }
+                    Text(secret == nil
+                         ? "服务端加密保存。明文不会进入列表或通知；创建成功后仅在本机显示一次。"
+                         : "轮换会替换当前密钥并增加版本。成功后新值仅在本机显示一次。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+
+                if let errorMessage {
+                    Section { Text(errorMessage).font(.footnote).foregroundStyle(NanoMuseTones.dangerInk) }
+                }
+            }
+            .navigationTitle(secret == nil ? "创建密钥" : "轮换密钥")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { clearAndDismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isWorking ? "保存中…" : "保存") { Task { await save() } }
+                        .disabled(!canSave || isWorking)
+                        .accessibilityIdentifier("morde.settings.vault.form.save")
+                }
+            }
+            .tint(NanoMuseTones.action)
+        }
+        .onAppear {
+            if let first = targets.first, targetID.isEmpty {
+                targetKind = first.kind
+                targetID = first.id
+                capability = capabilities(for: first.kind).first ?? ""
+            }
+            if let secret { name = secret.name }
+        }
+        .onDisappear {
+            value = ""
+            name = ""
+            idempotencyKey = nil
+        }
+    }
+
+    private var canSave: Bool {
+        !value.isEmpty && value.utf8.count <= 32_768 &&
+            (secret != nil || (!name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                               matchingTargets.contains(where: { $0.id == targetID }) &&
+                               !capability.isEmpty && !purpose.isEmpty))
+    }
+
+    private func targetLabel(for scope: MordeSettingsVaultScope) -> String {
+        targets.first(where: { $0.kind == scope.target_kind && $0.id == scope.target_id })?.name ?? "授权目标不可用"
+    }
+
+    private func save() async {
+        guard !isWorking, canSave else { return }
+        let submittedValue = value
+        let key = idempotencyKey ?? UUID().uuidString.lowercased()
+        idempotencyKey = key
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            let result: MordeSettingsVaultMutation
+            if secret != nil {
+                guard let onRotate else { throw URLError(.unsupportedURL) }
+                result = try await onRotate(submittedValue, key)
+            } else {
+                guard let onCreate else { throw URLError(.unsupportedURL) }
+                let vaultScope = MordeSettingsVaultScope(target_kind: targetKind, target_id: targetID,
+                                                        capability: capability, purpose: purpose)
+                result = try await onCreate(name, vaultScope, submittedValue, key)
+            }
+            onSaved(submittedValue, result.replayed)
+            value = ""
+            name = ""
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func clearAndDismiss() {
+        value = ""
+        name = ""
+        idempotencyKey = nil
+        dismiss()
+    }
+}
+
+private struct MordeVaultOneTimeValueView: View {
+    @Environment(\.dismiss) private var dismiss
+    let value: String
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                Label("请立即保存", systemImage: "key.fill")
+                    .font(.headline).foregroundStyle(NanoMuseTones.action)
+                Text("这是本次提交的新密钥值。关闭后不会再次显示；列表只保留元数据。")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                Text(value)
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 14))
+                    .accessibilityIdentifier("morde.settings.vault.oneTimeValue")
+                Spacer()
+                Button("关闭并清除") { dismiss() }
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(NanoMuseTones.action, in: RoundedRectangle(cornerRadius: 14))
+                    .foregroundStyle(NanoMuseTones.actionText)
+            }
+            .padding(20)
+            .navigationTitle("密钥明文仅显示一次")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
+private func settingsNotice(_ message: String, success: Bool) -> some View {
+    Label(message, systemImage: success ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+        .font(.footnote)
+        .foregroundStyle(success ? NanoMuseTones.action : NanoMuseTones.dangerInk)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(success ? NanoMuseTones.action.opacity(0.08) : NanoMuseTones.warningFill,
+                    in: RoundedRectangle(cornerRadius: 14))
+}
+
+private enum MIFAutomationTab: String, CaseIterable, Identifiable {
+    case events, monitors, followups
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .events: "外部事件"
+        case .monitors: "条件监控"
+        case .followups: "一次跟进"
+        }
+    }
+}
+
+private struct MIFFollowupCandidate: Identifiable {
+    let task: MordeTask
+    let waitExpiresAt: Date
+    let wakeEventTypes: [String]
+    var id: String { task.id }
+    var title: String { task.displayTitle }
+}
+
+private struct MIFAutomationRoom: View {
+    @ObservedObject private var client = MordeClient.shared
+    @ObservedObject private var authorization = MordeShellAuthorization.shared
+    @State private var tab: MIFAutomationTab = .events
+    @State private var eventTriggers: [MordeEventTrigger] = []
+    @State private var monitors: [MordeMonitor] = []
+    @State private var schedules: [MordeScheduleDTO] = []
+    @State private var personalTaskTitles: [String: String] = [:]
+    @State private var monitorTasks: [MordeTask] = []
+    @State private var followupCandidates: [MIFFollowupCandidate] = []
+    @State private var loadedDeliveries: [String: [MordeEventTriggerDelivery]] = [:]
+    @State private var loadedObservations: [String: [MordeMonitorObservation]] = [:]
+    @State private var showingEventForm = false
+    @State private var showingMonitorForm = false
+    @State private var eventSecret: String?
+    @State private var eventSecretProtocol: String?
+    @State private var isLoading = false
+    @State private var isWorking = false
+    @State private var isLoadingWaits = false
+    @State private var errorMessage: String?
+    @State private var noticeMessage: String?
+    @State private var confirmsScheduleGrant = false
+
+    private var personalConversations: [MordeConversation] {
+        client.conversations.filter { MordeProjectPolicy.hasValidConversationID($0.id) }
+    }
+    private var personalConversationIDs: Set<String> { Set(personalConversations.map(\.id)) }
+
+    private var secureWebhookBaseAvailable: Bool {
+        guard let components = URLComponents(string: client.server) else { return false }
+        return components.scheme == "https" && components.host != nil &&
+            components.user == nil && components.password == nil
+    }
+
+    private func webhookURL(for trigger: MordeEventTrigger) -> String? {
+        guard trigger.isUsable, var components = URLComponents(string: client.server),
+              components.scheme == "https", components.host != nil,
+              components.user == nil, components.password == nil else { return nil }
+        components.path = "/hooks/\(trigger.id)"
+        components.query = nil
+        components.fragment = nil
+        return components.url?.absoluteString
+    }
+
+    private func copyWebhookURL(_ value: String) {
+        UIPasteboard.general.setItems([[UTType.plainText.identifier: value]],
+            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
+        noticeMessage = "事件接收地址已复制到本机剪贴板，剪贴板将在 60 秒后过期。"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("自动化", selection: $tab) {
+                ForEach(MIFAutomationTab.allCases) { item in Text(item.title).tag(item) }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+            .accessibilityIdentifier("morde.automation.tabs")
+
+            if !client.signedIn {
+                emptyState("登录 Morde 后可管理事件入口、条件监控和一次性跟进。")
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let eventSecret, let eventSecretProtocol {
+                            oneTimeSecretCard(eventSecret, sourceProtocol: eventSecretProtocol)
+                        }
+                        if let noticeMessage {
+                            Label(noticeMessage, systemImage: "checkmark.circle.fill")
+                                .font(.footnote).foregroundStyle(NanoMuseTones.action)
+                                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(NanoMuseTones.action.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                        }
+                        if let errorMessage {
+                            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote).foregroundStyle(NanoMuseTones.dangerInk)
+                                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(NanoMuseTones.warningFill, in: RoundedRectangle(cornerRadius: 14))
+                        }
+                        switch tab {
+                        case .events: eventsContent
+                        case .monitors: monitorsContent
+                        case .followups: followupsContent
+                        }
+                    }
+                    .padding(18)
+                }
+                .refreshable { await refresh() }
+            }
+        }
+        .background(NanoMuseTones.canvas)
+        .tint(NanoMuseTones.action)
+        .task(id: "\(client.server)|\(client.user?.id ?? "")") {
+            resetOwnerBoundState()
+            await refresh()
+        }
+        .sheet(isPresented: $showingEventForm) {
+            MIFEventTriggerForm(conversations: personalConversations) { request in
+                try await client.createEventTrigger(request, idempotencyKey: UUID().uuidString.lowercased())
+            } onSaved: { result in
+                eventSecret = result.secret
+                eventSecretProtocol = result.trigger.protocol_binding
+                noticeMessage = "事件入口已创建；密钥只在当前页面显示一次。"
+                Task { await refreshEvents() }
+            }
+        }
+        .sheet(isPresented: $showingMonitorForm) {
+            MIFMonitorForm(conversations: personalConversations, workspaces: client.workspaces,
+                           tasks: monitorTasks) { request in
+                try await client.createMonitor(request, idempotencyKey: UUID().uuidString.lowercased())
+            } onSaved: { created in
+                noticeMessage = created.action.kind == "resume_wait"
+                    ? "条件监控已创建。命中时只会尝试唤醒指定个人 Task 的原等待。"
+                    : "条件监控已创建。达到条件后会通知所选原对话。"
+                Task { await refreshMonitors() }
+            }
+        }
+        .confirmationDialog("启用云端计划权限？", isPresented: $confirmsScheduleGrant,
+                            titleVisibility: .visible) {
+            Button("启用一次性跟进权限") {
+                Task { await changeScheduleAuthorization(enable: true) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("启用后，Morde 可在授权有效期内按你设定的时间检查一次原 Task 的等待状态。它只会唤醒仍然有效的等待；任务已变化或等待过期时会暂停，不创建替代任务。")
+        }
+        .onDisappear { eventSecret = nil; eventSecretProtocol = nil }
+    }
+
+    private var eventsContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            infoCard("来源协议必须明确选择为 Morde 通用签名或 GitHub repository_dispatch。当前只支持继续载荷指定的现有等待；创建任务和只发消息未接通。接收事件不代表原 Task 已完成。")
+            Button { showingEventForm = true } label: {
+                Label("新建事件入口", systemImage: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 46)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(personalConversations.isEmpty || isWorking || !secureWebhookBaseAvailable)
+            if !secureWebhookBaseAvailable {
+                Text("事件接收要求配置为 HTTPS 的服务地址。")
+                    .font(.caption).foregroundStyle(NanoMuseTones.warning)
+            }
+
+            if isLoading && eventTriggers.isEmpty { ProgressView("正在读取事件入口…") }
+            else if eventTriggers.isEmpty { emptyState("还没有事件入口。创建后，按页面说明配置发送方签名。") }
+            ForEach(eventTriggers) { trigger in eventTriggerCard(trigger) }
+        }
+        .accessibilityIdentifier("morde.automation.events")
+    }
+
+    private var monitorsContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            infoCard("条件由服务端定期检查，不调用模型。命中后可通知原对话，或只唤醒指定个人 Task 当前有效的等待；不提供创建新 Task。文件仅检查已授权 Workspace，网页仅接受公开 HTTPS；暂不提供进程条件。")
+            Button {
+                showingMonitorForm = true
+                Task { await loadMonitorTasks() }
+            } label: {
+                Label("新建条件监控", systemImage: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 46)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(personalConversations.isEmpty || isWorking)
+
+            if isLoading && monitors.isEmpty { ProgressView("正在读取条件监控…") }
+            else if monitors.isEmpty { emptyState("还没有条件监控。") }
+            ForEach(monitors) { monitor in monitorCard(monitor) }
+        }
+        .accessibilityIdentifier("morde.automation.monitors")
+    }
+
+    private var followupsContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            infoCard("一次跟进是在指定时间检查一次仍然有效的 Task 等待，不是持续监控。到期时只会唤醒相同 Task 修订和等待序号；等待过期或任务变化时会保留暂停状态，不创建替代 Task。")
+            if authorization.scheduleAuthorizationState.enabled {
+                HStack {
+                    Label("一次性跟进权限已启用", systemImage: "checkmark.shield.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button("撤销") { Task { await changeScheduleAuthorization(enable: false) } }
+                        .font(.subheadline)
+                        .disabled(isWorking)
+                }
+                if let expiry = authorization.scheduleAuthorizationState.expiresAt {
+                    Text("权限有效至 \(Self.formatDate(expiry))")
+                        .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                Button {
+                    Task { await loadFollowupCandidates() }
+                } label: {
+                    if isLoadingWaits { ProgressView().frame(maxWidth: .infinity, minHeight: 44) }
+                    else { Label("查找可跟进的等待", systemImage: "arrow.clockwise").frame(maxWidth: .infinity, minHeight: 44) }
+                }
+                .buttonStyle(.bordered)
+                .disabled(isLoadingWaits || isWorking)
+                if !followupCandidates.isEmpty {
+                    MIFOneTimeFollowupForm(candidates: followupCandidates,
+                                           defaultModelID: client.defaultModelID) { request in
+                        try await client.createScheduleFollowup(request,
+                            idempotencyKey: UUID().uuidString.lowercased())
+                    } onSaved: { _ in
+                        noticeMessage = "一次性跟进已保存；可以在下方查看状态或停用。"
+                        Task { await refreshSchedules() }
+                    }
+                } else if !isLoadingWaits {
+                    Text("刷新后会查找当前账号中仍等待外部条件的个人 Task。项目 Task 和已失效等待不会列出。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                if isLoading && schedules.isEmpty { ProgressView("正在读取跟进状态…") }
+                ForEach(schedules.filter { $0.followup != nil }) { schedule in scheduleCard(schedule) }
+            } else {
+                Button("启用一次性跟进权限") { confirmsScheduleGrant = true }
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isWorking)
+                Text("启用权限后才能创建、查询和停用云端跟进。权限会在服务端返回的有效期结束后自动失效。")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+        }
+        .accessibilityIdentifier("morde.automation.followups")
+    }
+
+    private func eventTriggerCard(_ trigger: MordeEventTrigger) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(trigger.name).font(.headline).foregroundStyle(NanoMuseTones.ink)
+                    Text(trigger.isUsable
+                         ? (trigger.enabled ? "已启用 · 继续现有等待" : "已停用")
+                         : trigger.availabilityTitle)
+                        .font(.caption).foregroundStyle(trigger.isUsable && trigger.enabled
+                            ? NanoMuseTones.action : NanoMuseTones.secondaryText)
+                }
+                Spacer()
+            }
+            Text(trigger.availabilityTitle).font(.footnote.weight(.medium)).foregroundStyle(NanoMuseTones.secondaryText)
+            Text("事件筛选：\(trigger.event_types.joined(separator: "、"))")
+                .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            if trigger.isUsable {
+                if let webhookURL = webhookURL(for: trigger) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("接收地址").font(.caption.weight(.semibold))
+                        Text(webhookURL).font(.caption.monospaced()).textSelection(.enabled)
+                        Button("复制接收地址") { copyWebhookURL(webhookURL) }
+                            .font(.caption)
+                    }
+                }
+                if trigger.protocol_binding == "github" {
+                    Text("GitHub 发送 repository_dispatch 时，client_payload 要带上 Task 编号、修订号和等待序号；GitHub 自动提供签名和投递编号。")
+                        .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                } else {
+                    Text("通用请求正文需包含 event_type、task_id、task_revision 和 wait_sequence。使用 X-Morde-Webhook-Timestamp、X-Morde-Webhook-Delivery-ID、X-Morde-Webhook-Signature；签名是 HMAC-SHA256(base64url 解码后的密钥字节, `morde-webhook-v1\\n时间戳\\n投递编号\\nSHA256 十六进制(原始正文)`)，时间戳允许前后 5 分钟。")
+                        .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                Text("已保存密钥版本 \(trigger.secret_version) · \(trigger.has_secret ? "有密钥" : "无密钥")")
+                    .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                HStack {
+                    Button(trigger.enabled ? "停用" : "启用") {
+                        Task { await changeTrigger(trigger, action: trigger.enabled ? "disable" : "enable") }
+                    }
+                    .disabled(!trigger.enabled && !trigger.has_secret)
+                    Button("轮换密钥") { Task { await changeTrigger(trigger, action: "rotate_secret") } }
+                    Button("投递记录") { Task { await loadDeliveries(trigger.id) } }
+                }
+                .buttonStyle(.bordered)
+                .disabled(isWorking)
+            } else {
+                Text("此入口的来源协议或动作未接通，不能接收事件、启用或轮换密钥。请新建一个已选择协议并使用现有等待动作的入口。")
+                    .font(.caption).foregroundStyle(NanoMuseTones.warning)
+            }
+            if let deliveries = loadedDeliveries[trigger.id] {
+                if deliveries.isEmpty { Text("暂无投递记录。") .font(.caption).foregroundStyle(NanoMuseTones.secondaryText) }
+                ForEach(deliveries.prefix(5)) { delivery in
+                    HStack {
+                        Text(Self.deliveryStatus(delivery.status)).font(.caption.weight(.medium))
+                        Text(delivery.event_type).font(.caption).lineLimit(1)
+                        Spacer()
+                        Text(Self.formatDate(delivery.received_at)).font(.caption2).foregroundStyle(NanoMuseTones.secondaryText)
+                    }
+                }
+                Text("投递列表不包含事件载荷或签名。HTTP 接收回执不代表等待已恢复。")
+                    .font(.caption2).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+        }
+        .padding(14)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(NanoMuseTones.hairline))
+        .accessibilityIdentifier("morde.automation.event.\(trigger.id)")
+    }
+
+    private func monitorCard(_ monitor: MordeMonitor) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(monitor.condition.summary).font(.headline).foregroundStyle(NanoMuseTones.ink).lineLimit(3)
+                Spacer()
+                Text(Self.monitorStatus(monitor.status)).font(.caption.weight(.semibold))
+                    .foregroundStyle(monitor.status == "enabled" ? NanoMuseTones.action : NanoMuseTones.secondaryText)
+            }
+            Text("检查模式：\(monitor.policy.mode == "repeat" ? "重复" : "首次满足后结束") · 下次检查：\(Self.formatDate(monitor.next_check_at))")
+                .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+            Text("满足后：\(monitorActionSummary(monitor.action))")
+                .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            if let observation = monitor.last_observation {
+                Text("最近检查：\(Self.observationStatus(observation.outcome)) · \(Self.formatDate(observation.checked_at))")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                if observation.outcome == "uncheckable" {
+                    Text("服务端无法确认条件是否满足，不会把不可检查当作命中。")
+                        .font(.caption).foregroundStyle(NanoMuseTones.warning)
+                }
+            } else {
+                Text("尚无检查记录。有效期至 \(Self.formatDate(monitor.policy.expires_at))")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+            HStack {
+                if monitor.status == "enabled" {
+                    Button("暂停") { Task { await controlMonitor(monitor, action: "pause") } }
+                    Button("停止", role: .destructive) { Task { await controlMonitor(monitor, action: "stop") } }
+                } else if monitor.status == "paused" {
+                    Button("继续") { Task { await controlMonitor(monitor, action: "resume") } }
+                    Button("停止", role: .destructive) { Task { await controlMonitor(monitor, action: "stop") } }
+                }
+                Button("检查记录") { Task { await loadObservations(monitor.id) } }
+            }
+            .buttonStyle(.bordered)
+            .disabled(isWorking)
+            if let observations = loadedObservations[monitor.id] {
+                ForEach(observations.prefix(5), id: \.checked_at) { item in
+                    HStack {
+                        Text(Self.observationStatus(item.outcome)).font(.caption.weight(.medium))
+                        if item.outcome == "uncheckable" { Text("无法确认").font(.caption2) }
+                        Spacer()
+                        Text(Self.formatDate(item.checked_at)).font(.caption2).foregroundStyle(NanoMuseTones.secondaryText)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(NanoMuseTones.hairline))
+        .accessibilityIdentifier("morde.automation.monitor.\(monitor.id)")
+    }
+
+    private func scheduleCard(_ schedule: MordeScheduleDTO) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("跟进：\(schedule.followup.flatMap { personalTaskTitles[$0.task_id] } ?? "个人 Task")")
+                .font(.headline).foregroundStyle(NanoMuseTones.ink)
+            Text(Self.scheduleStatus(schedule.status)).font(.caption.weight(.semibold))
+                .foregroundStyle(schedule.status == "enabled" ? NanoMuseTones.action : NanoMuseTones.secondaryText)
+            Text("计划时间：\(Self.formatDate(schedule.timing.run_at))")
+                .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            if let receipt = schedule.followup?.last_receipt {
+                Text("最近回执：\(Self.followupStatus(receipt.status)) · 尝试 \(receipt.attempt) 次")
+                    .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+            if schedule.status == "enabled" {
+                Button("停用此跟进", role: .destructive) {
+                    Task { await stopSchedule(schedule) }
+                }
+                .buttonStyle(.bordered)
+                .disabled(isWorking)
+            }
+        }
+        .padding(14)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(NanoMuseTones.hairline))
+        .accessibilityIdentifier("morde.automation.followup.\(schedule.id)")
+    }
+
+    private func oneTimeSecretCard(_ value: String, sourceProtocol protocolBinding: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("一次性密钥", systemImage: "key.fill").font(.headline)
+            Text(protocolBinding == "github"
+                 ? "现在复制并保存到 GitHub 的 UTF-8 webhook secret。离开此页面后将不再显示。"
+                 : "将此 Base64URL 字符串解码为密钥字节，再保存到发送方的安全配置。离开此页面后将不再显示。")
+                .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            Text(value).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                Button("复制密钥") {
+                    UIPasteboard.general.setItems([[UTType.plainText.identifier: value]],
+                        options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
+                    noticeMessage = "密钥已复制到本机剪贴板，剪贴板将在 60 秒后过期。"
+                }
+                Button("隐藏", role: .destructive) { eventSecret = nil; eventSecretProtocol = nil }
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(14)
+        .background(NanoMuseTones.warningFill, in: RoundedRectangle(cornerRadius: 16))
+        .accessibilityIdentifier("morde.automation.secret.once")
+    }
+
+    private func infoCard(_ text: String) -> some View {
+        Text(text).font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12).background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func emptyState(_ text: String) -> some View {
+        Text(text).font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            .frame(maxWidth: .infinity, minHeight: 100).multilineTextAlignment(.center)
+    }
+
+    private func refresh() async {
+        guard client.signedIn else { return }
+        isLoading = true
+        errorMessage = nil
+        await client.retryConversations()
+        await client.refreshWorkspaces()
+        await refreshEvents()
+        await refreshMonitors()
+        if authorization.scheduleAuthorizationState.enabled { await refreshSchedules() }
+        isLoading = false
+    }
+
+    private func resetOwnerBoundState() {
+        eventTriggers = []
+        monitors = []
+        schedules = []
+        personalTaskTitles = [:]
+        monitorTasks = []
+        followupCandidates = []
+        loadedDeliveries = [:]
+        loadedObservations = [:]
+        eventSecret = nil
+        eventSecretProtocol = nil
+        errorMessage = nil
+        noticeMessage = nil
+        isLoading = false
+        isWorking = false
+        isLoadingWaits = false
+        showingEventForm = false
+        showingMonitorForm = false
+    }
+
+    private func refreshEvents() async {
+        do {
+            let allowedConversationIDs = personalConversationIDs
+            eventTriggers = try await client.eventTriggers().filter {
+                allowedConversationIDs.contains($0.target_conversation_id)
+            }
+        }
+        catch { errorMessage = Self.readableError(error, subject: "事件入口") }
+    }
+
+    private func refreshMonitors() async {
+        do {
+            let allowedConversationIDs = personalConversationIDs
+            let items = try await client.monitors().items
+            let taskReferences = items.flatMap { monitor in
+                referencedTaskIDs(for: monitor).map { (monitor.id, monitor.conversation_id, $0) }
+            }
+            let personalTaskIDs: Set<String>
+            if taskReferences.isEmpty {
+                personalTaskIDs = []
+            } else {
+                let personalSummaries = try await personalTaskSummaries()
+                let personalIDs = Set(personalSummaries.map(\.id))
+                personalTaskIDs = Set(taskReferences.compactMap { reference -> String? in
+                    let conversationID = reference.1
+                    let taskID = reference.2
+                    guard personalIDs.contains(taskID),
+                          let summary = personalSummaries.first(where: { $0.id == taskID }),
+                          summary.conversation_id == conversationID else { return nil }
+                    return taskID
+                })
+            }
+            monitors = items.filter { monitor in
+                guard allowedConversationIDs.contains(monitor.conversation_id) else { return false }
+                return referencedTaskIDs(for: monitor).allSatisfy { personalTaskIDs.contains($0) }
+            }
+        }
+        catch { errorMessage = Self.readableError(error, subject: "条件监控") }
+    }
+
+    private func referencedTaskIDs(for monitor: MordeMonitor) -> [String] {
+        var ids: [String] = []
+        if case .task(let condition) = monitor.condition { ids.append(condition.task_id) }
+        if monitor.action.kind == "resume_wait", let taskID = monitor.action.task_id { ids.append(taskID) }
+        return Array(Set(ids))
+    }
+
+    private func refreshSchedules() async {
+        guard authorization.scheduleAuthorizationState.enabled else { schedules = []; return }
+        do {
+            let items = try await client.schedules(status: nil, limit: 100, cursor: nil).items
+            let followups = items.compactMap(\.followup)
+            if followups.isEmpty {
+                schedules = items
+                return
+            }
+            let allowedConversationIDs = personalConversationIDs
+            let personalTaskIDs = Set(try await personalTaskSummaries().map(\.id))
+            schedules = items.filter { schedule in
+                guard let followup = schedule.followup else { return true }
+                return allowedConversationIDs.contains(followup.conversation_id) &&
+                    personalTaskIDs.contains(followup.task_id)
+            }
+        }
+        catch { errorMessage = Self.readableError(error, subject: "一次性跟进") }
+    }
+
+    private func changeTrigger(_ trigger: MordeEventTrigger, action: String) async {
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            let result = try await client.eventTriggerAction(id: trigger.id, action: action,
+                expectedRevision: trigger.revision)
+            if action == "rotate_secret", let secret = result.secret {
+                eventSecret = secret
+                eventSecretProtocol = result.trigger.protocol_binding
+                noticeMessage = "密钥已轮换；旧密钥已经失效。新密钥只在当前页面显示一次。"
+            }
+            await refreshEvents()
+        } catch { errorMessage = Self.readableError(error, subject: "事件入口") }
+    }
+
+    private func loadDeliveries(_ id: String) async {
+        do { loadedDeliveries[id] = try await client.eventTriggerDeliveries(id: id) }
+        catch { errorMessage = Self.readableError(error, subject: "投递记录") }
+    }
+
+    private func controlMonitor(_ monitor: MordeMonitor, action: String) async {
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            _ = try await client.controlMonitor(id: monitor.id, action: action,
+                expectedVersion: monitor.version, idempotencyKey: UUID().uuidString.lowercased())
+            await refreshMonitors()
+        } catch { errorMessage = Self.readableError(error, subject: "条件监控") }
+    }
+
+    private func loadObservations(_ id: String) async {
+        do { loadedObservations[id] = try await client.monitorObservations(id: id) }
+        catch { errorMessage = Self.readableError(error, subject: "检查记录") }
+    }
+
+    private func loadMonitorTasks() async {
+        guard monitorTasks.isEmpty else { return }
+        do { monitorTasks = try await personalActiveTasks(limit: 30) }
+        catch { errorMessage = Self.readableError(error, subject: "Task 列表") }
+    }
+
+    private func loadFollowupCandidates() async {
+        guard authorization.scheduleAuthorizationState.enabled else { return }
+        isLoadingWaits = true
+        errorMessage = nil
+        defer { isLoadingWaits = false }
+        do {
+            let candidates = try await personalActiveTasks(status: "queued", limit: 40)
+            followupCandidates = candidates.compactMap { task in
+                guard let wait = task.external_wait,
+                      let revision = task.current_revision, task.desired_revision == revision,
+                      wait.task_revision == revision, let sequence = wait.wait_sequence, sequence > 0,
+                      ["active", "ready"].contains(wait.state ?? ""),
+                      let rawExpiry = wait.expires_at, let expiry = Self.parseDate(rawExpiry), expiry > Date(),
+                      let events = wait.wake_event_types,
+                      events.contains(where: Self.allowedFollowupEventTypes.contains) else { return nil }
+                return MIFFollowupCandidate(task: task, waitExpiresAt: expiry,
+                    wakeEventTypes: events.filter(Self.allowedFollowupEventTypes.contains))
+            }
+        } catch { errorMessage = Self.readableError(error, subject: "可跟进的等待") }
+    }
+
+    private func personalActiveTasks(status: String? = nil, limit: Int) async throws -> [MordeTask] {
+        guard let accountID = client.user?.id else { throw URLError(.userAuthenticationRequired) }
+        let page = try await client.taskPage(status: status)
+        var values: [MordeTask] = []
+        for summary in page.items.prefix(limit) where summary.initiator_id == accountID {
+            let task = try await client.task(id: summary.id)
+            guard task.initiator_id == accountID,
+                  let target = MordeTaskConversationTarget.resolve(task.conversation_target,
+                      taskConversationID: task.conversation_id),
+                  case .personal = target,
+                  (task.current_revision ?? 0) > 0,
+                  task.current_revision == task.desired_revision else { continue }
+            values.append(task)
+        }
+        return values
+    }
+
+    private func personalTaskSummaries() async throws -> [MordeTask] {
+        guard let ownerID = client.user?.id else { throw URLError(.userAuthenticationRequired) }
+        var summaries: [MordeTask] = []
+        var cursor: String?
+        var seenCursors: Set<String> = []
+        for _ in 0..<10 {
+            let page = try await client.taskPage(cursor: cursor)
+            summaries.append(contentsOf: page.items.filter { summary in
+                guard summary.initiator_id == ownerID,
+                      let target = MordeTaskConversationTarget.resolve(summary.conversation_target,
+                          taskConversationID: summary.conversation_id),
+                      case .personal = target else { return false }
+                return true
+            })
+            guard let next = page.next_cursor else {
+                personalTaskTitles = Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, $0.displayTitle) })
+                return summaries
+            }
+            guard seenCursors.insert(next).inserted else { throw URLError(.cannotParseResponse) }
+            cursor = next
+        }
+        throw URLError(.cannotParseResponse)
+    }
+
+    private func changeScheduleAuthorization(enable: Bool) async {
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            if enable { _ = try await authorization.enableCloudSchedules() }
+            else { _ = try await authorization.disableCloudSchedules() }
+            if enable { await refreshSchedules() }
+            else { schedules = []; followupCandidates = [] }
+        } catch { errorMessage = Self.readableError(error, subject: "一次性跟进权限") }
+    }
+
+    private func stopSchedule(_ schedule: MordeScheduleDTO) async {
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            _ = try await client.scheduleAction(id: schedule.id,
+                request: MordeScheduleActionRequest(action: "disable", expected_version: schedule.version),
+                idempotencyKey: UUID().uuidString.lowercased())
+            await refreshSchedules()
+        } catch { errorMessage = Self.readableError(error, subject: "一次性跟进") }
+    }
+
+    private func dateString(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    fileprivate static let allowedFollowupEventTypes: Set<String> = [
+        "connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed",
+    ]
+
+    fileprivate static func parseDate(_ raw: String?) -> Date? {
+        guard let raw else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
+    }
+
+    private static func formatDate(_ raw: String?) -> String {
+        guard let date = parseDate(raw) else { return "未提供" }
+        return formatDate(date)
+    }
+
+    private static func formatDate(_ date: Date) -> String {
+        DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .short)
+    }
+
+    private static func deliveryStatus(_ status: String) -> String {
+        switch status {
+        case "pending": "等待处理"
+        case "ignored": "已忽略"
+        case "pending_review": "待核对"
+        case "processing": "处理中"
+        case "dispatched": "已提交"
+        case "failed": "失败"
+        case "unknown": "结果待核实"
+        default: "状态未知"
+        }
+    }
+
+    private static func monitorStatus(_ status: String) -> String {
+        switch status {
+        case "enabled": "监控中"
+        case "paused": "已暂停"
+        case "satisfied": "已满足"
+        case "expired": "已到期"
+        case "stopped": "已停止"
+        default: "状态待核实"
+        }
+    }
+
+    private static func observationStatus(_ status: String) -> String {
+        switch status {
+        case "satisfied": "已满足"
+        case "unsatisfied": "尚未满足"
+        case "uncheckable": "暂时无法检查"
+        case "unknown": "状态未知"
+        default: "等待检查"
+        }
+    }
+
+    private func monitorActionSummary(_ action: MordeMonitorAction) -> String {
+        switch action.kind {
+        case "notify": "通知所选原对话"
+        case "resume_wait": "唤醒 \(action.task_id.flatMap { personalTaskTitles[$0] } ?? "指定个人 Task") 的现有等待"
+        default: "此动作暂不支持在 iOS 管理"
+        }
+    }
+
+    private static func scheduleStatus(_ status: String) -> String {
+        switch status {
+        case "enabled": "已启用"
+        case "disabled": "已停用"
+        case "completed": "已完成"
+        default: "状态待核实"
+        }
+    }
+
+    private static func followupStatus(_ status: String) -> String {
+        switch status {
+        case "pending": "待触发"
+        case "dispatched": "已唤醒原等待"
+        case "paused": "已暂停，需查看原因"
+        case "unknown": "结果待核实"
+        default: "状态待核实"
+        }
+    }
+
+    fileprivate static func readableError(_ error: Error, subject: String) -> String {
+        let value = error as NSError
+        if value.domain == "Morde", [401, 403, 404, 409].contains(value.code) { return value.localizedDescription }
+        return "\(subject)暂时不可用，请刷新后重试。"
+    }
+}
+
+private struct MIFEventTriggerForm: View {
+    @Environment(\.dismiss) private var dismiss
+    let conversations: [MordeConversation]
+    let onCreate: (MordeEventTriggerCreateRequest) async throws -> MordeEventTriggerMutation
+    let onSaved: (MordeEventTriggerMutation) -> Void
+    @State private var name = ""
+    @State private var conversationID = ""
+    @State private var protocolBinding = ""
+    @State private var eventTypes = "repository_dispatch"
+    @State private var actionEventType = "external_confirmation"
+    @State private var instruction = "继续原任务当前等待，并核对外部事件是否满足条件。"
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    private var normalizedEventTypes: [String] {
+        if protocolBinding == "github" { return ["repository_dispatch"] }
+        return eventTypes.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private var canSave: Bool {
+        !isSaving && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            name.utf8.count <= 80 && instruction.utf8.count <= 8_000 &&
+            ["generic", "github"].contains(protocolBinding) &&
+            conversations.contains(where: { $0.id == conversationID }) &&
+            (1...32).contains(normalizedEventTypes.count) && Set(normalizedEventTypes).count == normalizedEventTypes.count &&
+            normalizedEventTypes.allSatisfy({
+                $0.range(of: #"^[a-z][a-z0-9_.:-]{0,95}$"#, options: .regularExpression) != nil
+            }) &&
+            ["connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed"]
+                .contains(actionEventType) &&
+            !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("事件入口") {
+                    TextField("入口名称", text: $name).accessibilityIdentifier("morde.automation.event.name")
+                    Picker("来源协议", selection: $protocolBinding) {
+                        Text("选择来源协议").tag("")
+                        Text("Morde 通用签名").tag("generic")
+                        Text("GitHub repository_dispatch").tag("github")
+                    }
+                    Picker("原对话", selection: $conversationID) {
+                        Text("选择对话").tag("")
+                        ForEach(conversations) { item in Text(item.title).tag(item.id) }
+                    }
+                    if protocolBinding == "github" {
+                        LabeledContent("事件筛选", value: "repository_dispatch")
+                    } else {
+                        TextField("每行一个事件筛选值", text: $eventTypes, axis: .vertical)
+                            .lineLimit(2...5)
+                            .accessibilityIdentifier("morde.automation.event.types")
+                    }
+                    Picker("继续等待类型", selection: $actionEventType) {
+                        Text("外部确认").tag("external_confirmation")
+                        Text("连接状态变化").tag("connector_state_changed")
+                        Text("设备上线").tag("device_online")
+                        Text("资源变化").tag("resource_changed")
+                        Text("工作区变化").tag("workspace_changed")
+                    }
+                    Text(protocolBinding == "github"
+                         ? "只接收 GitHub repository_dispatch。client_payload 必须包含正在等待的 Task 编号、修订号和等待序号；密钥需配置为 GitHub 的 UTF-8 secret。"
+                         : protocolBinding == "generic"
+                            ? "通用请求须在签名正文中提供 event_type，并用一次性密钥按接入说明签名。动作固定为继续载荷明确指定的现有等待。"
+                            : "创建时必须选择具体来源协议。动作仅支持继续载荷明确指定的现有等待。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                Section("继续等待时的说明") {
+                    TextField("向原任务传递的指示", text: $instruction, axis: .vertical)
+                        .lineLimit(3...6)
+                }
+                if let errorMessage { Section { Text(errorMessage).font(.footnote).foregroundStyle(NanoMuseTones.dangerInk) } }
+            }
+            .navigationTitle("新建事件入口")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isSaving ? "正在创建…" : "创建") { Task { await save() } }
+                        .disabled(!canSave)
+                }
+            }
+            .onAppear {
+                if conversationID.isEmpty {
+                    conversationID = MordeClient.shared.currentConversation.flatMap { id in
+                        conversations.contains(where: { $0.id == id }) ? id : nil
+                    } ?? conversations.first?.id ?? ""
+                }
+            }
+        }
+    }
+
+    private func save() async {
+        guard canSave else { return }
+        isSaving = true
+        errorMessage = nil
+        defer { isSaving = false }
+        let request = MordeEventTriggerCreateRequest(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            target_conversation_id: conversationID, protocol_binding: protocolBinding, event_types: normalizedEventTypes,
+            action: "wake_wait", action_event_type: actionEventType, instruction: instruction,
+            allowed_tools: [], resource_ids: [], expires_at: nil)
+        do {
+            let created = try await onCreate(request)
+            onSaved(created)
+            dismiss()
+        } catch {
+            errorMessage = MIFAutomationRoom.readableError(error, subject: "事件入口")
+        }
+    }
+}
+
+private struct MIFMonitorForm: View {
+    private enum Kind: String, CaseIterable, Identifiable {
+        case workspaceFile = "workspace_file", web, task
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .workspaceFile: "工作区文件"
+            case .web: "公开网页"
+            case .task: "Task 状态"
+            }
+        }
+    }
+
+    private enum ActionKind: String, CaseIterable, Identifiable {
+        case notify, resumeWait = "resume_wait"
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .notify: "通知原对话"
+            case .resumeWait: "继续指定的现有等待"
+            }
+        }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    let conversations: [MordeConversation]
+    let workspaces: [MordeWorkspace]
+    let tasks: [MordeTask]
+    let onCreate: (MordeMonitorCreateRequest) async throws -> MordeMonitor
+    let onSaved: (MordeMonitor) -> Void
+    @State private var kind: Kind = .web
+    @State private var conversationID = ""
+    @State private var workspaceID = ""
+    @State private var taskID = ""
+    @State private var resumeTaskID = ""
+    @State private var resumeEventType = "external_confirmation"
+    @State private var path = ""
+    @State private var url = "https://"
+    @State private var containsText = ""
+    @State private var filePredicate = "appears"
+    @State private var webPredicate = "contains"
+    @State private var taskState = "completed"
+    @State private var actionKind: ActionKind = .notify
+    @State private var repeats = false
+    @State private var intervalSeconds = 300
+    @State private var expiresAt = Calendar.current.date(byAdding: .day, value: 7, to: Date()) ?? Date().addingTimeInterval(7 * 86_400)
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    private var selectedTask: MordeTask? { tasks.first(where: { $0.id == taskID }) }
+    private var resumeWaitTasks: [MordeTask] {
+        tasks.filter { task in
+            guard task.status == "queued", task.waiting_reason == "external_conditions",
+                  let revision = task.current_revision, revision > 0, task.desired_revision == revision,
+                  let wait = task.external_wait, wait.task_revision == revision,
+                  let sequence = wait.wait_sequence, sequence > 0,
+                  ["active", "ready"].contains(wait.state ?? ""),
+                  let expiry = MIFAutomationRoom.parseDate(wait.expires_at), expiry > Date().addingTimeInterval(120),
+                  let eventTypes = wait.wake_event_types else { return false }
+            return eventTypes.contains(where: MIFAutomationRoom.allowedFollowupEventTypes.contains)
+        }
+    }
+    private var selectedResumeTask: MordeTask? { resumeWaitTasks.first(where: { $0.id == resumeTaskID }) }
+    private var selectedResumeWaitExpiry: Date? {
+        MIFAutomationRoom.parseDate(selectedResumeTask?.external_wait?.expires_at)
+    }
+    private var maxExpirationDate: Date {
+        let ninetyDays = Date().addingTimeInterval(90 * 86_400)
+        guard actionKind == .resumeWait, let waitExpiry = selectedResumeWaitExpiry else { return ninetyDays }
+        return min(ninetyDays, waitExpiry.addingTimeInterval(-60))
+    }
+    private var allowedResumeEventTypes: [String] {
+        (selectedResumeTask?.external_wait?.wake_event_types ?? [])
+            .filter(MIFAutomationRoom.allowedFollowupEventTypes.contains)
+    }
+    private var availableConversations: [MordeConversation] {
+        guard actionKind == .resumeWait, let selectedResumeTask else { return conversations }
+        return conversations.filter { $0.id == selectedResumeTask.conversation_id }
+    }
+
+    private var canSave: Bool {
+        guard !isSaving, conversations.contains(where: { $0.id == conversationID }), expiresAt > Date() else { return false }
+        if actionKind == .resumeWait {
+            guard kind != .task, let resumeTask = selectedResumeTask, resumeTask.conversation_id == conversationID,
+                  let revision = resumeTask.current_revision, resumeTask.desired_revision == revision,
+                  resumeTask.external_wait?.task_revision == revision,
+                  let sequence = resumeTask.external_wait?.wait_sequence, sequence > 0,
+                  let waitExpiry = selectedResumeWaitExpiry, expiresAt < waitExpiry,
+                  allowedResumeEventTypes.contains(resumeEventType) else { return false }
+        }
+        switch kind {
+        case .workspaceFile:
+            return workspaces.contains(where: { $0.id == workspaceID }) &&
+                !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .web:
+            guard let components = URLComponents(string: url.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+            return components.scheme == "https" && components.host != nil &&
+                components.user == nil && components.password == nil && components.fragment == nil &&
+                !containsText.isEmpty && containsText.utf8.count <= 2048
+        case .task:
+            return selectedTask?.current_revision.map { $0 > 0 } == true
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("范围") {
+                    Picker("原对话", selection: $conversationID) {
+                        Text("选择对话").tag("")
+                        ForEach(availableConversations) { item in Text(item.title).tag(item.id) }
+                    }
+                    if actionKind == .resumeWait {
+                        Picker("继续中的 Task", selection: $resumeTaskID) {
+                            Text("选择等待中的 Task").tag("")
+                            ForEach(resumeWaitTasks) { task in Text(task.displayTitle).tag(task.id) }
+                        }
+                        .accessibilityIdentifier("morde.automation.monitor.resume_task")
+                        Picker("继续等待类型", selection: $resumeEventType) {
+                            Text("选择事件").tag("")
+                            ForEach(allowedResumeEventTypes, id: \.self) { Text(Self.eventLabel($0)).tag($0) }
+                        }
+                        Text("只会唤醒该个人 Task 当前有效的等待；任务修订或等待序号变化时，服务端会拒绝唤醒。")
+                            .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                    }
+                    Picker("观察条件", selection: $kind) {
+                        ForEach(Kind.allCases) { item in Text(item.title).tag(item) }
+                    }
+                    Picker("满足后的动作", selection: $actionKind) {
+                        ForEach(ActionKind.allCases) { item in Text(item.title).tag(item) }
+                    }
+                }
+                conditionSection
+                Section("检查频率与有效期") {
+                    if actionKind == .notify {
+                        Toggle("重复检查", isOn: $repeats)
+                        if repeats {
+                            Stepper("每 \(intervalSeconds) 秒检查一次", value: $intervalSeconds,
+                                    in: 10...86_400, step: 10)
+                        }
+                    } else {
+                        Text("继续等待只在首次满足时触发，避免重复唤醒同一等待。")
+                            .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                    }
+                    DatePicker("到期时间", selection: $expiresAt, in: Date().addingTimeInterval(60)...max(
+                        Date().addingTimeInterval(61), maxExpirationDate),
+                               displayedComponents: [.date, .hourAndMinute])
+                    Text(actionKind == .resumeWait
+                         ? "到期时间须早于原等待到期。条件无法检查时不会视为满足。"
+                         : "最多保留 90 天。条件无法检查时不会视为满足。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                Section("满足后") {
+                    Label(actionKind == .notify ? "通知所选原对话" : "唤醒指定 Task 的现有等待",
+                          systemImage: actionKind == .notify ? "bell.badge" : "arrowshape.turn.up.right")
+                    Text("不创建新 Task。条件无法检查时不会视为满足。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                if let errorMessage { Section { Text(errorMessage).font(.footnote).foregroundStyle(NanoMuseTones.dangerInk) } }
+            }
+            .navigationTitle("新建条件监控")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isSaving ? "正在创建…" : "创建") { Task { await save() } }
+                        .disabled(!canSave)
+                }
+            }
+            .onAppear {
+                if conversationID.isEmpty {
+                    conversationID = MordeClient.shared.currentConversation.flatMap { id in
+                        conversations.contains(where: { $0.id == id }) ? id : nil
+                    } ?? conversations.first?.id ?? ""
+                }
+                if workspaceID.isEmpty { workspaceID = workspaces.first?.id ?? "" }
+                if taskID.isEmpty { taskID = tasks.first?.id ?? "" }
+                if resumeTaskID.isEmpty { resumeTaskID = resumeWaitTasks.first?.id ?? "" }
+                syncResumeWaitSelection()
+            }
+            .onChange(of: actionKind) { _ in
+                if actionKind == .resumeWait { repeats = false }
+                syncResumeWaitSelection()
+            }
+            .onChange(of: resumeTaskID) { _ in syncResumeWaitSelection() }
+            .onChange(of: kind) { _ in
+                if kind == .task && actionKind == .resumeWait { actionKind = .notify }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var conditionSection: some View {
+        switch kind {
+        case .workspaceFile:
+            Section("Workspace 文件") {
+                Picker("Workspace", selection: $workspaceID) {
+                    Text("选择 Workspace").tag("")
+                    ForEach(workspaces) { Text($0.name).tag($0.id) }
+                }
+                TextField("相对文件路径", text: $path)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Picker("条件", selection: $filePredicate) {
+                    Text("文件出现").tag("appears")
+                    Text("文件消失").tag("disappears")
+                    Text("文件变化").tag("changes")
+                }
+                Text("消失和变化条件由服务端读取并保存创建时的基线；文件内容不会写入检查记录。")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+        case .web:
+            Section("公开网页") {
+                TextField("HTTPS 网页地址", text: $url).keyboardType(.URL)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                TextField("检查文本", text: $containsText)
+                Picker("条件", selection: $webPredicate) {
+                    Text("包含文本").tag("contains")
+                    Text("不包含文本").tag("not_contains")
+                }
+                Text("服务端只读取有界网页文本；私网地址、凭据 URL、读取失败或截断都不会触发“不包含”。")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+        case .task:
+            Section("个人 Task") {
+                Picker("Task", selection: $taskID) {
+                    Text("选择 Task").tag("")
+                    ForEach(tasks) { task in Text(task.displayTitle).tag(task.id) }
+                }
+                Picker("预期状态", selection: $taskState) {
+                    ForEach(["queued", "running", "waiting_user", "completed", "failed", "cancelled"], id: \.self) { value in
+                        Text(Self.taskStateLabel(value)).tag(value)
+                    }
+                }
+                Text("状态绑定所选 Task 当前修订。项目 Task 不会显示在这里。")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+        }
+    }
+
+    private func save() async {
+        guard canSave else { return }
+        isSaving = true
+        errorMessage = nil
+        defer { isSaving = false }
+        let condition: MordeMonitorCondition
+        switch kind {
+        case .workspaceFile:
+            condition = .file(MordeMonitorFile(root: MordeMonitorTarget(kind: "workspace", id: workspaceID),
+                path: path.trimmingCharacters(in: .whitespacesAndNewlines), predicate: filePredicate, baseline: nil))
+        case .web:
+            condition = .web(MordeMonitorWeb(url: url.trimmingCharacters(in: .whitespacesAndNewlines),
+                text: containsText, predicate: webPredicate))
+        case .task:
+            guard let task = selectedTask, let revision = task.current_revision else { return }
+            condition = .task(MordeMonitorTaskCondition(task_id: task.id, task_revision: revision,
+                subject: "task", agent_session_id: nil, expected_task_state: taskState, expected_agent_state: nil))
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let action: MordeMonitorAction
+        if actionKind == .notify {
+            action = MordeMonitorAction(kind: "notify", conversation_id: conversationID,
+                task_id: nil, task_revision: nil, wait_sequence: nil, event_type: nil, objective: nil)
+        } else {
+            guard let task = selectedResumeTask, let revision = task.current_revision,
+                  let sequence = task.external_wait?.wait_sequence else { return }
+            action = MordeMonitorAction(kind: "resume_wait", conversation_id: nil,
+                task_id: task.id, task_revision: revision, wait_sequence: sequence,
+                event_type: resumeEventType, objective: nil)
+        }
+        let request = MordeMonitorCreateRequest(conversation_id: conversationID, condition: condition,
+            policy: MordeMonitorPolicy(mode: repeats ? "repeat" : "once",
+                check_interval_seconds: repeats ? intervalSeconds : 0, expires_at: formatter.string(from: expiresAt)),
+            action: action)
+        do {
+            let created = try await onCreate(request)
+            onSaved(created)
+            dismiss()
+        } catch { errorMessage = MIFAutomationRoom.readableError(error, subject: "条件监控") }
+    }
+
+    private static func taskStateLabel(_ value: String) -> String {
+        switch value {
+        case "queued": "排队中"
+        case "running": "执行中"
+        case "waiting_user": "等待用户"
+        case "completed": "已完成"
+        case "failed": "失败"
+        case "cancelled": "已取消"
+        default: value
+        }
+    }
+
+    private func syncResumeWaitSelection() {
+        guard actionKind == .resumeWait, let task = selectedResumeTask else { return }
+        conversationID = task.conversation_id
+        if !allowedResumeEventTypes.contains(resumeEventType) {
+            resumeEventType = allowedResumeEventTypes.first ?? ""
+        }
+        let minimum = Date().addingTimeInterval(60)
+        expiresAt = min(max(expiresAt, minimum), max(minimum.addingTimeInterval(1), maxExpirationDate))
+    }
+
+    private static func eventLabel(_ value: String) -> String {
+        switch value {
+        case "connector_state_changed": "连接状态变化"
+        case "device_online": "设备重新在线"
+        case "external_confirmation": "外部确认"
+        case "resource_changed": "资源发生变化"
+        case "workspace_changed": "工作区发生变化"
+        default: "可用等待事件"
+        }
+    }
+}
+
+private struct MIFOneTimeFollowupForm: View {
+    let candidates: [MIFFollowupCandidate]
+    let defaultModelID: String?
+    let onCreate: (MordeScheduleCreateRequest) async throws -> MordeScheduleDTO
+    let onSaved: (MordeScheduleDTO) -> Void
+    @State private var selectedTaskID = ""
+    @State private var selectedEventType = ""
+    @State private var runAt = Date().addingTimeInterval(3_600)
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    private var selected: MIFFollowupCandidate? { candidates.first(where: { $0.id == selectedTaskID }) }
+    private var allowedEventTypes: [String] {
+        guard let selected else { return [] }
+        return selected.wakeEventTypes.filter(MIFAutomationRoom.allowedFollowupEventTypes.contains)
+    }
+
+    private var canSave: Bool {
+        guard !isSaving, let selected, defaultModelID?.isEmpty == false,
+              selected.task.current_revision == selected.task.desired_revision,
+              let revision = selected.task.current_revision,
+              selected.task.external_wait?.task_revision == revision,
+              let sequence = selected.task.external_wait?.wait_sequence, sequence > 0,
+              selected.task.status == "queued", selected.task.waiting_reason == "external_conditions",
+              runAt > Date(), runAt < selected.waitExpiresAt,
+              allowedEventTypes.contains(selectedEventType) else { return false }
+        return true
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("设置一次性跟进").font(.headline)
+            Picker("等待中的 Task", selection: $selectedTaskID) {
+                Text("选择 Task").tag("")
+                ForEach(candidates) { candidate in Text(candidate.title).tag(candidate.id) }
+            }
+            .accessibilityIdentifier("morde.automation.followup.task")
+            if let selected {
+                Text("等待到期：\(DateFormatter.localizedString(from: selected.waitExpiresAt, dateStyle: .short, timeStyle: .short))")
+                    .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                Picker("等待事件", selection: $selectedEventType) {
+                    Text("选择事件").tag("")
+                    ForEach(allowedEventTypes, id: \.self) { Text(Self.eventLabel($0)).tag($0) }
+                }
+                DatePicker("跟进时间", selection: $runAt,
+                    in: Date().addingTimeInterval(60)...max(Date().addingTimeInterval(61), selected.waitExpiresAt.addingTimeInterval(-1)),
+                    displayedComponents: [.date, .hourAndMinute])
+            }
+            Text("到时只恢复该 Task 的当前等待；失效等待将暂停并显示回执，不会改为新任务。")
+                .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            if let errorMessage { Text(errorMessage).font(.footnote).foregroundStyle(NanoMuseTones.dangerInk) }
+            Button(isSaving ? "正在保存…" : "保存一次性跟进") { Task { await save() } }
+                .buttonStyle(.borderedProminent).disabled(!canSave)
+                .accessibilityIdentifier("morde.automation.followup.create")
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(NanoMuseTones.hairline))
+        .onAppear {
+            if selectedTaskID.isEmpty { selectedTaskID = candidates.first?.id ?? "" }
+            syncEventType()
+            clampDate()
+        }
+        .onChange(of: selectedTaskID) { _ in syncEventType(); clampDate() }
+        .onChange(of: selectedEventType) { _ in clampDate() }
+    }
+
+    private func syncEventType() {
+        if !allowedEventTypes.contains(selectedEventType) { selectedEventType = allowedEventTypes.first ?? "" }
+    }
+
+    private func clampDate() {
+        guard let selected else { return }
+        if runAt <= Date() { runAt = Date().addingTimeInterval(3_600) }
+        if runAt >= selected.waitExpiresAt { runAt = selected.waitExpiresAt.addingTimeInterval(-60) }
+    }
+
+    private func save() async {
+        guard canSave, let selected, let revision = selected.task.current_revision,
+              let sequence = selected.task.external_wait?.wait_sequence,
+              let modelID = defaultModelID else { return }
+        isSaving = true
+        errorMessage = nil
+        defer { isSaving = false }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let spec = MordeScheduleFollowupSpec(conversation_id: selected.task.conversation_id,
+            task_id: selected.task.id, task_revision: revision, wait_sequence: sequence,
+            event_type: selectedEventType)
+        let request = MordeScheduleCreateRequest(host_id: selected.task.host_id, model_id: modelID,
+            objective: "按指定时间检查原任务的等待状态。", timing: MordeScheduleTimingDTO(kind: "once",
+                run_at: formatter.string(from: runAt), starts_on: nil, local_time: nil,
+                time_zone: TimeZone.current.identifier, weekdays: nil),
+            budget: MordeScheduleBudgetDTO(active_seconds: 1, tool_calls: 1, model_tokens: 1),
+            misfire_policy: "skip", notification_events: [], observation: nil, followup: spec)
+        do { onSaved(try await onCreate(request)) }
+        catch { errorMessage = MIFAutomationRoom.readableError(error, subject: "一次性跟进") }
+    }
+
+    private static func eventLabel(_ value: String) -> String {
+        switch value {
+        case "connector_state_changed": "连接状态变化"
+        case "device_online": "设备重新在线"
+        case "external_confirmation": "外部确认"
+        case "resource_changed": "资源发生变化"
+        case "workspace_changed": "工作区发生变化"
+        default: "可用等待事件"
         }
     }
 }
@@ -22401,6 +26191,82 @@ private struct MIFConversationMessageSourceList: View {
 
 private enum MordeConversationBubblePalette {
     static let userMessage = NanoMuseTones.userMessage
+}
+
+private struct MordeConversationTurnGateCard: View {
+    let gate: MordeConversationTurnGate
+    let onSubmit: @MainActor (String, String) async -> Bool
+
+    @State private var answer = ""
+    @State private var sending = false
+    @State private var errorMessage: String?
+    @State private var keyedAnswer: String?
+    @State private var idempotencyKey = UUID().uuidString
+
+    private var isAnswered: Bool { gate.status == "answered" }
+    private var canSubmit: Bool { MordeConversationTurnGatePolicy.canSubmitAnswer(answer, for: gate) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("需要补充信息")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NanoMuseTones.secondaryText)
+            if let question = gate.question {
+                Text(verbatim: question)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("morde.turnGate.question.\(gate.gate_id)")
+            }
+            if isAnswered {
+                Label("已提交，正在等待继续处理。", systemImage: "checkmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(NanoMuseTones.secondaryText)
+                    .accessibilityIdentifier("morde.turnGate.submitted.\(gate.gate_id)")
+            } else if MordeConversationTurnGatePolicy.isPendingClarification(gate) {
+                Text("等待你的回复")
+                    .font(.footnote)
+                    .foregroundStyle(NanoMuseTones.secondaryText)
+                TextField("补充说明", text: $answer, axis: .vertical)
+                    .lineLimit(3...6)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(sending)
+                    .accessibilityIdentifier("morde.turnGate.answer.\(gate.gate_id)")
+                Button(sending ? "正在提交…" : "提交并继续") { submitAnswer() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(sending || !canSubmit)
+                    .accessibilityIdentifier("morde.turnGate.submit.\(gate.gate_id)")
+            }
+            if let errorMessage {
+                Text(verbatim: errorMessage)
+                    .font(.footnote)
+                    .foregroundStyle(NanoMuseTones.warning)
+                    .accessibilityIdentifier("morde.turnGate.error.\(gate.gate_id)")
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(NanoMuseTones.hairline))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("morde.turnGate.\(gate.gate_id)")
+    }
+
+    private func submitAnswer() {
+        let cleanAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sending, MordeConversationTurnGatePolicy.canSubmitAnswer(cleanAnswer, for: gate) else { return }
+        if keyedAnswer != cleanAnswer {
+            keyedAnswer = cleanAnswer
+            idempotencyKey = UUID().uuidString
+        }
+        let requestKey = idempotencyKey
+        sending = true
+        errorMessage = nil
+        Task { @MainActor in
+            let succeeded = await onSubmit(cleanAnswer, requestKey)
+            sending = false
+            if !succeeded { errorMessage = "提交失败，请检查网络后重试。" }
+        }
+    }
 }
 
 private struct MordeChatClarificationCard: View {
@@ -22559,7 +26425,7 @@ private struct MIFMordeMessageBubble: View {
     private var userMessageFill: Color { MordeConversationBubblePalette.userMessage }
     private var sourceLines: [MordeConversationMessageSourceLine] {
         guard !isUser else { return [] }
-        return MordeConversationMessageSourcePresentation.lines(message.sources, userMessages: sourceMessages)
+        return MordeConversationMessageSourcePresentation.lines(for: message, userMessages: sourceMessages)
     }
     private var sourceContentMatchesMessage: Bool {
         !sourceLines.isEmpty && sourceLines.map(\.source.content).joined(separator: "\n\n") == message.content
@@ -22643,7 +26509,8 @@ private struct MIFMordeMessageBubble: View {
                         // user messages or 3pt for assistant messages.
                         .padding(.top, isUser ? 2 : 5)
                     }
-                    if isUser, let pending {
+                    if isUser, let pending, message.routing_failure_reason != "partial_reply_interrupted",
+                       message.routing_failure_reason != "privacy_context_reset_required" {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {
                                 Text(verbatim: NSLocalizedString(serviceNeedsUpdate && pending.state == .pending
@@ -22710,13 +26577,6 @@ private struct MIFMordeMessageBubble: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                     .accessibilityIdentifier("morde.chat.message.taskRecovery.lastWork.\(task.id)")
                             }
-                            NavigationLink {
-                                MIFTaskDetailView(taskID: task.id)
-                            } label: {
-                                Label(AppLocalized("Open task details and activity"), systemImage: "point.3.connected.trianglepath.dotted")
-                                    .font(.caption.weight(.medium))
-                            }
-                            .accessibilityIdentifier("morde.chat.message.taskRecovery.open.\(task.id)")
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 4)
@@ -23058,6 +26918,7 @@ private struct MordeProjectsRoom: View {
     @State private var projectConversationModelID = ""
     @State private var projectConversationHostID = ""
     @State private var projectConversationWorkspaceID = ""
+    @State private var projectListViewportFrame = CGRect.zero
     @State private var projectAppendTaskID = ""
     @State private var projectConversationApprovalResultID: String?
     @State private var projectConversationApprovalResult: String?
@@ -23412,7 +27273,8 @@ private struct MordeProjectsRoom: View {
                         }
 
                         if let conversation = selectedProjectConversation {
-                            projectConversationTranscript(project, conversation: conversation)
+                            projectConversationTranscript(project, conversation: conversation,
+                                                          viewportFrame: projectListViewportFrame)
                         }
                     }
                 }
@@ -23623,6 +27485,13 @@ private struct MordeProjectsRoom: View {
         .background(NanoMuseTones.canvas)
         .listRowBackground(NanoMuseTones.surface)
         .listRowSeparatorTint(NanoMuseTones.hairline)
+        .background {
+            GeometryReader { viewport in
+                Color.clear.preference(key: MordeResultReadViewportPreferenceKey.self,
+                                       value: viewport.frame(in: .global))
+            }
+        }
+        .onPreferenceChange(MordeResultReadViewportPreferenceKey.self) { projectListViewportFrame = $0 }
         .accessibilityIdentifier("morde.projects.list")
         .navigationTitle("项目")
         .onChange(of: client.user?.id) { _ in revealedProjectUnconfirmedIDs.removeAll() }
@@ -23912,7 +27781,8 @@ private struct MordeProjectsRoom: View {
     }
 
     private func projectConversationTranscript(_ project: MordeProject,
-                                               conversation: MordeProjectConversation) -> some View {
+                                               conversation: MordeProjectConversation,
+                                               viewportFrame: CGRect) -> some View {
         let conversationMessages = client.displayedProjectConversationMessages
         let statusMessages = conversationMessages.filter { $0.conversation_id == conversation.id }
         let processingTaskStates = client.projectConversationTasks.filter { $0.conversation_id == conversation.id }.map {
@@ -23957,14 +27827,42 @@ private struct MordeProjectsRoom: View {
             ForEach(conversationMessages) { message in
                 let receipts = conversationReceiptScenePhase == .active
                     ? client.displayedFinalReceipts(message.clientMessage, projectID: project.id) : []
+                let readReceipts = conversationReceiptScenePhase == .active
+                    ? client.displayedFinalReadReceipts(message.clientMessage, projectID: project.id) : []
+                let confirmationItems = conversationReceiptScenePhase == .active
+                    ? client.displayedFinalResultConfirmationItems(message.clientMessage, projectID: project.id) : []
                 let receiptScope = client.taskPageScopeKey
                 projectConversationMessageRow(message, showsProcessingBubble: processingMessageIDs.contains(message.id))
+                    .background {
+                        if readReceipts.isEmpty {
+                            Color.clear
+                        } else {
+                            GeometryReader { proxy in
+                                MordeTaskResultReadReceiptProbe(frame: proxy.frame(in: .global),
+                                    viewport: viewportFrame, receipts: readReceipts) { receipt in
+                                        await client.recordDisplayedResultReadReceipt(receipt, projectID: project.id,
+                                                                                      expectedScopeKey: receiptScope)
+                                    }
+                            }
+                        }
+                    }
                     .task(id: receipts.map { [receiptScope ?? "", String(client.conversationReceiptReconnectGeneration),
                                                $0.taskID, String($0.revision), $0.messageID] }) {
                         for receipt in receipts {
                             await client.recordDisplayedFinalReceipt(receipt, projectID: project.id, expectedScopeKey: receiptScope)
                         }
                     }
+                conversationTurnGateSection(for: message.clientMessage, projectID: project.id,
+                    refreshToken: "\(message.id):\(message.routing_status ?? ""):\(conversationMessages.last(where: { $0.conversation_id == conversation.id })?.id ?? "")")
+                if !confirmationItems.isEmpty {
+                    MordeTaskResultConfirmationCards(rows: confirmationItems.map { item in
+                        MordeTaskResultConfirmationRow(id: item.id, taskID: item.receipt.taskID,
+                            title: item.title, confirmed: item.confirmed) {
+                                try await client.confirmDisplayedTaskResult(item, projectID: project.id,
+                                                                           expectedScopeKey: receiptScope)
+                            }
+                    })
+                }
             }
             ForEach(client.visibleUnconfirmedMessages.filter {
                 $0.projectID == project.id && $0.conversationID == conversation.id
@@ -24001,7 +27899,8 @@ private struct MordeProjectsRoom: View {
             MordeProjectAttachmentContract.isValidAttachmentID($0) && seen.insert($0).inserted
         }
         let sourceMessages = client.displayedProjectConversationMessages.filter { $0.role == "user" }.map(\.clientMessage)
-        let sourceLines = MordeConversationMessageSourcePresentation.lines(message.sources, userMessages: sourceMessages)
+        let sourceLines = MordeConversationMessageSourcePresentation.lines(
+            for: message.clientMessage, userMessages: sourceMessages)
         let sourceContentMatchesMessage = !sourceLines.isEmpty &&
             sourceLines.map(\.source.content).joined(separator: "\n\n") == message.content
         let canRetryProcessing = isUser && message.actor_id == client.user?.id &&
@@ -24182,9 +28081,14 @@ private struct MordeProjectsRoom: View {
     }
 
     private func projectConversationTaskStatus(_ task: MordeTask) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(task.displayTitle).font(.footnote.weight(.semibold))
-            Text("Task：\(task.statusLabel)").font(.footnote)
+        let blocked = client.taskConversationDeliveryBlocked(task)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(blocked ? AppLocalized("Task result delivery interrupted") : task.displayTitle).font(.footnote.weight(.semibold))
+            Text("Task：\(blocked ? AppLocalized("Task result delivery interrupted") : task.statusLabel)").font(.footnote)
+            if blocked {
+                Text(AppLocalized("Task result delivery was interrupted because privacy settings changed. Start a new empty conversation and describe your request again."))
+                    .font(.footnote).foregroundStyle(NanoMuseTones.warning)
+            } else {
             if let step = task.displayedCurrentStep, !step.isEmpty, step != task.statusLabel {
                 Text(step).font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
             }
@@ -24209,6 +28113,7 @@ private struct MordeProjectsRoom: View {
             } else {
                 Text("仅共享会话创建者可以刷新 Task 状态和处理审批。")
                     .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+            }
             }
         }
     }

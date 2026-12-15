@@ -21,6 +21,7 @@ func TestConversationLongReplyOutputTokensUsesVerifiedModelLimit(t *testing.T) {
 	if err != nil || request.MaxOutputTokens != modelOutputLimit || len(request.Tools) != 0 || len(request.Input) != 1 ||
 		request.Input[0].Type != "message" || request.Input[0].Role != string(conversation.RoleUser) ||
 		request.Input[0].Text != "Please explain the design choices." ||
+		!strings.Contains(request.Instructions, conversationRouteReplyInstructions) ||
 		!ConversationRouteInputFitsContextWindow(request, 32768) {
 		t.Fatalf("long-form request did not preserve the exact text-only budget: %+v err=%v", request, err)
 	}

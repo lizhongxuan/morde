@@ -172,23 +172,28 @@ func (o ObservationSpec) ConfigHash() string {
 type RunStatus string
 
 const (
-	RunQueued      RunStatus = "queued"
-	RunRunning     RunStatus = "running"
-	RunWaitingUser RunStatus = "waiting_user"
-	RunPausing     RunStatus = "pausing"
-	RunPaused      RunStatus = "paused"
-	RunStopping    RunStatus = "stopping"
-	RunCompleted   RunStatus = "completed"
-	RunFailed      RunStatus = "failed"
-	RunCancelled   RunStatus = "cancelled"
-	RunSkipped     RunStatus = "skipped"
-	RunMissed      RunStatus = "missed"
+	RunQueued             RunStatus = "queued"
+	RunRunning            RunStatus = "running"
+	RunWaitingUser        RunStatus = "waiting_user"
+	RunPausing            RunStatus = "pausing"
+	RunPaused             RunStatus = "paused"
+	RunStopping           RunStatus = "stopping"
+	RunCompleted          RunStatus = "completed"
+	RunFailed             RunStatus = "failed"
+	RunCancelled          RunStatus = "cancelled"
+	RunSkipped            RunStatus = "skipped"
+	RunMissed             RunStatus = "missed"
+	RunFollowupPending    RunStatus = "followup_pending"
+	RunFollowupDispatched RunStatus = "followup_dispatched"
+	RunFollowupPaused     RunStatus = "followup_paused"
+	RunFollowupUnknown    RunStatus = "followup_unknown"
 )
 
 func (s RunStatus) Valid() bool {
 	switch s {
 	case RunQueued, RunRunning, RunWaitingUser, RunPausing, RunPaused, RunStopping,
-		RunCompleted, RunFailed, RunCancelled, RunSkipped, RunMissed:
+		RunCompleted, RunFailed, RunCancelled, RunSkipped, RunMissed, RunFollowupPending,
+		RunFollowupDispatched, RunFollowupPaused, RunFollowupUnknown:
 		return true
 	default:
 		return false
@@ -197,7 +202,7 @@ func (s RunStatus) Valid() bool {
 
 func (s RunStatus) Active() bool {
 	switch s {
-	case RunQueued, RunRunning, RunWaitingUser, RunPausing, RunPaused, RunStopping:
+	case RunQueued, RunRunning, RunWaitingUser, RunPausing, RunPaused, RunStopping, RunFollowupPending:
 		return true
 	default:
 		return false
@@ -211,7 +216,45 @@ const (
 	SkipOverlap             SkipReason = "overlap"
 	SkipAuthorizationEnded  SkipReason = "authorization_ended"
 	SkipPersonalRuleRevoked SkipReason = "personal_rule_revoked"
+	SkipBudgetProtection    SkipReason = "budget_protection"
 )
+
+func (r SkipReason) Valid() bool {
+	switch r {
+	case SkipDSTGap, SkipOverlap, SkipAuthorizationEnded, SkipPersonalRuleRevoked, SkipBudgetProtection:
+		return true
+	default:
+		return false
+	}
+}
+
+type BudgetPolicyVersion string
+
+const (
+	BudgetPolicyLegacyFixed BudgetPolicyVersion = "legacy.fixed.v0"
+	BudgetPolicyAutoRenew   BudgetPolicyVersion = "morde.auto_renew.v1"
+)
+
+// BudgetProtection is an internal, versioned schedule snapshot. Public
+// schedule APIs do not accept this policy until AR13 calibrates its limits.
+type BudgetProtection struct {
+	CalibrationVersion string `json:"-"`
+	WindowSeconds      int64  `json:"-"`
+	MaxActiveSeconds   int64  `json:"-"`
+	MaxToolCalls       int64  `json:"-"`
+	MaxModelTokens     int64  `json:"-"`
+}
+
+func (p *BudgetProtection) Validate(initial task.Budget) error {
+	if p == nil || strings.TrimSpace(p.CalibrationVersion) == "" || len(p.CalibrationVersion) > 128 ||
+		p.WindowSeconds < 1 || p.WindowSeconds > 31_536_000 ||
+		p.MaxActiveSeconds < initial.ActiveSeconds || p.MaxActiveSeconds > 31_536_000 ||
+		p.MaxToolCalls < initial.ToolCalls || p.MaxToolCalls > 1_000_000 ||
+		p.MaxModelTokens < initial.ModelTokens || p.MaxModelTokens > 2_147_483_647 {
+		return errors.New("schedule budget protection is invalid")
+	}
+	return nil
+}
 
 type Action string
 
@@ -244,6 +287,75 @@ type PersonalRuleSelection struct {
 	CandidateRevision int64  `json:"candidate_revision"`
 }
 
+// FollowupSpec binds a one-time Schedule to one exact Task external wait. It
+// can only wake that existing Task; it never authorizes creating a replacement.
+type FollowupSpec struct {
+	ConversationID string `json:"conversation_id"`
+	TaskID         string `json:"task_id"`
+	TaskRevision   int64  `json:"task_revision"`
+	WaitSequence   int64  `json:"wait_sequence"`
+	EventType      string `json:"event_type"`
+}
+
+func (f FollowupSpec) Validate() error {
+	if !domain.ValidConversationID(f.ConversationID) || !domain.ValidTaskID(f.TaskID) ||
+		f.TaskRevision < 0 || f.WaitSequence < 1 {
+		return errors.New("schedule follow-up target is invalid")
+	}
+	switch f.EventType {
+	case "connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed":
+		return nil
+	default:
+		return errors.New("schedule follow-up event type is invalid")
+	}
+}
+
+type FollowupReceiptStatus string
+
+const (
+	FollowupReceiptPending    FollowupReceiptStatus = "pending"
+	FollowupReceiptDispatched FollowupReceiptStatus = "dispatched"
+	FollowupReceiptPaused     FollowupReceiptStatus = "paused"
+	FollowupReceiptUnknown    FollowupReceiptStatus = "unknown"
+)
+
+func (s FollowupReceiptStatus) Valid() bool {
+	return s == FollowupReceiptPending || s == FollowupReceiptDispatched ||
+		s == FollowupReceiptPaused || s == FollowupReceiptUnknown
+}
+
+// FollowupReceipt is the durable handoff record for one Schedule occurrence.
+// It contains identifiers only; the Task wait itself remains the authority.
+type FollowupReceipt struct {
+	ID                         string
+	ScheduleID                 string
+	OwnerID                    string
+	ConversationID             string
+	TaskID                     string
+	TaskRevision               int64
+	WaitSequence               int64
+	EventType                  string
+	SourceAuthorizationVersion int64
+	ConfigurationCurrent       bool `json:"-"`
+	OccurrenceKey              string
+	Status                     FollowupReceiptStatus
+	Attempt                    int
+	FailureCode                string
+	NextAttemptAt              *time.Time
+	CreatedAt                  time.Time
+	UpdatedAt                  time.Time
+	DispatchedAt               *time.Time
+}
+
+// Followup is the server-owned authorization state for the client-supplied
+// exact wait binding. LastReceipt is populated by read queries only.
+type Followup struct {
+	FollowupSpec
+	AuthorizationVersion int64
+	Enabled              bool
+	LastReceipt          *FollowupReceipt
+}
+
 type PersonalRuleValidationStatus string
 
 const (
@@ -271,19 +383,24 @@ type Schedule struct {
 	ObservationConfigHash string
 	BaselineFingerprint   string
 	PersonalRule          *PersonalRuleBinding
+	Followup              *Followup `json:"-"`
 	// OriginConversationID is an internal, explicit opt-in for result delivery only.
 	OriginConversationID string `json:"-"`
 	// ExecutionPolicy is an internal control-plane policy and is omitted from
 	// public JSON responses. Blank values from legacy callers mean standard.
-	ExecutionPolicy   ExecutionPolicy `json:"-"`
-	NextOccurrenceKey string
-	NextRunAt         *time.Time
-	NextCheckAt       *time.Time
-	LastRun           *Run
-	CurrentRun        *Run
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
-	ExecutionEpoch    int64
+	ExecutionPolicy ExecutionPolicy `json:"-"`
+	// Budget policy fields are server-only. Empty policy values are normalized
+	// to the historical fixed-budget contract by the store.
+	BudgetPolicyVersion BudgetPolicyVersion `json:"-"`
+	BudgetProtection    *BudgetProtection   `json:"-"`
+	NextOccurrenceKey   string
+	NextRunAt           *time.Time
+	NextCheckAt         *time.Time
+	LastRun             *Run
+	CurrentRun          *Run
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+	ExecutionEpoch      int64
 }
 
 type Run struct {
@@ -294,6 +411,11 @@ type Run struct {
 	ScheduledAt                  *time.Time
 	CoalescedCount               int64
 	Status                       RunStatus
+	FollowupReceiptID            string
+	FollowupStatus               FollowupReceiptStatus
+	FollowupFailureCode          string
+	FollowupAttempt              int
+	FollowupNextAttemptAt        *time.Time
 	SkipReason                   *SkipReason
 	TaskID                       *string
 	NotificationEvents           []NotificationEvent
@@ -447,11 +569,31 @@ func Validate(s Schedule) error {
 	if err := s.Budget.ValidateSchedule(); err != nil {
 		return err
 	}
+	if s.BudgetPolicyVersion != "" && s.BudgetPolicyVersion != BudgetPolicyLegacyFixed && s.BudgetPolicyVersion != BudgetPolicyAutoRenew {
+		return errors.New("schedule budget policy version is invalid")
+	}
+	if s.BudgetPolicyVersion == BudgetPolicyAutoRenew {
+		if err := s.BudgetProtection.Validate(s.Budget); err != nil {
+			return err
+		}
+	} else if s.BudgetProtection != nil {
+		return errors.New("legacy schedule cannot have budget protection")
+	}
 	if s.PersonalRule != nil {
 		if !validRuleBindingID(s.PersonalRule.CandidateID) || s.PersonalRule.CandidateRevision < 1 ||
 			(s.PersonalRule.SourceMemoryID == "") != (s.PersonalRule.SourceMemoryRevision == 0) ||
 			(s.PersonalRule.SourceMemoryID != "" && s.PersonalRule.SourceMemoryRevision < 1) {
 			return errors.New("schedule personal rule binding is invalid")
+		}
+	}
+	if s.Followup != nil {
+		if s.Timing.Kind != TimingOnce || s.Observation != nil || s.PersonalRule != nil ||
+			s.OriginConversationID != "" || s.Followup.Validate() != nil || s.Followup.AuthorizationVersion < 0 {
+			return errors.New("schedule follow-up binding is invalid")
+		}
+		if s.Followup.LastReceipt != nil && (!domain.ValidOperationID(s.Followup.LastReceipt.ID) ||
+			!s.Followup.LastReceipt.Status.Valid() || s.Followup.LastReceipt.Attempt < 0) {
+			return errors.New("schedule follow-up receipt is invalid")
 		}
 	}
 	seen := make(map[NotificationEvent]struct{}, len(s.NotificationEvents))

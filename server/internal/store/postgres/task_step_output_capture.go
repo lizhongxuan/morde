@@ -494,8 +494,14 @@ func (s *Store) GetTaskStepOutputCapturePage(ctx context.Context, actorID, taskI
 		if err != nil {
 			return err
 		}
+		if err := lockTaskConversationContentPrivacyInTx(ctx, tx, taskID, ownerID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `SELECT id FROM tasks WHERE id=$1 AND owner_id=$2 FOR SHARE`, taskID, ownerID); err != nil {
 			return domain.NewError(domain.CodeNotFound, "supplemental output page not found")
+		}
+		if err := requireTaskConversationContentReadableInTx(ctx, tx, taskID, ownerID); err != nil {
+			return err
 		}
 		var pageIndex, pageOffset, pageBytes pgtype.Int4
 		var pageDigest, ciphertext []byte

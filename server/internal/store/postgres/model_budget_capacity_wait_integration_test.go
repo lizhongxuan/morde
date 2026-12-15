@@ -13,8 +13,10 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -230,6 +232,176 @@ func assertCapacityDeadlineRows(t *testing.T, f routeActionsTestFixture, ownerID
 	}
 }
 
+func reserveCapacityWaitInteractiveCall(t *testing.T, f routeActionsTestFixture, callID string) app.ModelCallReservation {
+	t.Helper()
+	ctx := context.Background()
+	var version time.Time
+	if err := f.store.pool.QueryRow(ctx, `SELECT updated_at FROM model_connections WHERE id='p1234567'`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte("interactive-capacity:" + callID))
+	reservation := app.ModelCallReservation{Source: app.ModelCallClient, Principal: identity.Principal{
+		UserID: f.ownerID, TokenID: f.authorization.TokenID, Kind: identity.KindSession, Role: identity.RoleUser,
+	}, OwnerID: f.ownerID, ModelID: "p1234567", ProviderModel: "test", ConnectionVersion: version,
+		CallID: callID, RequestDigest: digest[:], ReservedTokens: 10, InteractiveModelCallReserve: 1}
+	if err := f.store.ReserveModelCall(ctx, reservation); err != nil {
+		t.Fatalf("reserve interactive model call: %v", err)
+	}
+	return reservation
+}
+
+func TestPostgresModelBudgetCapacityWaitRespectsInteractiveReserve(t *testing.T) {
+	f, fence, request := modelBudgetCapacityWaitFixture(t, 1000, 2)
+	ctx := context.Background()
+	interactive := reserveCapacityWaitInteractiveCall(t, f, "capacity-interactive-001")
+	if err := f.store.WaitForTaskModelBudgetCapacity(ctx, request); err != nil {
+		t.Fatalf("persist capacity wait: %v", err)
+	}
+	confirmCapacityWaitAgentStopped(t, f, fence, 125)
+	deferred, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
+	if err != nil || deferred.Deferred != 1 || deferred.Requeued != 0 {
+		t.Fatalf("Task waiter consumed the interactive reserve: result=%+v err=%v", deferred, err)
+	}
+	if err := f.store.SettleModelCall(ctx, app.ModelCallSettlement{OwnerID: f.ownerID, Source: interactive.Source,
+		CallID: interactive.CallID, Usage: app.ModelUsage{Known: true, InputTokens: 1, OutputTokens: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	requeued, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
+	if err != nil || requeued.Requeued != 1 || requeued.Deferred != 0 {
+		t.Fatalf("Task waiter did not wake after the interactive call settled: result=%+v err=%v", requeued, err)
+	}
+}
+
+func TestPostgresModelBudgetCapacityOneDoesNotInventReserve(t *testing.T) {
+	f, fence, request := modelBudgetCapacityWaitFixture(t, 1000, 1)
+	ctx := context.Background()
+	if err := f.store.WaitForTaskModelBudgetCapacity(ctx, request); err != nil {
+		t.Fatalf("persist capacity wait: %v", err)
+	}
+	confirmCapacityWaitAgentStopped(t, f, fence, 126)
+	requeued, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
+	if err != nil || requeued.Requeued != 1 || requeued.Deferred != 0 {
+		t.Fatalf("capacity-one Task was blocked by a fictitious reserve: result=%+v err=%v", requeued, err)
+	}
+}
+
+func TestPostgresModelBudgetCapacityWaitReserveDisabledRequeues(t *testing.T) {
+	f, fence, request := modelBudgetCapacityWaitFixture(t, 1000, 4)
+	ctx := context.Background()
+	if err := f.store.WaitForTaskModelBudgetCapacity(ctx, request); err != nil {
+		t.Fatalf("persist capacity wait with reserve disabled: %v", err)
+	}
+	confirmCapacityWaitAgentStopped(t, f, fence, 127)
+	requeued, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 0)
+	if err != nil || requeued.Requeued != 1 || requeued.Deferred != 0 || requeued.Paused != 0 {
+		t.Fatalf("reserve-disabled waiter should use full account capacity: result=%+v err=%v", requeued, err)
+	}
+	assertCapacityWaitTaskState(t, f, fence.TaskID, string(task.StatusQueued), "")
+}
+
+func TestPostgresRouteAdmissionIgnoresTaskCapacitySlotClaim(t *testing.T) {
+	f, _, waitRequest := modelBudgetCapacityWaitFixture(t, 1000, 1)
+	ctx := context.Background()
+	if err := f.store.WaitForTaskModelBudgetCapacity(ctx, waitRequest); err != nil {
+		t.Fatalf("persist Task capacity wait: %v", err)
+	}
+	var claims int64
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		var err error
+		claims, err = modelBudgetCapacitySlotClaimsInTx(ctx, tx, f.ownerID, "", "")
+		return err
+	}); err != nil || claims != 1 {
+		t.Fatalf("expected one Task FIFO slot claim, got %d err=%v", claims, err)
+	}
+
+	claim := f.receive(t, "capacity-route-uses-interactive-slot", "start another request", app.ConversationRoutingInput{})
+	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Context.ModelID = "p1234567"
+	var version time.Time
+	if err := f.store.pool.QueryRow(ctx, `SELECT updated_at FROM model_connections WHERE id='p1234567'`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte("interactive-route-reservation"))
+	call := app.ModelCallReservation{Source: app.ModelCallRoute, Route: &app.ConversationRouteModelFence{Claim: claim, Context: snapshot.Context},
+		OwnerID: f.ownerID, ModelID: "p1234567", ProviderModel: "test", ConnectionVersion: version,
+		CallID: "route_capacity_slot_001", RequestDigest: digest[:], ReservedTokens: 10, InteractiveModelCallReserve: 1}
+	if _, err := f.store.PrepareConversationRouteModelCall(ctx, call, nil); err != nil {
+		t.Fatalf("route was blocked by a Task FIFO slot claim: %v", err)
+	}
+}
+
+func TestPostgresRouteUsesReservedSlotWithoutExceedingAccountCapacity(t *testing.T) {
+	f, _, _, fence, modelCall := revisionGatewayFixture(t)
+	ctx := context.Background()
+	if _, err := f.store.pool.Exec(ctx, `UPDATE model_connections SET owner_id=NULL,updated_at=clock_timestamp()
+WHERE id='p1234567'`); err != nil {
+		t.Fatalf("make capacity test model shared: %v", err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `INSERT INTO model_account_budgets(owner_id,token_limit,max_concurrent)
+	VALUES ($1,1000,4) ON CONFLICT (owner_id) DO UPDATE SET token_limit=EXCLUDED.token_limit,max_concurrent=EXCLUDED.max_concurrent`, f.ownerID); err != nil {
+		t.Fatal(err)
+	}
+	var version time.Time
+	if err := f.store.pool.QueryRow(ctx, `SELECT updated_at FROM model_connections WHERE id='p1234567'`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	taskDigest := sha256.Sum256([]byte("active-background-task"))
+	background := app.ModelCallReservation{Source: app.ModelCallTask, Task: &fence, OwnerID: f.ownerID,
+		ModelID: "p1234567", ProviderModel: "test", ConnectionVersion: version, CallID: modelCall.CallID,
+		RequestDigest: taskDigest[:], ReservedTokens: 10, InteractiveModelCallReserve: 1}
+	if err := f.store.ReserveModelCall(ctx, background); err != nil {
+		t.Fatalf("reserve background Task within its reduced cap: %v", err)
+	}
+	for index := 0; index < 2; index++ {
+		clientID := fmt.Sprintf("route-reserve-background-%03d", index+1)
+		clientDigest := sha256.Sum256([]byte(clientID))
+		clientCall := app.ModelCallReservation{Source: app.ModelCallClient, Principal: identity.Principal{
+			UserID: f.ownerID, TokenID: f.authorization.TokenID, Kind: identity.KindSession, Role: identity.RoleUser,
+		}, OwnerID: f.ownerID, ModelID: "p1234567", ProviderModel: "test", ConnectionVersion: version,
+			CallID: clientID, RequestDigest: clientDigest[:], ReservedTokens: 10, InteractiveModelCallReserve: 1}
+		if err := f.store.ReserveModelCall(ctx, clientCall); err != nil {
+			t.Fatalf("reserve background client call %d of 2: %v", index+1, err)
+		}
+	}
+	for _, source := range []app.ModelCallSource{app.ModelCallClient, app.ModelCallChat} {
+		clientDigest := sha256.Sum256([]byte("direct-call-cannot-consume-route-slot:" + string(source)))
+		clientCall := app.ModelCallReservation{Source: source, Principal: identity.Principal{
+			UserID: f.ownerID, TokenID: f.authorization.TokenID, Kind: identity.KindSession, Role: identity.RoleUser,
+		}, OwnerID: f.ownerID, ModelID: "p1234567", ProviderModel: "test", ConnectionVersion: version,
+			CallID: "route-reserve-" + string(source) + "-001", RequestDigest: clientDigest[:], ReservedTokens: 10,
+			InteractiveModelCallReserve: 1}
+		if err := f.store.ReserveModelCall(ctx, clientCall); domain.CodeOf(err) != domain.CodeRateLimited {
+			t.Fatalf("%s call consumed the route reserve: %v", source, err)
+		}
+	}
+	prepareRoute := func(conversationID, clientID, callID string) error {
+		claim := f.receiveInConversation(t, conversationID, clientID, "把这个工作结束掉",
+			app.ConversationRoutingInput{ReferenceTaskID: fence.TaskID})
+		snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
+		if err != nil {
+			return err
+		}
+		snapshot.Context.ModelID = "p1234567"
+		digest := sha256.Sum256([]byte("route-capacity:" + clientID))
+		call := app.ModelCallReservation{Source: app.ModelCallRoute, Route: &app.ConversationRouteModelFence{Claim: claim, Context: snapshot.Context},
+			OwnerID: f.ownerID, ModelID: "p1234567", ProviderModel: "test", ConnectionVersion: version,
+			CallID: callID, RequestDigest: digest[:], ReservedTokens: 10, InteractiveModelCallReserve: 1}
+		_, err = f.store.PrepareConversationRouteModelCall(ctx, call, nil)
+		return err
+	}
+	firstConversation := createMainConversationForTest(t, f.store, f.ownerID)
+	if err := prepareRoute(firstConversation.ID, "route-capacity-reserve-001", "route_capacity_slot_002"); err != nil {
+		t.Fatalf("route could not use its reserved slot beside an active Task: %v", err)
+	}
+	secondConversation := createMainConversationForTest(t, f.store, f.ownerID)
+	if err := prepareRoute(secondConversation.ID, "route-capacity-hard-limit-001", "route_capacity_slot_003"); domain.CodeOf(err) != domain.CodeRateLimited {
+		t.Fatalf("route admission exceeded the account-wide concurrent cap: %v", err)
+	}
+}
+
 func TestPostgresModelBudgetCapacityWaitKeepsDeadlineAcrossRewait(t *testing.T) {
 	f, fence, request := modelBudgetCapacityWaitFixture(t, 1000, 5)
 	ctx := context.Background()
@@ -238,7 +410,7 @@ func TestPostgresModelBudgetCapacityWaitKeepsDeadlineAcrossRewait(t *testing.T) 
 	}
 	firstWaitAt, deadlineAt := readCapacityCallDeadline(t, f, f.ownerID, request.BudgetCallID)
 	confirmCapacityWaitAgentStopped(t, f, fence, 126)
-	woken, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	woken, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || woken.Requeued != 1 {
 		t.Fatalf("requeue first capacity wait: %+v err=%v", woken, err)
 	}
@@ -283,7 +455,7 @@ func TestPostgresModelBudgetCapacityWaitExpiredCallRequiresCurrentStopReceipt(t 
 		t.Fatalf("persist initial capacity wait: %v", err)
 	}
 	confirmCapacityWaitAgentStopped(t, f, fence, 128)
-	woken, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	woken, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || woken.Requeued != 1 {
 		t.Fatalf("requeue first capacity wait: %+v err=%v", woken, err)
 	}
@@ -305,13 +477,13 @@ FROM expired WHERE owner_id=$1 AND budget_call_id=$2`, f.ownerID, request.Budget
 	if err := f.store.WaitForTaskModelBudgetCapacity(ctx, request); err != nil {
 		t.Fatalf("persist expired same-call re-wait: %v", err)
 	}
-	deferred, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	deferred, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || deferred.Deferred != 1 || deferred.Paused != 0 {
 		t.Fatalf("expired call without current Agent stop receipt = %+v err=%v", deferred, err)
 	}
 	assertCapacityWaitTaskState(t, f, fence.TaskID, string(task.StatusWaitingUser), app.TaskModelBudgetCapacityWaitReason)
 	confirmCapacityWaitAgentStopped(t, f, request.Fence, 130)
-	paused, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	paused, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || paused.Paused != 1 || paused.Deferred != 0 {
 		t.Fatalf("expired call after current Agent stop receipt = %+v err=%v", paused, err)
 	}
@@ -327,7 +499,7 @@ func TestPostgresModelBudgetCapacityWaitDeadlineRejectsIdentityChanges(t *testin
 	}
 	originalFirstWaitAt, originalDeadlineAt := readCapacityCallDeadline(t, f, f.ownerID, request.BudgetCallID)
 	confirmCapacityWaitAgentStopped(t, f, fence, 131)
-	woken, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	woken, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || woken.Requeued != 1 {
 		t.Fatalf("requeue first capacity wait: %+v err=%v", woken, err)
 	}
@@ -707,7 +879,7 @@ func TestPostgresModelBudgetCapacityWaitRequiresStopThenRequeuesAfterReservation
 		t.Fatalf("automatic capacity wait generated user-action notification events: %#v err=%v", notifications, err)
 	}
 
-	withoutReceipt, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	withoutReceipt, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || withoutReceipt.Deferred != 1 || withoutReceipt.Requeued != 0 {
 		t.Fatalf("reconcile before Agent stop receipt = %+v err=%v", withoutReceipt, err)
 	}
@@ -715,7 +887,7 @@ func TestPostgresModelBudgetCapacityWaitRequiresStopThenRequeuesAfterReservation
 	// A dispatched reservation consumes 30 of the 25-token slack above the
 	// waiter's 75-token minimum; it must remain waiting until that hold clears.
 	reservationID := insertCapacityTestReservation(t, f, fence.TaskID, 30, "dispatched")
-	blocked, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	blocked, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || blocked.Deferred != 1 || blocked.Requeued != 0 {
 		t.Fatalf("reconcile while reservation is active = %+v err=%v", blocked, err)
 	}
@@ -723,7 +895,7 @@ func TestPostgresModelBudgetCapacityWaitRequiresStopThenRequeuesAfterReservation
 	if _, err := f.store.pool.Exec(ctx, `DELETE FROM model_call_ledger WHERE owner_id=$1 AND source='task' AND call_id=$2`, f.ownerID, reservationID); err != nil {
 		t.Fatal(err)
 	}
-	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || result.Requeued != 1 || result.Paused != 0 {
 		t.Fatalf("reconcile after stop receipt and capacity release = %+v err=%v", result, err)
 	}
@@ -747,13 +919,13 @@ func TestPostgresModelBudgetCapacityWaitPausesOnlyAfterReceiptAtDeadline(t *test
 	expires_at=clock_timestamp()-interval '2 minutes' WHERE task_id=$1`, fence.TaskID); err != nil {
 		t.Fatal(err)
 	}
-	deferred, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	deferred, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || deferred.Deferred != 1 || deferred.Paused != 0 {
 		t.Fatalf("expired waiter without verified stop receipt = %+v err=%v", deferred, err)
 	}
 	assertCapacityWaitTaskState(t, f, fence.TaskID, string(task.StatusWaitingUser), app.TaskModelBudgetCapacityWaitReason)
 	confirmCapacityWaitAgentStopped(t, f, fence, 102)
-	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || result.Paused != 1 || result.Requeued != 0 {
 		t.Fatalf("expired waiter after verified stop receipt = %+v err=%v", result, err)
 	}
@@ -779,7 +951,7 @@ func TestPostgresModelBudgetCapacityWaitPausesOnHardAccountExhaustion(t *testing
 	}
 	insertCapacityTestReservation(t, f, fence.TaskID, 100, "settled")
 	confirmCapacityWaitAgentStopped(t, f, fence, 103)
-	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || result.Paused != 1 || result.Requeued != 0 {
 		t.Fatalf("reconcile after hard account budget exhaustion = %+v err=%v", result, err)
 	}
@@ -801,7 +973,7 @@ func TestPostgresModelBudgetCapacityWaitRechecksCurrentMinimumAfterWake(t *testi
 	}
 	confirmCapacityWaitAgentStopped(t, f, oldFence, 111)
 
-	woken, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	woken, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || woken.Requeued != 1 || woken.Paused != 0 {
 		t.Fatalf("positive account slack below old minimum should requeue for fresh planning: %+v err=%v", woken, err)
 	}
@@ -896,7 +1068,7 @@ func TestPostgresModelBudgetCapacityWaitPausesOnHardTaskBudgetExhaustion(t *test
 	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET usage_model_tokens=budget_model_tokens WHERE id=$1`, fence.TaskID); err != nil {
 		t.Fatal(err)
 	}
-	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || result.Paused != 1 || result.Requeued != 0 {
 		t.Fatalf("reconcile after hard Task budget exhaustion = %+v err=%v", result, err)
 	}
@@ -935,7 +1107,7 @@ VALUES ($1,'task','capacity-project-spend-01',$2,$3,'p1234567','provider','test-
 1,0,50,'settled',1,0,50,$4,clock_timestamp())`, projectID, f.ownerID, fence.TaskID, projectSpendDigest[:]); err != nil {
 		t.Fatalf("insert settled project spend at current hard limit: %v", err)
 	}
-	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || result.Paused != 1 || result.Requeued != 0 {
 		t.Fatalf("reconcile after hard project budget exhaustion = %+v err=%v", result, err)
 	}
@@ -950,7 +1122,7 @@ func TestPostgresModelBudgetCapacityWaitDoesNotClaimApprovalOrClarification(t *t
 lease_owner='',lease_expires_at=NULL WHERE id=$1`, fence.TaskID, reason); err != nil {
 				t.Fatal(err)
 			}
-			result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(context.Background(), 10)
+			result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(context.Background(), 10, 1)
 			if err != nil || result != (app.TaskModelBudgetCapacityReconcileResult{}) {
 				t.Fatalf("capacity reconcile changed unrelated wait: %+v err=%v", result, err)
 			}
@@ -983,7 +1155,7 @@ func TestPostgresModelBudgetCapacityWaitConcurrentStoresWakeOnce(t *testing.T) {
 		go func(store *Store) {
 			defer group.Done()
 			<-start
-			result, err := store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+			result, err := store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 			results <- outcome{result: result, err: err}
 		}(store)
 	}
@@ -1019,13 +1191,13 @@ func TestPostgresModelBudgetCapacityWaitAuthorizationInvalidationPausesAfterRece
 	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET auth_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`, fence.TaskID); err != nil {
 		t.Fatal(err)
 	}
-	withoutReceipt, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	withoutReceipt, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || withoutReceipt.Deferred != 1 || withoutReceipt.Paused != 0 {
 		t.Fatalf("authorization invalidation before stop receipt = %+v err=%v", withoutReceipt, err)
 	}
 	assertCapacityWaitTaskState(t, f, fence.TaskID, string(task.StatusWaitingUser), app.TaskModelBudgetCapacityWaitReason)
 	confirmCapacityWaitAgentStopped(t, f, fence, 107)
-	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || result.Paused != 1 || result.Requeued != 0 {
 		t.Fatalf("authorization invalidation after stop receipt = %+v err=%v", result, err)
 	}
@@ -1044,7 +1216,7 @@ func TestPostgresModelBudgetCapacityWaitCheckpointInvalidationPausesAndDeletesWa
 		fence.TaskID, changed[:], fence.OwnerID, fence.AgentSessionID); err != nil {
 		t.Fatal(err)
 	}
-	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || result.Paused != 1 || result.Discarded != 0 {
 		t.Fatalf("checkpoint invalidation reconcile = %+v err=%v", result, err)
 	}
@@ -1069,12 +1241,12 @@ func TestPostgresModelBudgetCapacityWaitDefersLargeHeadWithoutStarvingSmallReque
 	confirmCapacityWaitAgentStopped(t, f, smallFence, 106)
 	insertCapacityTestReservation(t, f, largeFence.TaskID, 50, "dispatched")
 
-	first, err := f.store.ReconcileTaskModelBudgetCapacityWaits(context.Background(), 10)
+	first, err := f.store.ReconcileTaskModelBudgetCapacityWaits(context.Background(), 10, 1)
 	if err != nil || first.Deferred != 1 || first.Requeued != 0 {
 		t.Fatalf("older large waiter should defer on held capacity: %+v err=%v", first, err)
 	}
 	assertCapacityWaitTaskState(t, f, largeFence.TaskID, string(task.StatusWaitingUser), app.TaskModelBudgetCapacityWaitReason)
-	second, err := f.store.ReconcileTaskModelBudgetCapacityWaits(context.Background(), 10)
+	second, err := f.store.ReconcileTaskModelBudgetCapacityWaits(context.Background(), 10, 1)
 	if err != nil || second.Requeued != 1 || second.Paused != 0 {
 		t.Fatalf("newer small waiter should use available capacity on next fair pass: %+v err=%v", second, err)
 	}
@@ -1163,12 +1335,12 @@ engine_version=$5,profile_version=$6,auth_version=$7,lease_version=$8 WHERE task
 func TestPostgresModelBudgetCapacityWaitReschedulesVerifiedRecoveryAttempt(t *testing.T) {
 	f, recoveryFence, request, _ := modelBudgetCapacityRecoveryWaitFixture(t)
 	ctx := context.Background()
-	deferred, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	deferred, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || deferred.Deferred != 1 || deferred.Requeued != 0 {
 		t.Fatalf("recovery did not wait for its stop receipt: %+v err=%v", deferred, err)
 	}
 	confirmCapacityWaitAgentStopped(t, f, recoveryFence, 124)
-	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || result.Requeued != 1 {
 		t.Fatalf("recovery capacity wait requeue = %+v err=%v", result, err)
 	}
@@ -1196,7 +1368,7 @@ func TestPostgresModelBudgetCapacityRecoveryInvalidationSpendsAttempt(t *testing
 	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET checkpoint_digest=$2 WHERE id=$1`, recoveryFence.TaskID, changed[:]); err != nil {
 		t.Fatal(err)
 	}
-	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	result, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || result.Paused != 1 || result.Requeued != 0 || result.Discarded != 0 {
 		t.Fatalf("invalidated recovery capacity wait = %+v err=%v", result, err)
 	}

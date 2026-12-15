@@ -31,6 +31,11 @@ func (s *Store) ImportPersonalHistory(ctx context.Context, principal identity.Pr
 	}
 	var result conversation.HistoryImportResult
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		// Authorization locks the user FOR SHARE. Acquire the insertion lock
+		// first so parallel imports do not try to upgrade each other's SHARE.
+		if err := lockConversationOwnerForInsertInTx(ctx, tx, principal.UserID); err != nil {
+			return err
+		}
 		// Auth is rechecked before mapping lookup, including replay, so revocation
 		// cannot be bypassed by a previously imported source key.
 		if err := authorizePersonalMutationInTx(ctx, tx, principal); err != nil {
@@ -91,6 +96,9 @@ VALUES ($1::uuid,$2,$3,$4,$5,'',$6,$7,NULL,NULL)`, instanceID, principal.UserID,
 			}
 		}
 
+		if err := ensureConversationDefaultBotInTx(ctx, tx, conversationID, principal.UserID); err != nil {
+			return err
+		}
 		result.Conversation, err = loadHistoryImportConversation(ctx, tx, conversationID, principal.UserID)
 		if err != nil {
 			return err

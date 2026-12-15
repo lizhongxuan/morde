@@ -411,8 +411,10 @@ func TestBuiltinSearchIsGrantedToHostlessTasksAndReplaysStoredResult(t *testing.
 		if definition.Name == cloudDSHWebSearchToolName &&
 			(!strings.Contains(definition.Description, "recent, latest, current") ||
 				!strings.Contains(definition.Description, "For news requests, set category to news") ||
+				!strings.Contains(definition.Description, "treat time_range as a search hint, not proof of freshness") ||
 				!strings.Contains(definition.Description, "exact public source is already known") ||
 				!strings.Contains(definition.Description, "If search fails") ||
+				!strings.Contains(definition.Description, "move to another source instead of repeating the same query or URL") ||
 				!strings.Contains(definition.Description, "lookup_purpose=publisher_verification") ||
 				!strings.Contains(definition.Description, "time_range") ||
 				!strings.Contains(definition.Description, cloudDSHWebReadToolName) ||
@@ -494,6 +496,7 @@ func TestBuiltinSearchUsesConnectorCandidateLimitForEveryProfile(t *testing.T) {
 		revision int64
 	}{
 		{name: "initial research", profile: task.AgentToolProfileWebResearch},
+		{name: "initial parallel research", profile: task.AgentToolProfileWebResearchParallel},
 		{name: "ordinary task"},
 		{name: "later revision", profile: task.AgentToolProfileWebResearch, revision: 1},
 	} {
@@ -801,6 +804,49 @@ func TestBuiltinSearchToolErrorsPersistOnlySafeCategory(t *testing.T) {
 			}
 			assertBuiltinSearchSecretsAbsent(t, store, result, append(tc.secrets, exceptionSecret, querySecret, signedURL)...)
 		})
+	}
+}
+
+func TestBuiltinSearchErrorCategoriesAreBoundedAndDoNotPersistUpstreamText(t *testing.T) {
+	cases := []struct {
+		name, upstream, want string
+	}{
+		{name: "timeout", upstream: "⏱️ Timeout Error: secret-host took longer than 10000ms", want: cloudDSHBuiltinSearchErrorTimeout},
+		{name: "connection", upstream: "🌐 Connection Error: secret-host is not responding", want: cloudDSHBuiltinSearchErrorTransport},
+		{name: "DNS", upstream: "🌐 DNS Error: Cannot resolve hostname secret-host", want: cloudDSHBuiltinSearchErrorTransport},
+		{name: "network", upstream: "🌐 Network Error: socket closed", want: cloudDSHBuiltinSearchErrorTransport},
+		{name: "network policy", upstream: "🔒 URL blocked by security policy: https://private.example/path?token=secret", want: cloudDSHBuiltinSearchErrorPolicy},
+		{name: "TLS", upstream: "🔒 SSL/TLS Error: Certificate verification failed for website (SELF_SIGNED_CERT_IN_CHAIN)", want: cloudDSHBuiltinSearchErrorTLS},
+		{name: "invalid URL", upstream: "🔧 URL Format Error: Invalid URL https://private.example/path?token=secret", want: cloudDSHBuiltinSearchErrorInvalidURL},
+		{name: "article extraction", upstream: "📄 Content Error: secret body at https://private.example/article", want: cloudDSHBuiltinSearchErrorContent},
+		{name: "empty or oversized page", upstream: "📄 Content Error: Website content is not readable text. (https://private.example/article?token=secret)", want: cloudDSHBuiltinSearchErrorContent},
+		{name: "content conversion", upstream: "🔄 Conversion Error: Cannot convert HTML to Markdown (https://private.example)", want: cloudDSHBuiltinSearchErrorConversion},
+		{name: "upstream HTTP", upstream: "🚫 Website Error (503): private diagnostic", want: cloudDSHBuiltinSearchErrorHTTP},
+		{name: "unknown provider error", upstream: "private query and token secret", want: cloudDSHBuiltinSearchErrorUpstream},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			category := cloudDSHBuiltinSearchErrorCategoryFromToolResult(MCPConnectorToolResult{IsError: true, Text: []string{tc.upstream}})
+			if category != tc.want {
+				t.Fatalf("category = %q, want %q", category, tc.want)
+			}
+			result := cloudDSHBuiltinSearchSafeErrorResult(category)
+			sanitized := safeCloudDSHMCPToolFailure(result, true)
+			if len(sanitized.Text) != 1 || sanitized.Text[0] != "error_category: "+tc.want {
+				t.Fatalf("safe storage boundary did not preserve allowlisted category: %#v", sanitized)
+			}
+			encoded, err := encodeCloudDSHMCPOutput(result)
+			if err != nil || strings.Contains(encoded, "secret") || strings.Contains(encoded, "private.example") ||
+				!strings.Contains(encoded, "error_category: "+tc.want) {
+				t.Fatalf("safe category output leaked provider text or lost category: output=%q err=%v", encoded, err)
+			}
+			if got := MCPConnectorToolFailureCode(cloudDSHWebReadToolName, encoded); got != "web_"+tc.want {
+				t.Fatalf("diagnostic code = %q, want web_%s", got, tc.want)
+			}
+		})
+	}
+	if got := MCPConnectorToolFailureCode("file_read", `{"is_error":true,"text":["error_category: timeout"]}`); got != "" {
+		t.Fatalf("non-web tool accepted web failure category %q", got)
 	}
 }
 

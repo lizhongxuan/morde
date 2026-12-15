@@ -283,11 +283,18 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return err
 	}
+	turnGateService, err := app.NewConversationTurnGateService(store, sealer)
+	if err != nil {
+		return fmt.Errorf("initialize conversation Turn requests: %w", err)
+	}
 	if err := store.SetOperationResultSealer(sealer); err != nil {
 		return fmt.Errorf("initialize operation result encryption: %w", err)
 	}
 	if err := store.EnsureOperationResultSealerIdentity(ctx); err != nil {
 		return fmt.Errorf("verify operation result encryption identity: %w", err)
+	}
+	if err := store.BackfillTaskAssistantOutputs(ctx); err != nil {
+		return fmt.Errorf("protect historical Task assistant outputs: %w", err)
 	}
 	if err := app.EnsureInitialAdmin(ctx, store); err != nil {
 		return fmt.Errorf("initialize administrator: %w", err)
@@ -422,6 +429,9 @@ func serve(ctx context.Context, configPath string) error {
 	modelGateway, err := app.NewModelGatewayService(store, modelConnections, modelClient, projectBudgets)
 	if err != nil {
 		return fmt.Errorf("initialize model gateway: %w", err)
+	}
+	if err := modelGateway.SetInteractiveModelCallReserve(int32(cfg.Models.InteractiveModelCallReserve)); err != nil {
+		return fmt.Errorf("configure interactive model call reserve: %w", err)
 	}
 	modelUsageMetrics, err := newModelUsageMetrics(registry)
 	if err != nil {
@@ -731,9 +741,59 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("initialize schedule service: %w", err)
 	}
+	eventTriggers, err := app.NewEventTriggerService(store, sealer)
+	if err != nil {
+		return fmt.Errorf("initialize event trigger service: %w", err)
+	}
+	eventTriggerDeliveries, err := app.NewEventTriggerDeliveryService(store, sealer, app.DefaultEventTriggerDeliveryPolicy())
+	if err != nil {
+		return fmt.Errorf("initialize event trigger delivery service: %w", err)
+	}
+	taskWaitEventIngress, err := app.NewTaskWaitEventIngress(eventTriggers, store)
+	if err != nil {
+		return fmt.Errorf("initialize Task wait event ingress: %w", err)
+	}
+	eventTriggerDeliveryDispatcher, err := app.NewEventTriggerDeliveryDispatcher(store, taskWaitEventIngress)
+	if err != nil {
+		return fmt.Errorf("initialize event trigger delivery dispatcher: %w", err)
+	}
+	if err := eventTriggerDeliveryDispatcher.SetTaskSubmitter(tasks); err != nil {
+		return fmt.Errorf("configure event trigger Task submission: %w", err)
+	}
+	if err := eventTriggerDeliveryDispatcher.SetPostOnlyWriter(eventTriggerDeliveries); err != nil {
+		return fmt.Errorf("configure event trigger post_only delivery: %w", err)
+	}
 	conversations, err := app.NewConversationService(store, credentials)
 	if err != nil {
 		return fmt.Errorf("initialize conversation service: %w", err)
+	}
+	var builtinSearch *builtinSearchToolClient
+	if cfg.CloudDSH.BuiltinSearch.Enabled {
+		builtinSearch, err = newBuiltinSearchToolClient(cfg.CloudDSH.BuiltinSearch)
+		if err != nil {
+			return fmt.Errorf("configure built-in search: %w", err)
+		}
+	}
+	monitorAuthorization, err := app.NewMonitorAuthorizationService(conversations, store, hosts, workspaces)
+	if err != nil {
+		return fmt.Errorf("initialize monitor authorization: %w", err)
+	}
+	monitors, err := app.NewMonitorService(store, monitorAuthorization, app.MonitorOptions{})
+	if err != nil {
+		return fmt.Errorf("initialize monitor service: %w", err)
+	}
+	monitorResourceProbe, err := app.NewMonitorResourceProbe(app.MonitorResourceProbeOptions{
+		Hosts: hosts, Workspaces: workspaces, CurrentDirectory: workspaceCurrent, WebReader: builtinSearch,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize monitor resource probe: %w", err)
+	}
+	if err := monitors.SetFileBaselineProvider(monitorResourceProbe); err != nil {
+		return fmt.Errorf("configure monitor file baseline capture: %w", err)
+	}
+	taskMonitorProbe, err := app.NewTaskMonitorProbe(store)
+	if err != nil {
+		return fmt.Errorf("initialize Task monitor probe: %w", err)
 	}
 	executionAdapters := cloudDSHAdaptersForRuntime(cfg.CloudDSH.Enabled, tasks, schedules, schedules)
 	projectConversations, err := app.NewProjectConversationService(store, projects, projectConversationTaskAppender{tasks: executionAdapters.tasks})
@@ -784,6 +844,14 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return err
 	}
+	taskExperienceShadow := app.NewTaskExperienceShadow(tasks, store, true)
+	if err := personalDataService.SetTaskExperienceSkillSourceVerifier(taskExperienceShadow); err != nil {
+		return err
+	}
+	taskExperienceCandidates, err := app.NewTaskExperienceSkillCandidateService(tasks, taskExperienceShadow, personalDataService)
+	if err != nil {
+		return err
+	}
 	goalService, err := app.NewGoalService(personalDataService, store)
 	if err != nil {
 		return fmt.Errorf("initialize goal service: %w", err)
@@ -803,6 +871,14 @@ func serve(ctx context.Context, configPath string) error {
 	personalAttachmentService, err := app.NewPersonalAttachmentService(store, personalDataQuotaService)
 	if err != nil {
 		return fmt.Errorf("initialize personal attachment service: %w", err)
+	}
+	skillImportService, err := app.NewSkillImportService(store, personalAttachmentService, sealer)
+	if err != nil {
+		return fmt.Errorf("initialize personal skill import service: %w", err)
+	}
+	vaultService, err := app.NewVaultService(store, sealer, store)
+	if err != nil {
+		return fmt.Errorf("initialize personal secret vault service: %w", err)
 	}
 	projectConversationAttachments, err := app.NewProjectConversationAttachmentService(store)
 	if err != nil {
@@ -840,6 +916,37 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("generate task worker identity: %w", err)
 	}
+	monitorWorker, err := worker.NewMonitorWorker(worker.MonitorWorkerOptions{
+		Service: monitors, TaskProbe: taskMonitorProbe, ResourceProbe: monitorResourceProbe, WorkerID: workerSuffix + "-monitor",
+		PollInterval: time.Second, BatchSize: 50, Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize monitor worker: %w", err)
+	}
+	monitorWaitIngress, err := app.NewTaskWaitEventIngress(store, store)
+	if err != nil {
+		return fmt.Errorf("initialize monitor Task wait ingress: %w", err)
+	}
+	monitorActionDispatcher, err := app.NewMonitorActionDispatcher(app.MonitorActionDispatcherOptions{
+		Monitors: monitors, Store: store, Authorizer: monitorAuthorization, WaitIngress: monitorWaitIngress,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize monitor action dispatcher: %w", err)
+	}
+	monitorActionWorker, err := worker.NewMonitorActionWorker(worker.MonitorActionWorkerOptions{
+		Service: monitorActionDispatcher, WorkerID: workerSuffix + "-monitor-action",
+		PollInterval: time.Second, BatchSize: 50, Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize monitor action worker: %w", err)
+	}
+	eventTriggerDeliveryWorker, err := worker.NewEventTriggerDeliveryWorker(worker.EventTriggerDeliveryWorkerOptions{
+		Service: eventTriggerDeliveries, Dispatcher: eventTriggerDeliveryDispatcher,
+		WorkerID: workerSuffix + "-webhook", PollInterval: time.Second, BatchSize: 50, Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize event trigger delivery worker: %w", err)
+	}
 	recordWorker, err := worker.NewRecordCaptureWorker(worker.RecordCaptureWorkerOptions{
 		Capture: recordCapture, Access: recordAccess, WorkerID: workerSuffix + "-record",
 		PollInterval: time.Second, BatchSize: 50, Logger: logger,
@@ -851,6 +958,7 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("initialize conversation result worker: %w", err)
 	}
+	conversationChanges := app.NewConversationChanges()
 	var executionControlService api.ExecutionControlService
 	var taskWorker *worker.TaskWorker
 	var routeWorker *worker.ConversationRouteWorker
@@ -863,10 +971,10 @@ func serve(ctx context.Context, configPath string) error {
 		if err != nil {
 			return err
 		}
-		cloudDSHWorkers, workerErr := newCloudDSHTaskWorker(cfg.CloudDSH, store, credentials, runtimeControl, workspaceSync, resolveAgentWorkspacePath,
+		cloudDSHWorkers, workerErr := newCloudDSHTaskWorker(cfg.CloudDSH, store, tasks, credentials, runtimeControl, workspaceSync, resolveAgentWorkspacePath,
 			modelGateway, sealer, mcpConnectors, recordCapture, personalDataService, personalSyncService,
-			personalAttachmentService, goalService, schedules, projects,
-			hubService, workerSuffix, serviceInstanceID, dataKey, tracerProvider, taskModelRecoveryAutoEnabled,
+			personalAttachmentService, skillImportService, goalService, schedules, monitors, projects,
+			hubService, builtinSearch, workerSuffix, serviceInstanceID, dataKey, tracerProvider, taskModelRecoveryAutoEnabled,
 			cfg.Models.OutputBudgetAdmissionEnabled, logger, registry)
 		if workerErr != nil {
 			return fmt.Errorf("initialize cloud dsh task worker: %w", workerErr)
@@ -878,8 +986,36 @@ func serve(ctx context.Context, configPath string) error {
 		if err != nil {
 			return err
 		}
+		mainAgentCheckpoints, err := app.NewConversationMainAgentCheckpointService(store, sealer)
+		if err != nil {
+			return err
+		}
+		mainAgentReplyStages, err := app.NewMainAgentReplyStageService(store, sealer)
+		if err != nil {
+			return err
+		}
+		mainTaskLookup, err := app.NewCloudDSHMainConversationTasks(tasks, store, store, sealer)
+		if err != nil {
+			return fmt.Errorf("initialize main Agent Task discovery: %w", err)
+		}
+		mainTaskCreation, err := app.NewMainConversationCreateTask(store)
+		if err != nil {
+			return fmt.Errorf("initialize main Agent Task handoff: %w", err)
+		}
+		askUserTool, err := app.NewMainConversationAskUserTool(turnGateService)
+		if err != nil {
+			return fmt.Errorf("initialize main Agent clarification tool: %w", err)
+		}
+		mainTools := app.MainConversationBuiltinWebTools(cloudDSHWorkers.tools)
+		mainTools = append(mainTools, mainTaskLookup, mainTaskCreation, askUserTool)
+		mainToolBroker, err := app.NewMainConversationToolBroker(store, sealer, mainTools...)
+		if err != nil {
+			return fmt.Errorf("initialize main Agent tool broker: %w", err)
+		}
 		coordinator, err := worker.NewCloudDSHConversationCoordinator(worker.CloudDSHConversationCoordinatorOptions{
-			AccountRuntimes: cloudDSHWorkers.accountRuntimes, Models: modelGateway, Checkpoints: coordinatorCheckpoints, SummaryStore: store,
+			AccountRuntimes: cloudDSHWorkers.accountRuntimes, Models: modelGateway, Checkpoints: coordinatorCheckpoints,
+			MainAgentCheckpoints: mainAgentCheckpoints, MainAgentReplyStages: mainAgentReplyStages,
+			MainConversationTools: mainToolBroker, ConversationTurnGates: turnGateService, SummaryStore: store,
 		})
 		if err != nil {
 			return err
@@ -889,7 +1025,7 @@ func serve(ctx context.Context, configPath string) error {
 			SummaryStore: store, SummaryInputs: store, SummarySealer: sealer,
 			LeaseDuration: 2 * time.Minute, PollInterval: 500 * time.Millisecond,
 			MaxConcurrent: cfg.CloudDSH.MaxConcurrentRoutes, Logger: logger, Metrics: registry,
-			ObservabilityContext: store, TracerProvider: tracerProvider,
+			ObservabilityContext: store, TracerProvider: tracerProvider, Changes: conversationChanges,
 		})
 		if err != nil {
 			return fmt.Errorf("initialize conversation routing worker: %w", err)
@@ -910,7 +1046,7 @@ func serve(ctx context.Context, configPath string) error {
 		taskTerminalDeliveryWorker, err = worker.NewTaskTerminalDeliveryWorker(worker.TaskTerminalDeliveryWorkerOptions{
 			Store: store, ObservabilityContext: store, TracerProvider: tracerProvider,
 			Models: modelGateway, ReplySealer: sealer, WorkerID: workerSuffix + "-terminal-delivery",
-			LeaseDuration: 30 * time.Second, PollInterval: 500 * time.Millisecond, Logger: logger,
+			LeaseDuration: 30 * time.Second, PollInterval: 500 * time.Millisecond, Logger: logger, Metrics: registry,
 		})
 		if err != nil {
 			return fmt.Errorf("initialize Task terminal delivery worker: %w", err)
@@ -952,6 +1088,14 @@ func serve(ctx context.Context, configPath string) error {
 		return err
 	}
 	admin := adminAdapter{users: users, audit: auditService, capacity: hosts, workspaceSyncReconciler: workspaceSyncNodeOwnerReconciler}
+	conversationResultReadReceipts, err := app.NewConversationResultReadReceiptService(store)
+	if err != nil {
+		return fmt.Errorf("initialize conversation result read receipts: %w", err)
+	}
+	conversationResultConfirmations, err := app.NewConversationResultConfirmationService(store)
+	if err != nil {
+		return fmt.Errorf("initialize conversation result confirmations: %w", err)
+	}
 	apiHandler, err := api.New(api.Deps{
 		Hosts: hosts, HostSharing: hostSharing, HostReplicas: hostReplicas, HostUsage: hostUsageService, TLSAuthorizer: hosts, Verifier: credentials, Auth: authAdapter{service: credentials, users: users},
 		WorkspaceOps: workspaces, AgentWorkspaceFiles: agentWorkspaceFiles,
@@ -963,7 +1107,8 @@ func serve(ctx context.Context, configPath string) error {
 		IOSPush:       iosPushDependency(iosPushService),
 		Control:       controlService, ExecutionControl: executionControlService, Tasks: executionAdapters.tasks, TaskArtifactContent: tasks, TaskFileFetch: tasks,
 		TaskObservationTickets: tasks, TaskPCDeliveryObservations: tasks, TaskCandidateObservations: taskCandidateObservations,
-		Conversations: conversations, Codex: codexService,
+		Conversations: conversations, ConversationChanges: conversationChanges, Codex: codexService,
+		ConversationTurnGates:          turnGateService,
 		ProjectConversations:           projectConversations,
 		ProjectConversationAttachments: projectConversationAttachments,
 		ProjectWorkItems:               projectWorkItems,
@@ -975,15 +1120,24 @@ func serve(ctx context.Context, configPath string) error {
 		RuntimeOperationLedger: store,
 		Projects:               projects, ProjectContent: projects,
 		ModelConnections: modelConnections, MCPConnectors: mcpConnectors, ModelGateway: modelGateway, ModelUsageAdmin: modelUsageAdmin,
-		BlindEvaluations: blindEvaluations,
-		WorkflowTraces:   store,
-		Hub:              hubService, Devices: deviceService, PersonalData: personalDataService, PersonalSync: personalSyncService,
-		Goals: goalService, Schedules: executionAdapters.schedules,
-		PersonalDataQuota: personalDataQuotaService, PersonalDataQuotaUser: personalDataQuotaUserService,
+		BlindEvaluations:         blindEvaluations,
+		WorkflowTraces:           store,
+		Hub:                      hubService,
+		Devices:                  deviceService,
+		PersonalData:             personalDataService,
+		PersonalSync:             personalSyncService,
+		TaskExperienceCandidates: taskExperienceCandidates,
+		Goals:                    goalService,
+		Schedules:                executionAdapters.schedules,
+		PersonalDataQuota:        personalDataQuotaService, PersonalDataQuotaUser: personalDataQuotaUserService,
 		PersonalAttachments: personalAttachmentService, PersonalHistoryImport: personalHistoryImportService,
+		SkillImports: skillImportService, Vault: vaultService,
+		EventTriggers: eventTriggers, EventTriggerDeliveries: eventTriggerDeliveries, Monitors: monitors,
 		Onboarding: onboardingService, Admin: admin, AdminConsole: adminConsole, AdminQualityActivity: adminQualityActivity, AdminControls: adminControls,
 		AdminOperations:              adminOperations,
 		ConversationDeliveryReceipts: store,
+		ResultReadReceipts:           conversationResultReadReceipts,
+		ResultConfirmations:          conversationResultConfirmations,
 		DeliveryReceiptTraceOrigin:   store,
 		Observability: api.AdminObservabilityDeps{Reader: store, LinkWriter: store,
 			Logs: store, LogHealth: portalCorrelatedLogHealth{store: correlatedLogs},
@@ -1017,7 +1171,8 @@ func serve(ctx context.Context, configPath string) error {
 	background, err := worker.New(worker.Options{
 		Application: workerApplicationAdapter{WorkerApp: workerApp, workspaceBlockGC: workspaceBlockGC,
 			workspaceSyncNodeProvisioner: workspaceSyncNodeProvisioner, modelBudgetCapacityWaits: store,
-			hostUsage: hostUsageService, logger: logger}, CreateQueue: queue, Interval: cfg.Reconciler.Interval,
+			interactiveModelCallReserve: int32(cfg.Models.InteractiveModelCallReserve),
+			hostUsage:                   hostUsageService, logger: logger}, CreateQueue: queue, Interval: cfg.Reconciler.Interval,
 		ActivityFlushInterval: cfg.Reconciler.ActivityFlushInterval, HostUsageInterval: worker.HostUsageSampleInterval,
 		Logger: logger, Registerer: registry,
 	})
@@ -1073,6 +1228,9 @@ func serve(ctx context.Context, configPath string) error {
 	operationResultCleanupCtx, stopOperationResultCleanup := context.WithCancel(ctx)
 	defer stopOperationResultCleanup()
 	go runTaskOperationResultMaintenance(operationResultCleanupCtx, store, logger)
+	assistantOutputCleanupCtx, stopAssistantOutputCleanup := context.WithCancel(ctx)
+	defer stopAssistantOutputCleanup()
+	go runTaskAssistantOutputCleanup(assistantOutputCleanupCtx, store, logger)
 
 	if iosPushService != nil {
 		pushCtx, stopIOSPush := context.WithCancel(ctx)
@@ -1086,7 +1244,7 @@ func serve(ctx context.Context, configPath string) error {
 			<-done
 		}()
 	}
-	return runServers(ctx, logger, cfg.HTTP.ShutdownTimeout, background, taskStopWorker, notificationWorker, taskWorker, routeWorker,
+	return runServers(ctx, logger, cfg.HTTP.ShutdownTimeout, background, taskStopWorker, notificationWorker, monitorWorker, monitorActionWorker, eventTriggerDeliveryWorker, taskWorker, routeWorker,
 		taskValidationReviewWorker, taskTerminalDeliveryWorker, resultWorker, recordWorker, scheduleWorker, goalAgentTriggerWorker, runtime,
 		gatewayHandler, apiServer, gatewayServer, metricsServer)
 }
@@ -1217,6 +1375,35 @@ func runTaskOperationResultMaintenance(ctx context.Context, store taskOperationR
 	}
 }
 
+type taskAssistantOutputCleaner interface {
+	ExpireTaskAssistantOutputs(context.Context, int32) (int32, error)
+}
+
+const assistantOutputCleanupBatchSize int32 = 128
+
+func runTaskAssistantOutputCleanup(ctx context.Context, cleaner taskAssistantOutputCleaner, logger *zap.Logger) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		expired, err := cleaner.ExpireTaskAssistantOutputs(cleanupCtx, assistantOutputCleanupBatchSize)
+		if err != nil && logger != nil {
+			logger.Warn("Task assistant output cleanup failed", zap.Error(err))
+		} else if expired > 0 && logger != nil {
+			logger.Info("Task assistant output cleanup completed", zap.Int32("records", expired))
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 type expiredTaskModelBudgetPreparationCleaner interface {
 	CleanupExpiredTaskModelBudgetPreparations(context.Context, int32) (int32, error)
 }
@@ -1270,15 +1457,16 @@ type cloudDSHTaskWorkerBundle struct {
 	taskWorker      *worker.TaskWorker
 	accountRuntimes *worker.CloudDSHAccountRuntimeManager
 	checkpoints     *app.AgentCheckpointService
+	tools           *app.CloudDSHToolBroker
 }
 
-func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, authorizer app.TaskAuthorizer,
+func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, tasks *app.TaskService, authorizer app.TaskAuthorizer,
 	runtimeControl *app.RuntimeControl, workspaceSync *app.WorkspaceSyncService,
 	workspacePath func(context.Context, string) (string, error), models *app.ModelGatewayService,
 	sealer *app.Sealer, mcpConnectors *app.MCPConnectorService, recordCapture *app.RecordCaptureService,
 	personalData *app.PersonalMutationService, personalSync *app.PersonalSyncService,
-	personalFiles *app.PersonalAttachmentService, goals *app.GoalService, schedules *app.ScheduleService, projects *app.ProjectService, hubService *app.HubService,
-	workerID, serviceInstanceID string, historyCursorKey []byte, tracerProvider *sdktrace.TracerProvider,
+	personalFiles *app.PersonalAttachmentService, skillImportService *app.SkillImportService, goals *app.GoalService, schedules *app.ScheduleService, monitors *app.MonitorService, projects *app.ProjectService, hubService *app.HubService,
+	builtinSearch *builtinSearchToolClient, workerID, serviceInstanceID string, historyCursorKey []byte, tracerProvider *sdktrace.TracerProvider,
 	taskModelRecoveryAutoEnabled bool, modelBudgetAdmissionEnabled bool, logger *zap.Logger,
 	metrics prometheus.Registerer) (*cloudDSHTaskWorkerBundle, error) {
 	supervisorKey, err := readProtectedKey(cfg.SupervisorKeyFile)
@@ -1327,6 +1515,12 @@ func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, authorize
 	if err != nil {
 		return nil, err
 	}
+	if err := tools.SetPersonalSkillImportService(skillImportService); err != nil {
+		return nil, fmt.Errorf("configure DSH personal skill imports: %w", err)
+	}
+	if err := tools.SetMonitorService(monitors); err != nil {
+		return nil, fmt.Errorf("configure DSH monitor tools: %w", err)
+	}
 	if err := tools.SetTaskModelRecoveryAutoEnabled(taskModelRecoveryAutoEnabled); err != nil {
 		return nil, err
 	}
@@ -1334,6 +1528,9 @@ func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, authorize
 		return nil, err
 	}
 	if err := tools.SetTaskStepDetailSealer(sealer); err != nil {
+		return nil, err
+	}
+	if err := tools.SetTaskActivityReader(tasks); err != nil {
 		return nil, err
 	}
 	if cfg.OutputCaptureEnabled {
@@ -1345,11 +1542,7 @@ func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, authorize
 		return nil, err
 	}
 	if cfg.BuiltinSearch.Enabled {
-		search, err := newBuiltinSearchToolClient(cfg.BuiltinSearch)
-		if err != nil {
-			return nil, fmt.Errorf("configure built-in search: %w", err)
-		}
-		if err := tools.SetBuiltinSearch(search); err != nil {
+		if err := tools.SetBuiltinSearch(builtinSearch); err != nil {
 			return nil, err
 		}
 	}
@@ -1414,7 +1607,7 @@ func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, authorize
 	if err != nil {
 		return nil, err
 	}
-	return &cloudDSHTaskWorkerBundle{taskWorker: taskWorker, accountRuntimes: accountRuntimes, checkpoints: checkpoints}, nil
+	return &cloudDSHTaskWorkerBundle{taskWorker: taskWorker, accountRuntimes: accountRuntimes, checkpoints: checkpoints, tools: tools}, nil
 }
 
 func cloudDSHModelBudgetPlannerFor(enabled bool, service worker.CloudDSHModelBudgetPreparationService) (worker.CloudDSHModelBudgetPlanner, error) {
@@ -1872,20 +2065,26 @@ func registerCounter(reg prometheus.Registerer, opts prometheus.CounterOpts) (pr
 }
 
 type modelUsageMetrics struct {
-	calls  *prometheus.CounterVec
-	tokens *prometheus.CounterVec
+	calls    *prometheus.CounterVec
+	tokens   *prometheus.CounterVec
+	duration *prometheus.HistogramVec
 }
 
 func newModelUsageMetrics(registerer prometheus.Registerer) (*modelUsageMetrics, error) {
 	result := &modelUsageMetrics{
 		calls: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "cloudhost_model_usage_calls_total", Help: "Successfully settled model calls by source and usage certainty.",
-		}, []string{"source", "usage_state"}),
+			Name: "cloudhost_model_usage_calls_total", Help: "Settled model calls by source, agent role and usage certainty.",
+		}, []string{"source", "agent_role", "usage_state"}),
 		tokens: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "cloudhost_model_usage_tokens_total", Help: "Known settled model tokens by source and direction.",
-		}, []string{"source", "direction"}),
+			Name: "cloudhost_model_usage_tokens_total", Help: "Known settled model tokens by source, agent role and direction.",
+		}, []string{"source", "agent_role", "direction"}),
+		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "cloudhost_model_usage_call_duration_seconds",
+			Help:    "Provider request duration after model admission and dispatch, by source, agent role and usage certainty.",
+			Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600},
+		}, []string{"source", "agent_role", "usage_state"}),
 	}
-	for _, collector := range []prometheus.Collector{result.calls, result.tokens} {
+	for _, collector := range []prometheus.Collector{result.calls, result.tokens, result.duration} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("register model usage metric: %w", err)
 		}
@@ -2013,20 +2212,40 @@ func (m *modelUsageMetrics) observe(value app.ModelUsageObservation) {
 		source = "route"
 	case app.ModelCallCompaction:
 		source = "compaction"
+	case app.ModelCallReview:
+		source = "review"
+	case app.ModelCallTerminalDelivery:
+		source = "terminal_delivery"
 	default:
 		return
+	}
+	var role string
+	switch value.AgentRole {
+	case app.ModelUsageAgentRoleMain:
+		role = "main"
+	case app.ModelUsageAgentRoleSubagent:
+		role = "subagent"
+	case app.ModelUsageAgentRoleUnknown:
+		role = "unknown"
+	case app.ModelUsageAgentRoleNotApplicable, "":
+		role = "not_applicable"
+	default:
+		role = "unknown"
 	}
 	state := "unknown"
 	if value.Known {
 		state = "known"
 		if value.InputTokens > 0 {
-			m.tokens.WithLabelValues(source, "input").Add(float64(value.InputTokens))
+			m.tokens.WithLabelValues(source, role, "input").Add(float64(value.InputTokens))
 		}
 		if value.OutputTokens > 0 {
-			m.tokens.WithLabelValues(source, "output").Add(float64(value.OutputTokens))
+			m.tokens.WithLabelValues(source, role, "output").Add(float64(value.OutputTokens))
 		}
 	}
-	m.calls.WithLabelValues(source, state).Inc()
+	m.calls.WithLabelValues(source, role, state).Inc()
+	if value.Duration >= 0 {
+		m.duration.WithLabelValues(source, role, state).Observe(value.Duration.Seconds())
+	}
 }
 
 func registerHistogram(reg prometheus.Registerer, opts prometheus.HistogramOpts, labels ...string) (*prometheus.HistogramVec, error) {
@@ -2045,7 +2264,7 @@ func registerHistogram(reg prometheus.Registerer, opts prometheus.HistogramOpts,
 	return collector, nil
 }
 
-func runServers(ctx context.Context, logger *zap.Logger, shutdownTimeout time.Duration, background *worker.Worker, taskStopWorker *worker.TaskStopWorker, notificationWorker *worker.NotificationWorker, taskWorker *worker.TaskWorker, routeWorker *worker.ConversationRouteWorker, taskValidationReviewWorker *worker.TaskValidationReviewWorker, taskTerminalDeliveryWorker *worker.TaskTerminalDeliveryWorker, resultWorker *worker.ConversationResultReviewWorker, recordWorker *worker.RecordCaptureWorker, scheduleWorker *worker.ScheduleWorker, goalAgentTriggerWorker *worker.GoalAgentTriggerWorker, runtime *app.Runtime, gatewayHandler http.Handler, servers ...*http.Server) error {
+func runServers(ctx context.Context, logger *zap.Logger, shutdownTimeout time.Duration, background *worker.Worker, taskStopWorker *worker.TaskStopWorker, notificationWorker *worker.NotificationWorker, monitorWorker *worker.MonitorWorker, monitorActionWorker *worker.MonitorActionWorker, eventTriggerDeliveryWorker *worker.EventTriggerDeliveryWorker, taskWorker *worker.TaskWorker, routeWorker *worker.ConversationRouteWorker, taskValidationReviewWorker *worker.TaskValidationReviewWorker, taskTerminalDeliveryWorker *worker.TaskTerminalDeliveryWorker, resultWorker *worker.ConversationResultReviewWorker, recordWorker *worker.RecordCaptureWorker, scheduleWorker *worker.ScheduleWorker, goalAgentTriggerWorker *worker.GoalAgentTriggerWorker, runtime *app.Runtime, gatewayHandler http.Handler, servers ...*http.Server) error {
 	listeners := make([]net.Listener, 0, len(servers))
 	for _, server := range servers {
 		listener, err := net.Listen("tcp", server.Addr)
@@ -2070,6 +2289,15 @@ func runServers(ctx context.Context, logger *zap.Logger, shutdownTimeout time.Du
 	go func() { taskStopWorkerDone <- taskStopWorker.Run(workerCtx) }()
 	notificationWorkerDone := make(chan error, 1)
 	go func() { notificationWorkerDone <- notificationWorker.Run(workerCtx) }()
+	monitorWorkerDone := make(chan error, 1)
+	go func() { monitorWorkerDone <- monitorWorker.Run(workerCtx) }()
+	monitorActionWorkerDone := make(chan error, 1)
+	go func() { monitorActionWorkerDone <- monitorActionWorker.Run(workerCtx) }()
+	var eventTriggerDeliveryWorkerDone chan error
+	if eventTriggerDeliveryWorker != nil {
+		eventTriggerDeliveryWorkerDone = make(chan error, 1)
+		go func() { eventTriggerDeliveryWorkerDone <- eventTriggerDeliveryWorker.Run(workerCtx) }()
+	}
 	recordWorkerDone := make(chan error, 1)
 	go func() { recordWorkerDone <- recordWorker.Run(workerCtx) }()
 	resultWorkerDone := make(chan error, 1)
@@ -2133,6 +2361,9 @@ func runServers(ctx context.Context, logger *zap.Logger, shutdownTimeout time.Du
 	taskValidationReviewWorkerExited := false
 	taskTerminalDeliveryWorkerExited := false
 	resultWorkerExited := false
+	monitorWorkerExited := false
+	monitorActionWorkerExited := false
+	eventTriggerDeliveryWorkerExited := false
 	select {
 	case <-ctx.Done():
 	case runErr = <-serverErrors:
@@ -2182,6 +2413,27 @@ func runServers(ctx context.Context, logger *zap.Logger, shutdownTimeout time.Du
 			runErr = errors.New("goal agent trigger worker stopped unexpectedly")
 		} else {
 			runErr = fmt.Errorf("goal agent trigger worker stopped unexpectedly: %w", err)
+		}
+	case err := <-monitorWorkerDone:
+		monitorWorkerExited = true
+		if err == nil {
+			runErr = errors.New("monitor worker stopped unexpectedly")
+		} else {
+			runErr = fmt.Errorf("monitor worker stopped unexpectedly: %w", err)
+		}
+	case err := <-monitorActionWorkerDone:
+		monitorActionWorkerExited = true
+		if err == nil {
+			runErr = errors.New("monitor action worker stopped unexpectedly")
+		} else {
+			runErr = fmt.Errorf("monitor action worker stopped unexpectedly: %w", err)
+		}
+	case err := <-eventTriggerDeliveryWorkerDone:
+		eventTriggerDeliveryWorkerExited = true
+		if err == nil {
+			runErr = errors.New("event trigger delivery worker stopped unexpectedly")
+		} else {
+			runErr = fmt.Errorf("event trigger delivery worker stopped unexpectedly: %w", err)
 		}
 	}
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -2274,6 +2526,21 @@ func runServers(ctx context.Context, logger *zap.Logger, shutdownTimeout time.Du
 	}
 	if err := <-notificationWorkerDone; err != nil && !errors.Is(err, context.Canceled) && runErr == nil {
 		runErr = fmt.Errorf("stop notification worker: %w", err)
+	}
+	if !monitorWorkerExited {
+		if err := <-monitorWorkerDone; err != nil && !errors.Is(err, context.Canceled) && runErr == nil {
+			runErr = fmt.Errorf("stop monitor worker: %w", err)
+		}
+	}
+	if !monitorActionWorkerExited {
+		if err := <-monitorActionWorkerDone; err != nil && !errors.Is(err, context.Canceled) && runErr == nil {
+			runErr = fmt.Errorf("stop monitor action worker: %w", err)
+		}
+	}
+	if eventTriggerDeliveryWorkerDone != nil && !eventTriggerDeliveryWorkerExited {
+		if err := <-eventTriggerDeliveryWorkerDone; err != nil && !errors.Is(err, context.Canceled) && runErr == nil {
+			runErr = fmt.Errorf("stop event trigger delivery worker: %w", err)
+		}
 	}
 	if err := <-recordWorkerDone; err != nil && !errors.Is(err, context.Canceled) && runErr == nil {
 		runErr = fmt.Errorf("stop record worker: %w", err)

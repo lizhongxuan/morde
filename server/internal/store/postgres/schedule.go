@@ -25,13 +25,47 @@ import (
 const scheduleColumns = `id, owner_id, version, status, execution_epoch, host_id, model_id, title, objective, file_delivery_intent, timing,
 budget_active_seconds, budget_tool_calls, budget_model_tokens, auth_kind, auth_token_id, auth_scopes, auth_client_installation_id,
 misfire_policy, notification_events, next_occurrence_key, next_run_at, next_check_at, observation_spec,
-personal_rule_binding, observation_config_hash, baseline_fingerprint, created_at, updated_at, execution_policy, origin_conversation_id`
+personal_rule_binding, observation_config_hash, baseline_fingerprint, created_at, updated_at, execution_policy, origin_conversation_id,
+budget_policy_version, budget_protection_calibration_version, budget_protection_window_seconds,
+budget_protection_max_active_seconds, budget_protection_max_tool_calls, budget_protection_max_model_tokens`
 
 func storedScheduleExecutionPolicy(value schedule.ExecutionPolicy) schedule.ExecutionPolicy {
 	if value == "" {
 		return schedule.ExecutionPolicyStandard
 	}
 	return value
+}
+
+func storedScheduleBudgetPolicy(value schedule.BudgetPolicyVersion) schedule.BudgetPolicyVersion {
+	if value == "" {
+		return schedule.BudgetPolicyLegacyFixed
+	}
+	return value
+}
+
+func scheduleBudgetProtectionValues(value schedule.Schedule) []any {
+	policy := storedScheduleBudgetPolicy(value.BudgetPolicyVersion)
+	if value.BudgetProtection == nil {
+		return []any{string(policy), nil, nil, nil, nil, nil}
+	}
+	protection := value.BudgetProtection
+	return []any{string(policy), protection.CalibrationVersion, protection.WindowSeconds,
+		protection.MaxActiveSeconds, protection.MaxToolCalls, protection.MaxModelTokens}
+}
+
+func setScheduledTaskBudgetContract(ctx context.Context, tx pgx.Tx, taskID, ownerID string, policy schedule.BudgetPolicyVersion) error {
+	if policy != schedule.BudgetPolicyAutoRenew {
+		return domain.InvalidArgument("task_budget_scope", "scheduled Task budget policy is invalid")
+	}
+	tag, err := tx.Exec(ctx, `UPDATE task_budget_scopes SET contract_version=1,policy_version=$3
+WHERE task_id=$1 AND owner_id=$2 AND contract_version=0 AND policy_version='legacy.fixed.v0'`, taskID, ownerID, string(policy))
+	if err != nil {
+		return fmt.Errorf("set scheduled Task budget contract: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return domain.NewError(domain.CodeConflict, "scheduled Task budget contract changed")
+	}
+	return nil
 }
 
 type scheduleRowScanner interface {
@@ -42,12 +76,16 @@ func (s *Store) CreateSchedule(ctx context.Context, value schedule.Schedule, rec
 	if value.FileDeliveryIntent == "" {
 		value.FileDeliveryIntent = task.FileDeliveryNone
 	}
+	if value.BudgetPolicyVersion == "" {
+		value.BudgetPolicyVersion = schedule.BudgetPolicyLegacyFixed
+	}
 	if record.OwnerID != value.OwnerID || record.ResourceID != value.ID || !schedule.ValidID(value.ID) || !domain.ValidUserID(value.OwnerID) {
 		return schedule.Schedule{}, false, domain.InvalidArgument("schedule", "schedule owner or idempotency fields are invalid")
 	}
 	var result schedule.Schedule
 	var replayed bool
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		var stepFollowup bool
 		stored, replay, err := reserveIdempotency(ctx, tx, record, value.ID, "")
 		if err != nil {
 			return err
@@ -97,6 +135,24 @@ func (s *Store) CreateSchedule(ctx context.Context, value schedule.Schedule, rec
 		if err := schedule.Validate(value); err != nil {
 			return domain.InvalidArgument("schedule", err.Error())
 		}
+		if value.Followup != nil {
+			if value.Timing.Kind != schedule.TimingOnce || value.PersonalRule != nil || value.Observation != nil ||
+				value.Status != schedule.StatusEnabled || value.OriginConversationID != "" {
+				return domain.InvalidArgument("followup", "Schedule follow-up must bind the private source conversation and a one-time occurrence")
+			}
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_plan_step_waits
+WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND wait_seq=$4)`, value.Followup.TaskID, value.OwnerID,
+				value.Followup.TaskRevision, value.Followup.WaitSequence).Scan(&stepFollowup); err != nil {
+				return err
+			}
+			if stepFollowup {
+				if err := validateScheduleStepFollowupTargetInTx(ctx, tx, value.OwnerID, value.Followup.FollowupSpec, value.NextRunAt); err != nil {
+					return err
+				}
+			} else if err := validateScheduleFollowupTargetInTx(ctx, tx, value.OwnerID, value.Followup.FollowupSpec, value.NextRunAt); err != nil {
+				return err
+			}
+		}
 		if err := validateScheduleTaskFields(value); err != nil {
 			return err
 		}
@@ -112,21 +168,50 @@ func (s *Store) CreateSchedule(ctx context.Context, value schedule.Schedule, rec
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO schedules (
-id, owner_id, version, status, execution_epoch, host_id, model_id, title, objective, file_delivery_intent, timing,
-budget_active_seconds, budget_tool_calls, budget_model_tokens, auth_kind, auth_token_id, auth_scopes,
-auth_client_installation_id, misfire_policy, notification_events, next_occurrence_key, next_run_at, next_check_at, observation_spec,
-personal_rule_binding, observation_config_hash, baseline_fingerprint, execution_policy, origin_conversation_id
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)`,
+		insertArgs := []any{
 			value.ID, value.OwnerID, value.Version, string(value.Status), value.ExecutionEpoch, nullableText(value.HostID), value.ModelID, value.Title, value.Objective,
 			string(value.FileDeliveryIntent), timing,
 			value.Budget.ActiveSeconds, value.Budget.ToolCalls, value.Budget.ModelTokens, value.Authorization.Kind,
 			value.Authorization.TokenID, nonNilStrings(value.Authorization.Scopes), nullableText(value.Authorization.ClientInstallationID), string(value.MisfirePolicy),
 			notificationEventStrings(value.NotificationEvents), value.NextOccurrenceKey,
 			nullableTimestamp(value.NextRunAt), nullableTimestamp(value.NextCheckAt), observation,
-			personalRuleBinding, value.ObservationConfigHash, value.BaselineFingerprint, string(value.ExecutionPolicy), value.OriginConversationID)
+			personalRuleBinding, value.ObservationConfigHash, value.BaselineFingerprint, string(value.ExecutionPolicy), value.OriginConversationID,
+		}
+		insertArgs = append(insertArgs, scheduleBudgetProtectionValues(value)...)
+		_, err = tx.Exec(ctx, `INSERT INTO schedules (
+id, owner_id, version, status, execution_epoch, host_id, model_id, title, objective, file_delivery_intent, timing,
+budget_active_seconds, budget_tool_calls, budget_model_tokens, auth_kind, auth_token_id, auth_scopes,
+auth_client_installation_id, misfire_policy, notification_events, next_occurrence_key, next_run_at, next_check_at, observation_spec,
+personal_rule_binding, observation_config_hash, baseline_fingerprint, execution_policy, origin_conversation_id,
+budget_policy_version,budget_protection_calibration_version,budget_protection_window_seconds,
+ budget_protection_max_active_seconds,budget_protection_max_tool_calls,budget_protection_max_model_tokens
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35)`, insertArgs...)
 		if err != nil {
 			return fmt.Errorf("create schedule: %w", err)
+		}
+		if value.Followup != nil {
+			value.Followup.AuthorizationVersion = 1
+			value.Followup.Enabled = true
+			if _, err := tx.Exec(ctx, `INSERT INTO schedule_followups (
+schedule_id,owner_id,conversation_id,task_id,task_revision,wait_sequence,event_type,authorization_version,enabled
+) VALUES ($1,$2,$3,$4,$5,$6,$7,1,true)`, value.ID, value.OwnerID, value.Followup.ConversationID,
+				value.Followup.TaskID, value.Followup.TaskRevision, value.Followup.WaitSequence, value.Followup.EventType); err != nil {
+				return fmt.Errorf("create schedule follow-up binding: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO task_wait_event_sources (
+owner_id,source_kind,source_id,authorization_version,enabled
+) VALUES ($1,'schedule',$2,1,true)`, value.OwnerID, value.ID); err != nil {
+				return fmt.Errorf("register schedule Task wait event source: %w", err)
+			}
+			if stepFollowup {
+				binding := app.TaskPlanStepWaitSourceBinding{TaskID: value.Followup.TaskID, OwnerID: value.OwnerID,
+					TaskRevision: value.Followup.TaskRevision, WaitSequence: value.Followup.WaitSequence,
+					SourceKind: task.TaskWaitEventSourceSchedule, SourceID: value.ID, SourceAuthorizationVersion: 1,
+					EventType: value.Followup.EventType}
+				if err := bindTaskPlanStepWaitSourceInTx(ctx, tx, binding); err != nil {
+					return err
+				}
+			}
 		}
 		if err := recordScheduleDefinitionChange(ctx, tx, value.OwnerID, value.ID, value.Version); err != nil {
 			return err
@@ -146,6 +231,40 @@ personal_rule_binding, observation_config_hash, baseline_fingerprint, execution_
 		return err
 	})
 	return result, replayed, err
+}
+
+func validateScheduleStepFollowupTargetInTx(ctx context.Context, tx pgx.Tx, ownerID string, followup schedule.FollowupSpec, scheduledAt *time.Time) error {
+	if err := followup.Validate(); err != nil || scheduledAt == nil || !domain.ValidUserID(ownerID) {
+		return domain.InvalidArgument("followup", "Schedule follow-up target is invalid")
+	}
+	if err := lockCurrentTaskPlanStepWait(ctx, tx, followup.TaskID, ownerID, followup.TaskRevision, followup.WaitSequence); err != nil {
+		return err
+	}
+	var conversationID, state string
+	var eventTypes []string
+	var expiresAt time.Time
+	var private bool
+	err := tx.QueryRow(ctx, `SELECT t.conversation_id,w.state,w.wake_event_types,w.expires_at,
+EXISTS(SELECT 1 FROM conversations c WHERE c.id=t.conversation_id AND c.owner_id=t.owner_id AND c.project_id IS NULL)
+FROM task_plan_step_waits w JOIN tasks t ON t.id=w.task_id AND t.owner_id=w.owner_id
+WHERE w.task_id=$1 AND w.owner_id=$2 AND w.task_revision=$3 AND w.wait_seq=$4
+ AND t.current_revision=w.task_revision AND t.desired_revision=w.task_revision
+ AND (w.business_deadline_at IS NULL OR w.business_deadline_at>clock_timestamp())`, followup.TaskID, ownerID,
+		followup.TaskRevision, followup.WaitSequence).Scan(&conversationID, &state, &eventTypes, &expiresAt, &private)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeConflict, "the selected step wait is no longer current")
+	}
+	if err != nil {
+		return fmt.Errorf("read selected step wait for Schedule follow-up: %w", err)
+	}
+	if !private || conversationID != followup.ConversationID {
+		return domain.NewError(domain.CodeForbidden, "Schedule follow-up conversation is unavailable")
+	}
+	if (state != string(task.WaitStatePrepared) && state != string(task.WaitStateActive)) ||
+		!expiresAt.After(time.Now().UTC()) || !expiresAt.After(*scheduledAt) || !containsString(eventTypes, followup.EventType) {
+		return domain.NewError(domain.CodeConflict, "the selected step wait does not match the Schedule follow-up")
+	}
+	return nil
 }
 
 func (s *Store) ListSchedules(ctx context.Context, ownerID string, hostIDs []string, status schedule.Status, page app.PageRequest) (app.SchedulePage, error) {
@@ -183,6 +302,12 @@ ORDER BY s.created_at DESC,s.id DESC LIMIT $7`, ownerID, string(status), hostIDs
 		return app.SchedulePage{}, fmt.Errorf("iterate schedules: %w", err)
 	}
 	rows.Close()
+	for i := range values {
+		values[i].Followup, err = loadScheduleFollowup(ctx, s.pool, values[i].ID, ownerID)
+		if err != nil {
+			return app.SchedulePage{}, fmt.Errorf("load schedule follow-up: %w", err)
+		}
+	}
 	pageResult := app.SchedulePage{Items: values}
 	pageResult.NextCursor = nextPageCursor(values, limit, func(value schedule.Schedule) (string, time.Time) { return value.ID, value.CreatedAt })
 	if int32(len(values)) > limit {
@@ -375,6 +500,11 @@ func (s *Store) SetScheduleStatus(ctx context.Context, record app.IdempotencyRec
 			if err := updateScheduleRow(ctx, tx, record.OwnerID, value); err != nil {
 				return err
 			}
+			if statusChanged {
+				if err := updateScheduleFollowupAuthorizationInTx(ctx, tx, value.ID, value.OwnerID, target == schedule.StatusEnabled); err != nil {
+					return err
+				}
+			}
 			if err := recordScheduleDefinitionChange(ctx, tx, record.OwnerID, value.ID, value.Version); err != nil {
 				return err
 			}
@@ -504,6 +634,11 @@ ORDER BY r.created_at DESC,r.id DESC LIMIT $7`, ownerID, scheduleID, hostIDs, cu
 	if int32(len(values)) > limit {
 		pageResult.Items = values[:limit]
 	}
+	for i := range pageResult.Items {
+		if err := loadScheduleRunFollowupReceipt(ctx, s.pool, &pageResult.Items[i]); err != nil {
+			return app.ScheduleRunPage{}, err
+		}
+	}
 	return pageResult, nil
 }
 
@@ -531,6 +666,12 @@ ORDER BY s.next_check_at,s.id LIMIT $2`, now, limit)
 		return nil, fmt.Errorf("iterate due schedules: %w", err)
 	}
 	rows.Close()
+	for i := range values {
+		values[i].Followup, err = loadScheduleFollowup(ctx, s.pool, values[i].ID, values[i].OwnerID)
+		if err != nil {
+			return nil, fmt.Errorf("load due Schedule follow-up: %w", err)
+		}
+	}
 	return values, nil
 }
 
@@ -550,6 +691,10 @@ func (s *Store) CommitScheduleOccurrence(ctx context.Context, commit app.Schedul
 	runID, err := schedule.NewRunID()
 	if err != nil {
 		return schedule.Run{}, false, fmt.Errorf("generate schedule run id: %w", err)
+	}
+	followupReceiptID, err := domain.NewOperationID()
+	if err != nil {
+		return schedule.Run{}, false, fmt.Errorf("generate Schedule follow-up receipt id: %w", err)
 	}
 	var taskID, conversationID, messageID string
 	if commit.Occurrence.Status == schedule.RunQueued {
@@ -595,6 +740,13 @@ func (s *Store) CommitScheduleOccurrence(ctx context.Context, commit app.Schedul
 		if !due {
 			return nil
 		}
+		// An ordinary occurrence may create a conversation after authorization
+		// takes a SHARE lock on the user; take the insertion lock first.
+		if commit.Occurrence.Status == schedule.RunQueued && value.Followup == nil {
+			if err := lockConversationOwnerForInsertInTx(ctx, tx, value.OwnerID); err != nil {
+				return err
+			}
+		}
 		validAuthorization, err := validateScheduleAuthorizationInTx(ctx, tx, value.OwnerID, value.Authorization)
 		if err != nil {
 			return err
@@ -633,6 +785,10 @@ func (s *Store) CommitScheduleOccurrence(ctx context.Context, commit app.Schedul
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("check duplicate schedule occurrence: %w", err)
 		}
+		if value.Followup != nil {
+			result, committed, err = commitScheduleFollowupOccurrenceInTx(ctx, tx, value, commit, occurrence, validAuthorization, runID, followupReceiptID)
+			return err
+		}
 
 		if occurrence.Status == schedule.RunQueued {
 			var priorTask string
@@ -645,6 +801,18 @@ ORDER BY r.created_at DESC,r.id DESC LIMIT 1 FOR UPDATE OF t`, value.ID).Scan(&p
 				taskID = ""
 			} else if !errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("check overlapping schedule run: %w", err)
+			}
+		}
+		if occurrence.Status == schedule.RunQueued && value.BudgetPolicyVersion == schedule.BudgetPolicyAutoRenew {
+			if err := checkScheduleBudgetReservationInTx(ctx, tx, value.ID, "", value.Budget, time.Now().UTC()); err != nil {
+				switch {
+				case errors.Is(err, errScheduleBudgetUsageUnknown), errors.Is(err, errScheduleBudgetProtectionExceeded):
+					reason := schedule.SkipBudgetProtection
+					occurrence.Status, occurrence.SkipReason, occurrence.CoalescedCount = schedule.RunSkipped, &reason, 0
+					taskID = ""
+				default:
+					return err
+				}
 			}
 		}
 		if occurrence.Status == schedule.RunQueued {
@@ -682,7 +850,7 @@ ORDER BY r.created_at DESC,r.id DESC LIMIT 1 FOR UPDATE OF t`, value.ID).Scan(&p
 			if err := validateTask(taskValue); err != nil {
 				return err
 			}
-			_, contextManifest, err := captureTaskConversationContext(ctx, tx, value.OwnerID, conversationID)
+			_, contextManifest, err := captureTaskConversationContext(ctx, tx, value.OwnerID, conversationID, s.operationResultSealer.Load())
 			if err != nil {
 				return err
 			}
@@ -734,19 +902,35 @@ ORDER BY r.created_at DESC,r.id DESC LIMIT 1 FOR UPDATE OF t`, value.ID).Scan(&p
 				personalRuleValidationStatus = schedule.PersonalRuleRevoked
 			}
 		}
+		protectionSnapshot := scheduleBudgetProtectionValues(value)
 		_, err = tx.Exec(ctx, `INSERT INTO schedule_runs (
 id,schedule_id,owner_id,schedule_version,occurrence_key,scheduled_at,coalesced_count,status,skip_reason,task_id,notification_events,
 observation_spec,personal_rule_binding,personal_rule_validation_status,personal_rule_validated_at,personal_rule_revoked_at,
-observation_config_hash,observation_outcome,observation_fingerprint,finished_at
+observation_config_hash,observation_outcome,observation_fingerprint,finished_at,
+budget_policy_version,budget_protection_calibration_version,budget_protection_window_seconds,
+budget_protection_max_active_seconds,budget_protection_max_tool_calls,budget_protection_max_model_tokens
 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
   CASE WHEN $14='validated' THEN clock_timestamp() ELSE NULL END,
   CASE WHEN $14='revoked' THEN clock_timestamp() ELSE NULL END,
-  $15,'unknown','',CASE WHEN $8 IN ('skipped','missed') THEN clock_timestamp() ELSE NULL END)`, runID, value.ID, value.OwnerID, value.Version,
+  $15,'unknown','',CASE WHEN $8 IN ('skipped','missed') THEN clock_timestamp() ELSE NULL END,
+  $16,$17,$18,$19,$20,$21)`, runID, value.ID, value.OwnerID, value.Version,
 			occurrence.Key, scheduledAt, occurrence.CoalescedCount, string(occurrence.Status), skipReason,
 			taskIDValue, notificationEventStrings(commit.NotificationEvents), observation, personalRuleBinding,
-			string(personalRuleValidationStatus), value.ObservationConfigHash)
+			string(personalRuleValidationStatus), value.ObservationConfigHash,
+			protectionSnapshot[0], protectionSnapshot[1], protectionSnapshot[2],
+			protectionSnapshot[3], protectionSnapshot[4], protectionSnapshot[5])
 		if err != nil {
 			return fmt.Errorf("record schedule occurrence: %w", err)
+		}
+		if taskID != "" {
+			if err := attachTaskBudgetScheduleScope(ctx, tx, taskID, value.OwnerID, value.ID, runID, value.Version); err != nil {
+				return err
+			}
+			if value.BudgetPolicyVersion == schedule.BudgetPolicyAutoRenew {
+				if err := setScheduledTaskBudgetContract(ctx, tx, taskID, value.OwnerID, value.BudgetPolicyVersion); err != nil {
+					return err
+				}
+			}
 		}
 		var completedDefinitionVersion int64
 		if personalRuleRevoked {
@@ -806,6 +990,245 @@ personal_rule_validated_at,personal_rule_revoked_at FROM schedule_runs WHERE id=
 	return result, committed, err
 }
 
+func commitScheduleFollowupOccurrenceInTx(ctx context.Context, tx pgx.Tx, value schedule.Schedule, commit app.ScheduleOccurrenceCommit,
+	occurrence schedule.Occurrence, scheduleAuthorizationValid bool, runID, receiptID string) (schedule.Run, bool, error) {
+	if value.Followup == nil || value.Timing.Kind != schedule.TimingOnce || commit.NextOccurrence != nil ||
+		!schedule.ValidRunID(runID) || !domain.ValidOperationID(receiptID) {
+		return schedule.Run{}, false, domain.NewError(domain.CodeInvalidState, "Schedule follow-up occurrence is invalid")
+	}
+	var sourceVersion int64
+	var sourceEnabled bool
+	err := tx.QueryRow(ctx, `SELECT authorization_version,enabled FROM task_wait_event_sources
+WHERE owner_id=$1 AND source_kind='schedule' AND source_id=$2 FOR SHARE`, value.OwnerID, value.ID).Scan(&sourceVersion, &sourceEnabled)
+	if errors.Is(err, pgx.ErrNoRows) {
+		sourceEnabled = false
+	} else if err != nil {
+		return schedule.Run{}, false, fmt.Errorf("verify Schedule follow-up source authorization: %w", err)
+	}
+	receiptStatus := schedule.FollowupReceiptPending
+	failureCode := ""
+	if !scheduleAuthorizationValid {
+		receiptStatus, failureCode = schedule.FollowupReceiptPaused, "schedule_authorization_ended"
+	} else if !value.Followup.Enabled || !sourceEnabled || sourceVersion != value.Followup.AuthorizationVersion {
+		receiptStatus, failureCode = schedule.FollowupReceiptPaused, "authorization_changed"
+	} else if occurrence.Status == schedule.RunMissed {
+		receiptStatus, failureCode = schedule.FollowupReceiptPaused, "occurrence_missed"
+	} else if occurrence.Status == schedule.RunSkipped {
+		receiptStatus, failureCode = schedule.FollowupReceiptPaused, "occurrence_skipped"
+	} else if occurrence.Status != schedule.RunQueued {
+		return schedule.Run{}, false, domain.NewError(domain.CodeInvalidState, "Schedule follow-up occurrence status is invalid")
+	}
+	if receiptStatus == schedule.FollowupReceiptPending && occurrence.ScheduledAt == nil {
+		return schedule.Run{}, false, domain.InvalidArgument("occurrence", "Schedule follow-up occurrence requires a scheduled instant")
+	}
+	observation, err := marshalObservation(value.Observation)
+	if err != nil {
+		return schedule.Run{}, false, err
+	}
+	personalRuleBinding, err := marshalPersonalRuleBinding(value.PersonalRule)
+	if err != nil {
+		return schedule.Run{}, false, err
+	}
+	protectionSnapshot := scheduleBudgetProtectionValues(value)
+	runStatus := schedule.RunFollowupPending
+	if receiptStatus != schedule.FollowupReceiptPending {
+		runStatus = schedule.RunFollowupPaused
+	}
+	var scheduledAt any
+	if occurrence.ScheduledAt != nil {
+		scheduledAt = *occurrence.ScheduledAt
+	}
+	var nextAttemptAt any
+	if receiptStatus == schedule.FollowupReceiptPending {
+		nextAttemptAt = time.Now().UTC()
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO schedule_runs (
+id,schedule_id,owner_id,schedule_version,occurrence_key,scheduled_at,coalesced_count,status,skip_reason,task_id,notification_events,
+observation_spec,personal_rule_binding,personal_rule_validation_status,personal_rule_validated_at,personal_rule_revoked_at,
+observation_config_hash,observation_outcome,observation_fingerprint,finished_at,
+budget_policy_version,budget_protection_calibration_version,budget_protection_window_seconds,
+budget_protection_max_active_seconds,budget_protection_max_tool_calls,budget_protection_max_model_tokens
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$12,NULL,NULL,$8,$9,$10,'not_bound',NULL,NULL,$11,'unknown','',
+	  CASE WHEN $13='pending' THEN NULL ELSE clock_timestamp() END,$14,$15,$16,$17,$18,$19)`,
+		runID, value.ID, value.OwnerID, value.Version, occurrence.Key, scheduledAt, occurrence.CoalescedCount,
+		notificationEventStrings(commit.NotificationEvents), observation, personalRuleBinding, value.ObservationConfigHash,
+		string(runStatus), string(receiptStatus), protectionSnapshot[0], protectionSnapshot[1], protectionSnapshot[2],
+		protectionSnapshot[3], protectionSnapshot[4], protectionSnapshot[5])
+	if err != nil {
+		return schedule.Run{}, false, fmt.Errorf("record Schedule follow-up occurrence: %w", err)
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO schedule_followup_receipts (
+id,run_id,schedule_id,owner_id,occurrence_key,conversation_id,task_id,task_revision,wait_sequence,event_type,
+source_authorization_version,status,attempt,failure_code,next_attempt_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,0,$13,$14)`,
+		receiptID, runID, value.ID, value.OwnerID, occurrence.Key, value.Followup.ConversationID, value.Followup.TaskID,
+		value.Followup.TaskRevision, value.Followup.WaitSequence, value.Followup.EventType, value.Followup.AuthorizationVersion,
+		string(receiptStatus), failureCode, nextAttemptAt)
+	if err != nil {
+		return schedule.Run{}, false, fmt.Errorf("create Schedule follow-up receipt: %w", err)
+	}
+	if receiptStatus != schedule.FollowupReceiptPending {
+		if err := updateScheduleFollowupAuthorizationInTx(ctx, tx, value.ID, value.OwnerID, false); err != nil {
+			return schedule.Run{}, false, err
+		}
+	}
+	_, err = tx.Exec(ctx, `UPDATE schedules SET status='completed',version=version+1,next_occurrence_key='',next_run_at=NULL,next_check_at=NULL,updated_at=clock_timestamp()
+WHERE id=$1 AND owner_id=$2`, value.ID, value.OwnerID)
+	if err != nil {
+		return schedule.Run{}, false, fmt.Errorf("complete one-time Schedule follow-up: %w", err)
+	}
+	if err := recordScheduleDefinitionChange(ctx, tx, value.OwnerID, value.ID, value.Version+1); err != nil {
+		return schedule.Run{}, false, err
+	}
+	result := schedule.Run{ID: runID, ScheduleID: value.ID, ScheduleVersion: value.Version, OccurrenceKey: occurrence.Key,
+		ScheduledAt: occurrence.ScheduledAt, CoalescedCount: occurrence.CoalescedCount, Status: runStatus,
+		NotificationEvents: append([]schedule.NotificationEvent(nil), commit.NotificationEvents...),
+		ObservationOutcome: schedule.ObservationUnknown, FollowupReceiptID: receiptID, FollowupStatus: receiptStatus,
+		FollowupFailureCode: failureCode}
+	if receiptStatus == schedule.FollowupReceiptPending {
+		result.FollowupAttempt = 0
+		if next, ok := nextAttemptAt.(time.Time); ok {
+			result.FollowupNextAttemptAt = &next
+		}
+	}
+	var finishedAt pgtype.Timestamptz
+	if err := tx.QueryRow(ctx, `SELECT created_at,updated_at,finished_at FROM schedule_runs WHERE id=$1`, runID).
+		Scan(&result.CreatedAt, &result.UpdatedAt, &finishedAt); err != nil {
+		return schedule.Run{}, false, fmt.Errorf("read created Schedule follow-up run: %w", err)
+	}
+	if finishedAt.Valid {
+		result.FinishedAt = &finishedAt.Time
+	}
+	return result, true, nil
+}
+
+func (s *Store) ClaimDueScheduleFollowupReceipts(ctx context.Context, leaseOwner string, now time.Time, limit int32) ([]schedule.FollowupReceipt, error) {
+	if !domain.ValidOperationID(leaseOwner) || now.IsZero() || limit < 1 || limit > 100 {
+		return nil, domain.InvalidArgument("schedule_followup_claim", "Schedule follow-up claim bounds are invalid")
+	}
+	var values []schedule.FollowupReceipt
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `WITH due AS (
+  SELECT id FROM schedule_followup_receipts
+  WHERE status='pending' AND next_attempt_at <= $1 AND (lease_until IS NULL OR lease_until <= $1)
+  ORDER BY next_attempt_at,created_at,id
+  LIMIT $2 FOR UPDATE SKIP LOCKED
+)
+UPDATE schedule_followup_receipts r
+SET attempt=r.attempt+1,lease_owner=$3,lease_until=$1 + interval '30 seconds',updated_at=clock_timestamp()
+FROM due
+WHERE r.id=due.id
+RETURNING r.id,r.schedule_id,r.owner_id,r.conversation_id,r.task_id,r.task_revision,r.wait_sequence,r.event_type,
+r.source_authorization_version,r.occurrence_key,r.status,r.attempt,r.failure_code,r.next_attempt_at,r.created_at,r.updated_at,r.dispatched_at,
+EXISTS (
+  SELECT 1 FROM schedule_followups f
+  JOIN task_wait_event_sources source ON source.owner_id=f.owner_id AND source.source_kind='schedule' AND source.source_id=f.schedule_id
+  WHERE f.schedule_id=r.schedule_id AND f.owner_id=r.owner_id AND f.conversation_id=r.conversation_id
+    AND f.task_id=r.task_id AND f.task_revision=r.task_revision AND f.wait_sequence=r.wait_sequence AND f.event_type=r.event_type
+    AND f.authorization_version=r.source_authorization_version AND f.enabled
+    AND source.authorization_version=r.source_authorization_version AND source.enabled
+)`, now, limit, leaseOwner)
+		if err != nil {
+			return fmt.Errorf("claim due Schedule follow-up receipts: %w", err)
+		}
+		defer rows.Close()
+		values = make([]schedule.FollowupReceipt, 0)
+		for rows.Next() {
+			var value schedule.FollowupReceipt
+			var status string
+			var nextAttemptAt, dispatchedAt pgtype.Timestamptz
+			if err := rows.Scan(&value.ID, &value.ScheduleID, &value.OwnerID, &value.ConversationID, &value.TaskID,
+				&value.TaskRevision, &value.WaitSequence, &value.EventType, &value.SourceAuthorizationVersion, &value.OccurrenceKey,
+				&status, &value.Attempt, &value.FailureCode, &nextAttemptAt, &value.CreatedAt, &value.UpdatedAt, &dispatchedAt,
+				&value.ConfigurationCurrent); err != nil {
+				return fmt.Errorf("scan claimed Schedule follow-up receipt: %w", err)
+			}
+			value.Status = schedule.FollowupReceiptStatus(status)
+			value.NextAttemptAt = timePointer(nextAttemptAt)
+			value.DispatchedAt = timePointer(dispatchedAt)
+			values = append(values, value)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate claimed Schedule follow-up receipts: %w", err)
+		}
+		return nil
+	})
+	return values, err
+}
+
+func (s *Store) CompleteScheduleFollowupReceipt(ctx context.Context, receiptID, leaseOwner string, result app.ScheduleFollowupReceiptResult) error {
+	if !domain.ValidOperationID(receiptID) || !domain.ValidOperationID(leaseOwner) || !result.Status.Valid() ||
+		(result.Status == schedule.FollowupReceiptPending && result.NextAttemptAt == nil) ||
+		(result.Status != schedule.FollowupReceiptPending && result.NextAttemptAt != nil) ||
+		(result.Status == schedule.FollowupReceiptDispatched && result.FailureCode != "") ||
+		(result.Status != schedule.FollowupReceiptDispatched && result.FailureCode == "") {
+		return domain.InvalidArgument("schedule_followup_receipt", "Schedule follow-up receipt result is invalid")
+	}
+	var runID, scheduleID, ownerID string
+	var committed bool
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `UPDATE schedule_followup_receipts
+SET status=$3,failure_code=$4,next_attempt_at=$5,lease_owner='',lease_until=NULL,
+dispatched_at=CASE WHEN $3='dispatched' THEN clock_timestamp() ELSE NULL END,updated_at=clock_timestamp()
+WHERE id=$1 AND status='pending' AND lease_owner=$2 AND lease_until > clock_timestamp()
+RETURNING run_id,schedule_id,owner_id`, receiptID, leaseOwner, string(result.Status), result.FailureCode,
+			nullableTimestamp(result.NextAttemptAt)).Scan(&runID, &scheduleID, &ownerID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.NewError(domain.CodeConflict, "Schedule follow-up receipt lease is stale")
+		}
+		if err != nil {
+			return fmt.Errorf("complete Schedule follow-up receipt: %w", err)
+		}
+		if result.Status == schedule.FollowupReceiptPending {
+			committed = true
+			return nil
+		}
+		status := string(schedule.RunFollowupPaused)
+		switch result.Status {
+		case schedule.FollowupReceiptDispatched:
+			status = string(schedule.RunFollowupDispatched)
+		case schedule.FollowupReceiptUnknown:
+			status = string(schedule.RunFollowupUnknown)
+		}
+		tag, err := tx.Exec(ctx, `UPDATE schedule_runs SET status=$2,finished_at=clock_timestamp(),updated_at=clock_timestamp()
+WHERE id=$1 AND task_id IS NULL AND status='followup_pending'`, runID, status)
+		if err != nil {
+			return fmt.Errorf("complete Schedule follow-up run: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return domain.NewError(domain.CodeConflict, "Schedule follow-up run changed")
+		}
+		var stepEvent bool
+		if result.Status == schedule.FollowupReceiptDispatched {
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schedule_followup_receipts receipt
+JOIN task_plan_step_wait_events event ON event.event_id=receipt.id AND event.owner_id=receipt.owner_id
+ AND event.task_id=receipt.task_id AND event.task_revision=receipt.task_revision AND event.wait_seq=receipt.wait_sequence
+ AND event.event_type=receipt.event_type AND event.source_kind='schedule' AND event.source_id=receipt.schedule_id
+ AND event.source_authorization_version=receipt.source_authorization_version
+WHERE receipt.id=$1 AND receipt.owner_id=$2 AND receipt.schedule_id=$3 AND receipt.status='dispatched')`,
+				receiptID, ownerID, scheduleID).Scan(&stepEvent); err != nil {
+				return err
+			}
+		}
+		if stepEvent {
+			// One-shot delivery is finished, but the authorized wake must remain
+			// consumable. Explicit cancellation still revokes the source version.
+			if _, err := tx.Exec(ctx, `UPDATE schedule_followups SET enabled=false,updated_at=clock_timestamp()
+WHERE schedule_id=$1 AND owner_id=$2 AND enabled`, scheduleID, ownerID); err != nil {
+				return fmt.Errorf("finish step wait Schedule follow-up: %w", err)
+			}
+		} else if err := updateScheduleFollowupAuthorizationInTx(ctx, tx, scheduleID, ownerID, false); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	if err == nil && !committed {
+		return domain.NewError(domain.CodeConflict, "Schedule follow-up receipt was not completed")
+	}
+	return err
+}
+
 func loadSchedule(ctx context.Context, queryer interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, ownerID, id string) (schedule.Schedule, error) {
@@ -815,6 +1238,10 @@ func loadSchedule(ctx context.Context, queryer interface {
 	}
 	if err != nil {
 		return schedule.Schedule{}, fmt.Errorf("load schedule: %w", err)
+	}
+	value.Followup, err = loadScheduleFollowup(ctx, queryer, id, ownerID)
+	if err != nil {
+		return schedule.Schedule{}, fmt.Errorf("load schedule follow-up: %w", err)
 	}
 	value.LastRun, err = loadLastScheduleRun(ctx, queryer, id, ownerID)
 	if err != nil {
@@ -839,6 +1266,10 @@ func loadScheduleForUpdate(ctx context.Context, tx pgx.Tx, ownerID, id string, l
 	if err != nil {
 		return schedule.Schedule{}, fmt.Errorf("load schedule for update: %w", err)
 	}
+	value.Followup, err = loadScheduleFollowup(ctx, tx, id, ownerID)
+	if err != nil {
+		return schedule.Schedule{}, fmt.Errorf("load schedule follow-up for update: %w", err)
+	}
 	value.LastRun, err = loadLastScheduleRun(ctx, tx, id, ownerID)
 	if err != nil {
 		return schedule.Schedule{}, err
@@ -848,8 +1279,140 @@ func loadScheduleForUpdate(ctx context.Context, tx pgx.Tx, ownerID, id string, l
 }
 
 func loadScheduleForOccurrence(ctx context.Context, tx pgx.Tx, ownerID, id string) (schedule.Schedule, error) {
-	return scanSchedule(tx.QueryRow(ctx, `SELECT `+scheduleColumns+`
+	value, err := scanSchedule(tx.QueryRow(ctx, `SELECT `+scheduleColumns+`
 FROM schedules WHERE owner_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED`, ownerID, id))
+	if err != nil {
+		return schedule.Schedule{}, err
+	}
+	value.Followup, err = loadScheduleFollowup(ctx, tx, id, ownerID)
+	if err != nil {
+		return schedule.Schedule{}, err
+	}
+	return value, nil
+}
+
+func loadScheduleFollowup(ctx context.Context, queryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, scheduleID, ownerID string) (*schedule.Followup, error) {
+	var value schedule.Followup
+	err := queryer.QueryRow(ctx, `SELECT conversation_id,task_id,task_revision,wait_sequence,event_type,
+authorization_version,enabled FROM schedule_followups WHERE schedule_id=$1 AND owner_id=$2`, scheduleID, ownerID).
+		Scan(&value.ConversationID, &value.TaskID, &value.TaskRevision, &value.WaitSequence, &value.EventType,
+			&value.AuthorizationVersion, &value.Enabled)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read Schedule follow-up binding: %w", err)
+	}
+	receipt, err := loadLatestScheduleFollowupReceipt(ctx, queryer, scheduleID, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	value.LastReceipt = receipt
+	return &value, nil
+}
+
+func loadLatestScheduleFollowupReceipt(ctx context.Context, queryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, scheduleID, ownerID string) (*schedule.FollowupReceipt, error) {
+	var value schedule.FollowupReceipt
+	var status string
+	var nextAttemptAt, dispatchedAt pgtype.Timestamptz
+	err := queryer.QueryRow(ctx, `SELECT id,occurrence_key,status,attempt,failure_code,next_attempt_at,
+created_at,updated_at,dispatched_at FROM schedule_followup_receipts
+WHERE schedule_id=$1 AND owner_id=$2 ORDER BY created_at DESC,id DESC LIMIT 1`, scheduleID, ownerID).
+		Scan(&value.ID, &value.OccurrenceKey, &status, &value.Attempt, &value.FailureCode,
+			&nextAttemptAt, &value.CreatedAt, &value.UpdatedAt, &dispatchedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read latest Schedule follow-up receipt: %w", err)
+	}
+	value.Status = schedule.FollowupReceiptStatus(status)
+	value.NextAttemptAt = timePointer(nextAttemptAt)
+	value.DispatchedAt = timePointer(dispatchedAt)
+	return &value, nil
+}
+
+func validateScheduleFollowupTargetInTx(ctx context.Context, tx pgx.Tx, ownerID string, followup schedule.FollowupSpec, scheduledAt *time.Time) error {
+	if err := followup.Validate(); err != nil || scheduledAt == nil || !domain.ValidUserID(ownerID) {
+		return domain.InvalidArgument("followup", "Schedule follow-up target is invalid")
+	}
+	var conversationID, status, waitingReason, waitState string
+	var currentRevision, desiredRevision, taskAuthorizationVersion, waitAuthorizationVersion int64
+	var wakeEventTypes []string
+	var expiresAt time.Time
+	err := tx.QueryRow(ctx, `SELECT t.conversation_id,t.status,COALESCE(t.waiting_reason,''),
+t.current_revision,t.desired_revision,t.auth_version,w.state,w.authorization_version,w.wake_event_types,w.expires_at
+FROM tasks t
+JOIN task_external_waits w ON w.task_id=t.id AND w.owner_id=t.owner_id
+WHERE t.id=$1 AND t.owner_id=$2 AND t.current_revision=$3 AND t.desired_revision=$3 AND w.task_revision=$3 AND w.wait_seq=$4
+FOR UPDATE OF t,w`, followup.TaskID, ownerID, followup.TaskRevision, followup.WaitSequence).
+		Scan(&conversationID, &status, &waitingReason, &currentRevision, &desiredRevision, &taskAuthorizationVersion,
+			&waitState, &waitAuthorizationVersion, &wakeEventTypes, &expiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeConflict, "the selected Task wait is no longer current")
+	}
+	if err != nil {
+		return fmt.Errorf("lock selected Task wait for Schedule follow-up: %w", err)
+	}
+	if currentRevision != followup.TaskRevision || desiredRevision != followup.TaskRevision ||
+		taskAuthorizationVersion < 1 || waitAuthorizationVersion != taskAuthorizationVersion ||
+		conversationID != followup.ConversationID || !expiresAt.After(time.Now().UTC()) || !expiresAt.After(*scheduledAt) ||
+		!containsString(wakeEventTypes, followup.EventType) {
+		return domain.NewError(domain.CodeConflict, "the selected Task wait does not match the Schedule follow-up")
+	}
+	var privateConversation bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+SELECT 1 FROM conversations WHERE id=$1 AND owner_id=$2 AND project_id IS NULL
+)`, followup.ConversationID, ownerID).Scan(&privateConversation); err != nil {
+		return fmt.Errorf("verify Schedule follow-up conversation: %w", err)
+	}
+	if !privateConversation {
+		return domain.NewError(domain.CodeForbidden, "Schedule follow-up conversation is unavailable")
+	}
+	validState := (waitState == string(task.WaitStatePrepared) && status == string(task.StatusRunning) && waitingReason == "") ||
+		((waitState == string(task.WaitStateActive) || waitState == string(task.WaitStateReady)) &&
+			status == string(task.StatusQueued) && waitingReason == task.WaitingReasonExternalConditions)
+	if !validState {
+		return domain.NewError(domain.CodeConflict, "the selected Task wait is not eligible for a follow-up")
+	}
+	return nil
+}
+
+func updateScheduleFollowupAuthorizationInTx(ctx context.Context, tx pgx.Tx, scheduleID, ownerID string, enabled bool) error {
+	var currentVersion int64
+	err := tx.QueryRow(ctx, `SELECT authorization_version FROM schedule_followups
+WHERE schedule_id=$1 AND owner_id=$2 FOR UPDATE`, scheduleID, ownerID).Scan(&currentVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lock Schedule follow-up authorization: %w", err)
+	}
+	if currentVersion < 1 || currentVersion == math.MaxInt64 {
+		return domain.NewError(domain.CodeInvalidState, "Schedule follow-up authorization version is exhausted")
+	}
+	nextVersion := currentVersion + 1
+	tag, err := tx.Exec(ctx, `UPDATE schedule_followups SET authorization_version=$3,enabled=$4,updated_at=clock_timestamp()
+WHERE schedule_id=$1 AND owner_id=$2`, scheduleID, ownerID, nextVersion, enabled)
+	if err != nil {
+		return fmt.Errorf("update Schedule follow-up authorization: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return domain.NewError(domain.CodeConflict, "Schedule follow-up authorization changed")
+	}
+	tag, err = tx.Exec(ctx, `UPDATE task_wait_event_sources SET authorization_version=$4,enabled=$5,updated_at=clock_timestamp()
+WHERE owner_id=$1 AND source_kind='schedule' AND source_id=$2 AND authorization_version=$3`, ownerID, scheduleID, currentVersion, nextVersion, enabled)
+	if err != nil {
+		return fmt.Errorf("update Schedule Task wait source authorization: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return domain.NewError(domain.CodeConflict, "Schedule Task wait source authorization changed")
+	}
+	return nil
 }
 
 func loadLastScheduleRun(ctx context.Context, queryer interface {
@@ -867,6 +1430,9 @@ WHERE r.schedule_id=$1 AND r.owner_id=$2 ORDER BY r.created_at DESC,r.id DESC LI
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load latest schedule run: %w", err)
+	}
+	if err := loadScheduleRunFollowupReceipt(ctx, queryer, &row); err != nil {
+		return nil, err
 	}
 	return &row, nil
 }
@@ -888,13 +1454,41 @@ ORDER BY r.created_at DESC,r.id DESC LIMIT 1`, id, ownerID))
 	if err != nil {
 		return nil, fmt.Errorf("load current schedule run: %w", err)
 	}
+	if err := loadScheduleRunFollowupReceipt(ctx, queryer, &row); err != nil {
+		return nil, err
+	}
 	return &row, nil
+}
+
+func loadScheduleRunFollowupReceipt(ctx context.Context, queryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, run *schedule.Run) error {
+	if run == nil || !schedule.ValidRunID(run.ID) {
+		return nil
+	}
+	var status string
+	var nextAttemptAt pgtype.Timestamptz
+	err := queryer.QueryRow(ctx, `SELECT id,status,failure_code,attempt,next_attempt_at
+FROM schedule_followup_receipts WHERE run_id=$1`, run.ID).
+		Scan(&run.FollowupReceiptID, &status, &run.FollowupFailureCode, &run.FollowupAttempt, &nextAttemptAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read Schedule run follow-up receipt: %w", err)
+	}
+	run.FollowupStatus = schedule.FollowupReceiptStatus(status)
+	run.FollowupNextAttemptAt = timePointer(nextAttemptAt)
+	return nil
 }
 
 func scanSchedule(row scheduleRowScanner) (schedule.Schedule, error) {
 	var value schedule.Schedule
 	var status, authKind, misfirePolicy, executionPolicy string
+	var budgetPolicyVersion string
 	var authClientInstallationID pgtype.Text
+	var budgetProtectionCalibrationVersion pgtype.Text
+	var budgetProtectionWindowSeconds, budgetProtectionMaxActiveSeconds, budgetProtectionMaxToolCalls, budgetProtectionMaxModelTokens pgtype.Int8
 	var timingJSON, observationJSON, personalRuleBindingJSON []byte
 	var authScopes, notificationEvents []string
 	var nextRunAt, nextCheckAt, createdAt, updatedAt pgtype.Timestamptz
@@ -902,7 +1496,9 @@ func scanSchedule(row scheduleRowScanner) (schedule.Schedule, error) {
 	err := row.Scan(&value.ID, &value.OwnerID, &value.Version, &status, &value.ExecutionEpoch, &hostID, &value.ModelID,
 		&value.Title, &value.Objective, &value.FileDeliveryIntent, &timingJSON, &value.Budget.ActiveSeconds, &value.Budget.ToolCalls, &value.Budget.ModelTokens,
 		&authKind, &value.Authorization.TokenID, &authScopes, &authClientInstallationID, &misfirePolicy, &notificationEvents, &value.NextOccurrenceKey,
-		&nextRunAt, &nextCheckAt, &observationJSON, &personalRuleBindingJSON, &value.ObservationConfigHash, &value.BaselineFingerprint, &createdAt, &updatedAt, &executionPolicy, &value.OriginConversationID)
+		&nextRunAt, &nextCheckAt, &observationJSON, &personalRuleBindingJSON, &value.ObservationConfigHash, &value.BaselineFingerprint, &createdAt, &updatedAt, &executionPolicy, &value.OriginConversationID,
+		&budgetPolicyVersion, &budgetProtectionCalibrationVersion, &budgetProtectionWindowSeconds,
+		&budgetProtectionMaxActiveSeconds, &budgetProtectionMaxToolCalls, &budgetProtectionMaxModelTokens)
 	if err != nil {
 		return schedule.Schedule{}, err
 	}
@@ -927,6 +1523,22 @@ func scanSchedule(row scheduleRowScanner) (schedule.Schedule, error) {
 	value.HostID = hostID.String
 	value.MisfirePolicy = schedule.MisfirePolicy(misfirePolicy)
 	value.ExecutionPolicy = schedule.ExecutionPolicy(executionPolicy)
+	value.BudgetPolicyVersion = schedule.BudgetPolicyVersion(budgetPolicyVersion)
+	if value.BudgetPolicyVersion == schedule.BudgetPolicyAutoRenew {
+		if !budgetProtectionCalibrationVersion.Valid || !budgetProtectionWindowSeconds.Valid || !budgetProtectionMaxActiveSeconds.Valid ||
+			!budgetProtectionMaxToolCalls.Valid || !budgetProtectionMaxModelTokens.Valid {
+			return schedule.Schedule{}, fmt.Errorf("schedule budget protection snapshot is incomplete")
+		}
+		value.BudgetProtection = &schedule.BudgetProtection{
+			CalibrationVersion: budgetProtectionCalibrationVersion.String,
+			WindowSeconds:      budgetProtectionWindowSeconds.Int64,
+			MaxActiveSeconds:   budgetProtectionMaxActiveSeconds.Int64,
+			MaxToolCalls:       budgetProtectionMaxToolCalls.Int64,
+			MaxModelTokens:     budgetProtectionMaxModelTokens.Int64,
+		}
+	} else if value.BudgetPolicyVersion != schedule.BudgetPolicyLegacyFixed {
+		return schedule.Schedule{}, fmt.Errorf("schedule budget policy version is invalid")
+	}
 	value.Authorization.Kind = authKind
 	value.Authorization.Scopes = append([]string(nil), authScopes...)
 	value.Authorization.ClientInstallationID = authClientInstallationID.String
@@ -974,6 +1586,9 @@ func scanRunWithTask(row scheduleRowScanner) (schedule.Run, error) {
 	}
 	if skipReason.Valid {
 		reason := schedule.SkipReason(skipReason.String)
+		if !reason.Valid() {
+			return schedule.Run{}, fmt.Errorf("schedule run skip reason is invalid")
+		}
 		value.SkipReason = &reason
 	}
 	if taskID.Valid {
@@ -1014,15 +1629,19 @@ func updateScheduleRow(ctx context.Context, tx pgx.Tx, ownerID string, value sch
 	if err != nil {
 		return err
 	}
-	command, err := tx.Exec(ctx, `UPDATE schedules SET version=$3,status=$4,execution_epoch=$5,host_id=$6,model_id=$7,title=$8,objective=$9,file_delivery_intent=$10,timing=$11,
-budget_active_seconds=$12,budget_tool_calls=$13,budget_model_tokens=$14,auth_kind=$15,auth_token_id=$16,auth_scopes=$17,
-auth_client_installation_id=$18,misfire_policy=$19,notification_events=$20,next_occurrence_key=$21,next_run_at=$22,next_check_at=$23,observation_spec=$24,
-personal_rule_binding=$25,observation_config_hash=$26,baseline_fingerprint=$27,execution_policy=$28,updated_at=clock_timestamp()
-		WHERE id=$1 AND owner_id=$2`, value.ID, ownerID, value.Version, string(value.Status), value.ExecutionEpoch, nullableText(value.HostID), value.ModelID,
+	updateArgs := []any{value.ID, ownerID, value.Version, string(value.Status), value.ExecutionEpoch, nullableText(value.HostID), value.ModelID,
 		value.Title, value.Objective, string(value.FileDeliveryIntent), timing, value.Budget.ActiveSeconds, value.Budget.ToolCalls, value.Budget.ModelTokens,
 		value.Authorization.Kind, value.Authorization.TokenID, nonNilStrings(value.Authorization.Scopes), nullableText(value.Authorization.ClientInstallationID), string(value.MisfirePolicy),
 		notificationEventStrings(value.NotificationEvents), value.NextOccurrenceKey, nullableTimestamp(value.NextRunAt), nullableTimestamp(value.NextCheckAt),
-		observation, personalRuleBinding, value.ObservationConfigHash, value.BaselineFingerprint, string(storedScheduleExecutionPolicy(value.ExecutionPolicy)))
+		observation, personalRuleBinding, value.ObservationConfigHash, value.BaselineFingerprint, string(storedScheduleExecutionPolicy(value.ExecutionPolicy))}
+	updateArgs = append(updateArgs, scheduleBudgetProtectionValues(value)...)
+	command, err := tx.Exec(ctx, `UPDATE schedules SET version=$3,status=$4,execution_epoch=$5,host_id=$6,model_id=$7,title=$8,objective=$9,file_delivery_intent=$10,timing=$11,
+budget_active_seconds=$12,budget_tool_calls=$13,budget_model_tokens=$14,auth_kind=$15,auth_token_id=$16,auth_scopes=$17,
+auth_client_installation_id=$18,misfire_policy=$19,notification_events=$20,next_occurrence_key=$21,next_run_at=$22,next_check_at=$23,observation_spec=$24,
+personal_rule_binding=$25,observation_config_hash=$26,baseline_fingerprint=$27,execution_policy=$28,
+budget_policy_version=$29,budget_protection_calibration_version=$30,budget_protection_window_seconds=$31,
+budget_protection_max_active_seconds=$32,budget_protection_max_tool_calls=$33,budget_protection_max_model_tokens=$34,updated_at=clock_timestamp()
+		WHERE id=$1 AND owner_id=$2`, updateArgs...)
 	if err != nil {
 		return fmt.Errorf("update schedule: %w", err)
 	}
@@ -1096,6 +1715,282 @@ func validateScheduleNotificationEvents(values []schedule.NotificationEvent) err
 		seen[value] = struct{}{}
 	}
 	return nil
+}
+
+var (
+	errScheduleBudgetProtectionUnavailable = errors.New("schedule budget protection is unavailable")
+	errScheduleBudgetUsageUnknown          = errors.New("schedule budget usage is unknown")
+	errScheduleBudgetProtectionExceeded    = errors.New("schedule budget protection is exhausted")
+)
+
+type scheduleBudgetRunSnapshot struct {
+	policyVersion schedule.BudgetPolicyVersion
+	protection    *schedule.BudgetProtection
+}
+
+func checkScheduleBudgetReservationInTx(ctx context.Context, tx pgx.Tx, scheduleID, taskID string, proposedBudget task.Budget, now time.Time) error {
+	if ctx == nil || tx == nil || !schedule.ValidID(scheduleID) || now.IsZero() {
+		return domain.InvalidArgument("schedule_budget", "schedule budget protection identity is invalid")
+	}
+	if taskID != "" && !domain.ValidTaskID(taskID) {
+		return domain.InvalidArgument("schedule_budget", "scheduled Task identity is invalid")
+	}
+	if err := proposedBudget.Validate(); err != nil {
+		return domain.InvalidArgument("budget", err.Error())
+	}
+
+	// Caller holds the schedule row lock. Every schedule reservation/revision
+	// locks schedule first, then scheduled Tasks in stable ID order. No project
+	// or work-item row is acquired here; AR05 continues that lock order afterward.
+	var ownerID, status, policyVersion string
+	var protectionCalibration pgtype.Text
+	var protectionWindow, protectionActive, protectionTools, protectionTokens pgtype.Int8
+	err := tx.QueryRow(ctx, `SELECT owner_id,status,budget_policy_version,
+budget_protection_calibration_version,budget_protection_window_seconds,budget_protection_max_active_seconds,
+budget_protection_max_tool_calls,budget_protection_max_model_tokens
+FROM schedules WHERE id=$1`, scheduleID).Scan(&ownerID, &status, &policyVersion, &protectionCalibration,
+		&protectionWindow, &protectionActive, &protectionTools, &protectionTokens)
+	if err != nil {
+		return fmt.Errorf("read schedule budget protection: %w", err)
+	}
+	if policyVersion != string(schedule.BudgetPolicyAutoRenew) || !protectionCalibration.Valid || !protectionWindow.Valid ||
+		!protectionActive.Valid || !protectionTools.Valid || !protectionTokens.Valid {
+		return errScheduleBudgetProtectionUnavailable
+	}
+	protection := schedule.BudgetProtection{CalibrationVersion: protectionCalibration.String,
+		WindowSeconds: protectionWindow.Int64, MaxActiveSeconds: protectionActive.Int64,
+		MaxToolCalls: protectionTools.Int64, MaxModelTokens: protectionTokens.Int64}
+	if err := protection.Validate(task.Budget{ActiveSeconds: 1, ToolCalls: 1, ModelTokens: 1}); err != nil {
+		return fmt.Errorf("%w: stored schedule protection is invalid", errScheduleBudgetProtectionUnavailable)
+	}
+	if taskID == "" && status != string(schedule.StatusEnabled) {
+		return fmt.Errorf("%w: schedule is not enabled for a new occurrence", errScheduleBudgetProtectionUnavailable)
+	}
+	if taskID != "" && status != string(schedule.StatusEnabled) && status != string(schedule.StatusDisabled) &&
+		status != string(schedule.StatusCompleted) {
+		return fmt.Errorf("%w: scheduled Task cannot continue under this schedule state", errScheduleBudgetProtectionUnavailable)
+	}
+
+	windowStart := now.UTC().Add(-time.Duration(protection.WindowSeconds) * time.Second)
+	lockedTasks := make(map[string]task.Status)
+	lockedSnapshots := make(map[string]scheduleBudgetRunSnapshot)
+	rows, err := tx.Query(ctx, `SELECT r.schedule_version,scope.schedule_version,t.id,t.status,r.budget_policy_version,r.budget_protection_calibration_version,
+r.budget_protection_window_seconds,r.budget_protection_max_active_seconds,r.budget_protection_max_tool_calls,r.budget_protection_max_model_tokens
+FROM task_budget_scopes scope
+JOIN tasks t ON t.id=scope.task_id AND t.owner_id=scope.owner_id
+JOIN schedule_runs r ON r.id=scope.schedule_run_id AND r.schedule_id=scope.schedule_id AND r.owner_id=scope.owner_id
+WHERE scope.schedule_id=$1
+ORDER BY t.id FOR UPDATE OF t`, scheduleID)
+	if err != nil {
+		return fmt.Errorf("lock Tasks in schedule budget scope: %w", err)
+	}
+	for rows.Next() {
+		var id, taskStatus, runPolicy string
+		var runVersion, scopeVersion int64
+		var calibration pgtype.Text
+		var window, active, tools, tokens pgtype.Int8
+		if err := rows.Scan(&runVersion, &scopeVersion, &id, &taskStatus, &runPolicy, &calibration, &window, &active, &tools, &tokens); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan schedule budget scope lock: %w", err)
+		}
+		if runVersion != scopeVersion {
+			rows.Close()
+			return fmt.Errorf("%w: scheduled Task version snapshot is inconsistent", errScheduleBudgetProtectionUnavailable)
+		}
+		lockedTasks[id] = task.Status(taskStatus)
+		if runPolicy == string(schedule.BudgetPolicyAutoRenew) && calibration.Valid && window.Valid && active.Valid && tools.Valid && tokens.Valid {
+			lockedSnapshots[id] = scheduleBudgetRunSnapshot{policyVersion: schedule.BudgetPolicyVersion(runPolicy),
+				protection: &schedule.BudgetProtection{CalibrationVersion: calibration.String, WindowSeconds: window.Int64,
+					MaxActiveSeconds: active.Int64, MaxToolCalls: tools.Int64, MaxModelTokens: tokens.Int64}}
+		} else {
+			lockedSnapshots[id] = scheduleBudgetRunSnapshot{policyVersion: schedule.BudgetPolicyVersion(runPolicy)}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate schedule budget scope locks: %w", err)
+	}
+	rows.Close()
+	if taskID != "" {
+		targetStatus, exists := lockedTasks[taskID]
+		if !exists {
+			return domain.NewError(domain.CodeNotFound, "scheduled Task budget scope not found")
+		}
+		if targetStatus != task.StatusRunning && targetStatus != task.StatusWaitingUser && targetStatus != task.StatusPaused {
+			return fmt.Errorf("%w: scheduled Task is no longer active", errScheduleBudgetProtectionUnavailable)
+		}
+		if !sameScheduleBudgetProtection(lockedSnapshots[taskID], protection) {
+			return fmt.Errorf("%w: scheduled Task policy snapshot changed", errScheduleBudgetProtectionUnavailable)
+		}
+	}
+
+	// Aggregate source ledgers by the immutable schedule scope. Unknown calls
+	// block until reconciled; prepared/dispatched calls and the unspent part of
+	// every active Task allocation remain reserved. Projection deltas are treated
+	// as in-window when they changed in the window because historical projections
+	// have no reliable per-event timestamp.
+	rows, err = tx.Query(ctx, `SELECT t.id,t.status,t.budget_active_seconds,t.budget_tool_calls,t.budget_model_tokens,
+t.usage_active_seconds,t.usage_tool_calls,t.usage_model_tokens,t.updated_at,
+COALESCE(model.settled_all,0)::bigint,COALESCE(model.settled_window,0)::bigint,
+COALESCE(model.pending,0)::bigint,COALESCE(model.has_unknown,false),
+COALESCE(tool.settled_all,0)::bigint,COALESCE(tool.settled_window,0)::bigint,
+COALESCE(tool.pending,0)::bigint,COALESCE(tool.has_unknown,false),
+COALESCE(active.interval_count,0)::bigint,COALESCE(active.lifetime_seconds,0)::bigint,COALESCE(active.window_seconds,0)::bigint
+FROM task_budget_scopes scope
+JOIN tasks t ON t.id=scope.task_id AND t.owner_id=scope.owner_id
+LEFT JOIN LATERAL (
+  SELECT COALESCE(SUM(input_tokens+output_tokens) FILTER (WHERE state='settled'),0) AS settled_all,
+         COALESCE(SUM(input_tokens+output_tokens) FILTER (WHERE state='settled' AND settled_at >= $3),0) AS settled_window,
+         COALESCE(SUM(reserved_tokens) FILTER (WHERE state IN ('prepared','dispatched')),0) AS pending,
+         COALESCE(bool_or(state='unknown'),false) AS has_unknown
+  FROM model_call_ledger WHERE task_id=t.id
+) model ON true
+LEFT JOIN LATERAL (
+  SELECT count(*) FILTER (WHERE state='settled') AS settled_all,
+         count(*) FILTER (WHERE state='settled' AND settled_at >= $3) AS settled_window,
+         count(*) FILTER (WHERE state IN ('reserved','dispatched')) AS pending,
+         COALESCE(bool_or(state='unknown'),false) AS has_unknown
+  FROM task_agent_tool_call_usage WHERE task_id=t.id
+) tool ON true
+LEFT JOIN LATERAL (
+  SELECT count(*) AS interval_count,
+         COALESCE(CEIL(SUM(GREATEST(0,EXTRACT(EPOCH FROM (LEAST(COALESCE(ended_at,$2),$2)-started_at))))),0)::bigint AS lifetime_seconds,
+         COALESCE(CEIL(SUM(GREATEST(0,EXTRACT(EPOCH FROM (LEAST(COALESCE(ended_at,$2),$2)-GREATEST(started_at,$3)))))
+           FILTER (WHERE started_at < $2 AND COALESCE(ended_at,$2) > $3)),0)::bigint AS window_seconds
+  FROM task_active_time_intervals WHERE task_id=t.id AND started_at < $2
+) active ON true
+WHERE scope.schedule_id=$1 ORDER BY t.id`, scheduleID, now.UTC(), windowStart)
+	if err != nil {
+		return fmt.Errorf("aggregate schedule budget ledgers: %w", err)
+	}
+	var activeWindow, toolWindow, tokenWindow, activePending, toolPending, tokenPending int64
+	targetFound := taskID == ""
+	for rows.Next() {
+		var id, taskStatus string
+		var allocatedActive, allocatedTools, allocatedTokens int64
+		var usedActive, usedTools int64
+		var usedTokens pgtype.Int8
+		var updatedAt time.Time
+		var modelSettledAll, modelSettledWindow, modelPending int64
+		var modelUnknown bool
+		var toolSettledAll, toolSettledWindow, toolInFlight int64
+		var toolUnknown bool
+		var intervalCount, intervalLifetime, intervalWindow int64
+		if err := rows.Scan(&id, &taskStatus, &allocatedActive, &allocatedTools, &allocatedTokens,
+			&usedActive, &usedTools, &usedTokens, &updatedAt, &modelSettledAll, &modelSettledWindow,
+			&modelPending, &modelUnknown, &toolSettledAll, &toolSettledWindow, &toolInFlight, &toolUnknown,
+			&intervalCount, &intervalLifetime, &intervalWindow); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan schedule budget ledger aggregate: %w", err)
+		}
+		if modelUnknown || toolUnknown {
+			rows.Close()
+			return errScheduleBudgetUsageUnknown
+		}
+		// The legacy Task projection is nullable while reconciliation is pending.
+		// A missing value is not equivalent to zero: it may represent model usage
+		// that has not been materialized in model_call_ledger yet, so protected
+		// schedules must fail closed until the projection is reconciled.
+		if !usedTokens.Valid {
+			rows.Close()
+			return errScheduleBudgetUsageUnknown
+		}
+		if id == taskID {
+			targetFound = true
+		}
+		projectedTokens := usedTokens.Int64
+		lifetimeTokens := maxInt64(modelSettledAll, projectedTokens)
+		windowTokens := modelSettledWindow
+		if projectedTokens > modelSettledAll && updatedAt.After(windowStart) {
+			windowTokens = addSaturating(windowTokens, projectedTokens-modelSettledAll)
+		}
+		lifetimeTools := maxInt64(toolSettledAll, usedTools)
+		windowTools := toolSettledWindow
+		if usedTools > toolSettledAll && updatedAt.After(windowStart) {
+			windowTools = addSaturating(windowTools, usedTools-toolSettledAll)
+		}
+		lifetimeActive := maxInt64(usedActive, intervalLifetime)
+		windowActive := intervalWindow
+		if usedActive > intervalLifetime && updatedAt.After(windowStart) {
+			windowActive = addSaturating(windowActive, usedActive-intervalLifetime)
+		} else if intervalCount == 0 && usedActive > 0 && updatedAt.After(windowStart) {
+			windowActive = usedActive
+		}
+		activeWindow = addSaturating(activeWindow, windowActive)
+		toolWindow = addSaturating(toolWindow, addSaturating(windowTools, toolInFlight))
+		tokenWindow = addSaturating(tokenWindow, addSaturating(windowTokens, modelPending))
+		if isScheduleBudgetTaskActive(taskStatus) {
+			budgetActive, budgetTools, budgetTokens := allocatedActive, allocatedTools, allocatedTokens
+			if id == taskID {
+				budgetActive, budgetTools, budgetTokens = proposedBudget.ActiveSeconds, proposedBudget.ToolCalls, proposedBudget.ModelTokens
+			}
+			activePending = addSaturating(activePending, remainingBudget(budgetActive, lifetimeActive, 0))
+			toolPending = addSaturating(toolPending, remainingBudget(budgetTools, lifetimeTools, toolInFlight))
+			tokenPending = addSaturating(tokenPending, remainingBudget(budgetTokens, lifetimeTokens, modelPending))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate schedule budget ledger aggregate: %w", err)
+	}
+	rows.Close()
+	if !targetFound {
+		return domain.NewError(domain.CodeNotFound, "scheduled Task budget scope not found")
+	}
+	if taskID == "" {
+		activePending = addSaturating(activePending, proposedBudget.ActiveSeconds)
+		toolPending = addSaturating(toolPending, proposedBudget.ToolCalls)
+		tokenPending = addSaturating(tokenPending, proposedBudget.ModelTokens)
+	}
+	if addSaturating(activeWindow, activePending) > protection.MaxActiveSeconds ||
+		addSaturating(toolWindow, toolPending) > protection.MaxToolCalls ||
+		addSaturating(tokenWindow, tokenPending) > protection.MaxModelTokens {
+		return errScheduleBudgetProtectionExceeded
+	}
+	return nil
+}
+
+func sameScheduleBudgetProtection(snapshot scheduleBudgetRunSnapshot, current schedule.BudgetProtection) bool {
+	if snapshot.policyVersion != schedule.BudgetPolicyAutoRenew || snapshot.protection == nil {
+		return false
+	}
+	return snapshot.protection.CalibrationVersion == current.CalibrationVersion && snapshot.protection.WindowSeconds == current.WindowSeconds &&
+		snapshot.protection.MaxActiveSeconds == current.MaxActiveSeconds && snapshot.protection.MaxToolCalls == current.MaxToolCalls &&
+		snapshot.protection.MaxModelTokens == current.MaxModelTokens
+}
+
+func remainingBudget(allocation, actual, inFlight int64) int64 {
+	remaining := allocation - actual - inFlight
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+func addSaturating(left, right int64) int64 {
+	if right > 0 && left > math.MaxInt64-right {
+		return math.MaxInt64
+	}
+	if right < 0 && left < math.MinInt64-right {
+		return math.MinInt64
+	}
+	return left + right
+}
+
+func maxInt64(left, right int64) int64 {
+	if left > right {
+		return left
+	}
+	return right
+}
+
+func isScheduleBudgetTaskActive(status string) bool {
+	switch task.Status(status) {
+	case task.StatusQueued, task.StatusRunning, task.StatusWaitingUser, task.StatusPausing, task.StatusPaused, task.StatusCancelling:
+		return true
+	default:
+		return false
+	}
 }
 
 func notificationEventStrings(values []schedule.NotificationEvent) []string {

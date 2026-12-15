@@ -22,6 +22,28 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// Each integration test receives its own clone of this pristine migrated
+// database, so Goose runs once per test process without sharing test state.
+var (
+	temporaryStoreTemplateOnce      sync.Once
+	temporaryStoreTemplateAdminPool *pgxpool.Pool
+	temporaryStoreTemplateName      string
+	temporaryStoreTemplateCreated   bool
+	temporaryStoreTemplateErr       error
+)
+
+// TestMain drops the shared template after every per-test database is cleaned up.
+func TestMain(m *testing.M) {
+	exitCode := m.Run()
+	if err := cleanupTemporaryStoreTemplate(); err != nil {
+		fmt.Fprintf(os.Stderr, "clean up temporary PostgreSQL test template: %v\n", err)
+		if exitCode == 0 {
+			exitCode = 1
+		}
+	}
+	os.Exit(exitCode)
+}
+
 func TestAtomicPostgresOperations(t *testing.T) {
 	store, pool := newTemporaryStore(t)
 	ctx := context.Background()
@@ -801,44 +823,54 @@ func newTemporaryStore(t *testing.T) (*Store, *pgxpool.Pool) {
 	if err != nil {
 		t.Fatalf("parse CH_TEST_DATABASE_URL: %v", err)
 	}
-	adminPool, err := pgxpool.NewWithConfig(ctx, baseConfig.Copy())
+	adminPool, templateName, err := getTemporaryStoreTemplate(dsn)
 	if err != nil {
-		t.Fatalf("connect to test PostgreSQL server: %v", err)
+		t.Fatalf("prepare migrated test database template: %v", err)
 	}
 	var random [8]byte
 	if _, err := rand.Read(random[:]); err != nil {
-		adminPool.Close()
 		t.Fatal(err)
 	}
 	databaseName := "morde_test_" + hex.EncodeToString(random[:])
-	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`CREATE DATABASE "%s"`, databaseName)); err != nil {
-		adminPool.Close()
-		t.Fatalf("create temporary test database: %v", err)
+	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`CREATE DATABASE "%s" TEMPLATE "%s"`, databaseName, templateName)); err != nil {
+		if cleanupErr := dropTemporaryStoreDatabase(ctx, adminPool, databaseName); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+		t.Fatalf("clone temporary test database from migrated template: %v", err)
 	}
 
 	testConfig := baseConfig.Copy()
 	testConfig.ConnConfig.Database = databaseName
 	testPool, err := pgxpool.NewWithConfig(ctx, testConfig)
 	if err != nil {
-		_, _ = adminPool.Exec(ctx, fmt.Sprintf(`DROP DATABASE "%s" WITH (FORCE)`, databaseName))
-		adminPool.Close()
+		if cleanupErr := dropTemporaryStoreDatabase(ctx, adminPool, databaseName); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
 		t.Fatalf("connect to temporary test database: %v", err)
 	}
-	if err := Migrate(ctx, testPool); err != nil {
+	identityUpdate, err := testPool.Exec(ctx, `UPDATE service_identity SET instance_id=gen_random_uuid() WHERE singleton=true`)
+	if err != nil {
 		testPool.Close()
-		_, _ = adminPool.Exec(context.Background(), fmt.Sprintf(`DROP DATABASE "%s" WITH (FORCE)`, databaseName))
-		adminPool.Close()
-		t.Fatalf("migrate temporary test database: %v", err)
+		if cleanupErr := dropTemporaryStoreDatabase(ctx, adminPool, databaseName); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+		t.Fatalf("assign temporary test database service identity: %v", err)
+	}
+	if identityUpdate.RowsAffected() != 1 {
+		testPool.Close()
+		if cleanupErr := dropTemporaryStoreDatabase(ctx, adminPool, databaseName); cleanupErr != nil {
+			t.Fatalf("assign temporary test database service identity: updated %d rows; cleanup failed: %v", identityUpdate.RowsAffected(), cleanupErr)
+		}
+		t.Fatalf("assign temporary test database service identity: updated %d rows, want exactly one", identityUpdate.RowsAffected())
 	}
 
 	t.Cleanup(func() {
 		testPool.Close()
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cleanupCancel()
-		if _, err := adminPool.Exec(cleanupCtx, fmt.Sprintf(`DROP DATABASE "%s" WITH (FORCE)`, databaseName)); err != nil {
+		if err := dropTemporaryStoreDatabase(cleanupCtx, adminPool, databaseName); err != nil {
 			t.Errorf("drop temporary test database: %v", err)
 		}
-		adminPool.Close()
 	})
 	store := New(testPool)
 	sealer, err := app.NewSealer(make([]byte, 32))
@@ -852,6 +884,79 @@ func newTemporaryStore(t *testing.T) (*Store, *pgxpool.Pool) {
 		t.Fatalf("verify operation result test sealer: %v", err)
 	}
 	return store, testPool
+}
+
+func getTemporaryStoreTemplate(dsn string) (*pgxpool.Pool, string, error) {
+	temporaryStoreTemplateOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		baseConfig, err := pgxpool.ParseConfig(dsn)
+		if err != nil {
+			temporaryStoreTemplateErr = fmt.Errorf("parse CH_TEST_DATABASE_URL: %w", err)
+			return
+		}
+		adminPool, err := pgxpool.NewWithConfig(ctx, baseConfig.Copy())
+		if err != nil {
+			temporaryStoreTemplateErr = fmt.Errorf("connect to test PostgreSQL server: %w", err)
+			return
+		}
+		var random [8]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			adminPool.Close()
+			temporaryStoreTemplateErr = fmt.Errorf("generate temporary test database template name: %w", err)
+			return
+		}
+		templateName := "morde_test_template_" + hex.EncodeToString(random[:])
+		temporaryStoreTemplateAdminPool = adminPool
+		temporaryStoreTemplateName = templateName
+		if _, err := adminPool.Exec(ctx, fmt.Sprintf(`CREATE DATABASE "%s"`, templateName)); err != nil {
+			temporaryStoreTemplateErr = fmt.Errorf("create temporary test database template: %w", err)
+			return
+		}
+		temporaryStoreTemplateCreated = true
+		templateConfig := baseConfig.Copy()
+		templateConfig.ConnConfig.Database = templateName
+		templatePool, err := pgxpool.NewWithConfig(ctx, templateConfig)
+		if err != nil {
+			temporaryStoreTemplateErr = fmt.Errorf("connect to temporary test database template: %w", err)
+			return
+		}
+		if err := Migrate(ctx, templatePool); err != nil {
+			temporaryStoreTemplateErr = fmt.Errorf("migrate temporary test database template: %w", err)
+			templatePool.Close()
+			return
+		}
+		templatePool.Close()
+	})
+	return temporaryStoreTemplateAdminPool, temporaryStoreTemplateName, temporaryStoreTemplateErr
+}
+
+func cleanupTemporaryStoreTemplate() error {
+	if temporaryStoreTemplateAdminPool == nil {
+		return nil
+	}
+	defer temporaryStoreTemplateAdminPool.Close()
+	if !temporaryStoreTemplateCreated || temporaryStoreTemplateName == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := dropTemporaryStoreDatabase(ctx, temporaryStoreTemplateAdminPool, temporaryStoreTemplateName); err != nil {
+		return err
+	}
+	temporaryStoreTemplateName = ""
+	temporaryStoreTemplateCreated = false
+	return nil
+}
+
+func dropTemporaryStoreDatabase(ctx context.Context, adminPool *pgxpool.Pool, databaseName string) error {
+	if adminPool == nil || databaseName == "" {
+		return nil
+	}
+	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`DROP DATABASE IF EXISTS "%s" WITH (FORCE)`, databaseName)); err != nil {
+		return fmt.Errorf("drop database %q: %w", databaseName, err)
+	}
+	return nil
 }
 
 func createTestUser(t *testing.T, store *Store, quotaHosts, quotaCPU, quotaMemory int) identity.User {

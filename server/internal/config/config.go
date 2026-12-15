@@ -22,6 +22,7 @@ import (
 )
 
 const maxCloudDSHConcurrentPerOwner = 16
+const maxInteractiveModelCallReserve = 99
 
 var workspaceSyncImagePattern = regexp.MustCompile(`^(?:[A-Za-z0-9][A-Za-z0-9._:/-]*@)?sha256:[a-f0-9]{64}$`)
 var workspaceSyncRelayTokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{32,128}$`)
@@ -186,8 +187,13 @@ type Models struct {
 	ProxyURL                     string             `yaml:"proxy_url"`
 	ProjectRates                 []ProjectModelRate `yaml:"project_rates"`
 	GPT6LunaMaxReasoning         bool               `yaml:"gpt6_luna_max_reasoning"`
+	InteractiveModelCallReserve  int                `yaml:"interactive_model_call_reserve"`
 	OutputBudgetAdmissionEnabled bool               `yaml:"output_budget_admission_enabled"`
 	OutputBudgetShadow           OutputBudgetShadow `yaml:"output_budget_shadow"`
+}
+
+func (c *Models) setDefaults() {
+	c.InteractiveModelCallReserve = 1
 }
 
 // OutputBudgetShadow carries a reviewed per-route output-budget strategy.
@@ -301,6 +307,7 @@ func parseConfig(data string) (Config, error) {
 	var cfg Config
 	cfg.CloudDSH.setDefaults()
 	cfg.MCP.setDefaults()
+	cfg.Models.setDefaults()
 	cfg.WorkspaceSyncNode.setDefaults()
 	if err := decoder.Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("parse config: %w", err)
@@ -514,6 +521,9 @@ func (c Config) validate() error {
 	}
 	if len(c.Models.AllowedHosts) == 0 {
 		return fmt.Errorf("config.models.allowed_hosts must not be empty")
+	}
+	if c.Models.InteractiveModelCallReserve < 0 || c.Models.InteractiveModelCallReserve > maxInteractiveModelCallReserve {
+		return fmt.Errorf("config.models.interactive_model_call_reserve must be between 0 and %d", maxInteractiveModelCallReserve)
 	}
 	seenModelHosts := make(map[string]struct{}, len(c.Models.AllowedHosts))
 	for _, value := range c.Models.AllowedHosts {

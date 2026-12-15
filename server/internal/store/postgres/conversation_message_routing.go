@@ -69,11 +69,11 @@ func (s *Store) acceptConversationMessageInTx(ctx context.Context, tx pgx.Tx, re
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO conversation_message_routes
 (service_instance_id,owner_id,actor_id,conversation_id,message_id,client_message_id,
- previous_client_message_id,reference_task_id,request_hash,request_metadata,authorization_snapshot)
-SELECT instance_id,$1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),$8,$9::jsonb,$10::jsonb
+ previous_client_message_id,reference_task_id,request_hash,request_metadata,authorization_snapshot,execution_version,main_agent_tools_enabled)
+SELECT instance_id,$1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),$8,$9::jsonb,$10::jsonb,$11,true
 FROM service_identity WHERE singleton=true`, message.OwnerID, message.ActorID, message.ConversationID,
 		message.ID, receipt.ClientID, receipt.Input.PreviousClientMessageID, receipt.Input.ReferenceTaskID,
-		receipt.RequestHash, metadata, authorization)
+		receipt.RequestHash, metadata, authorization, app.ConversationRouteExecutionVersionMainAgent)
 	if err != nil {
 		return fmt.Errorf("insert conversation routing receipt: %w", err)
 	}
@@ -168,7 +168,12 @@ func lockConversationReceiptScopeInTx(ctx context.Context, tx pgx.Tx, receipt ap
 		return err
 	}
 	if receipt.Input.ProjectID != "" {
-		if _, _, err := lockProjectForActorInTx(ctx, tx, message.ActorID, receipt.Input.ProjectID, project.RoleMember, true); err != nil {
+		// Receipt acceptance only reads project membership. Shared row locks keep
+		// the authorization decision stable against revocation while allowing
+		// different members and conversations in the same project to submit in
+		// parallel. The conversation row below remains the per-conversation
+		// serialization point for message ordering.
+		if _, _, err := lockProjectForActorInTx(ctx, tx, message.ActorID, receipt.Input.ProjectID, project.RoleMember, false); err != nil {
 			return err
 		}
 		value, err := loadProjectConversationForActorInTx(ctx, tx, message.ActorID, receipt.Input.ProjectID, message.ConversationID, true)

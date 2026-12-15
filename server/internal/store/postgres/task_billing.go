@@ -30,9 +30,12 @@ func (s *Store) taskBilling(ctx context.Context, tx pgx.Tx, taskID, initiatorID,
 	grouped := make(map[taskCostKey]*taskCostAccumulator)
 	rows, err := tx.Query(ctx, `SELECT l.personal_model,l.state,p.status,p.currency,p.rate_version,p.reserved_micros,p.actual_micros
 FROM model_call_ledger l
-LEFT JOIN project_budget_ledger p ON p.project_id=$3 AND p.source='task' AND p.call_id=l.call_id
+JOIN tasks task ON task.id=l.task_id AND task.initiator_id=l.owner_id
+LEFT JOIN task_budget_scopes scope ON scope.task_id=task.id AND scope.owner_id=task.owner_id
+LEFT JOIN project_budget_ledger p ON p.project_id=$3 AND p.source=l.source AND p.call_id=l.call_id
   AND p.task_id=l.task_id AND p.actor_id=l.owner_id
-WHERE l.owner_id=$2 AND l.source='task' AND l.task_id=$1
+WHERE l.owner_id=$2 AND l.source IN ('task','review','terminal_delivery') AND l.task_id=$1
+  AND (COALESCE(scope.contract_version,0)=1 OR l.source='task')
 ORDER BY l.call_id`, taskID, initiatorID, projectID)
 	if err != nil {
 		return app.TaskBilling{}, fmt.Errorf("read Task model billing: %w", err)
@@ -55,7 +58,11 @@ ORDER BY l.call_id`, taskID, initiatorID, projectID)
 			if ledgerState.Valid {
 				return app.TaskBilling{}, domain.NewError(domain.CodeInternal, "BYOK Task call has a project cost ledger")
 			}
-			state = "byok"
+			if modelState == "unknown" {
+				state = "unknown"
+			} else {
+				state = "byok"
+			}
 		} else if ledgerState.Valid {
 			if !currency.Valid || !rateVersion.Valid || rateVersion.Int64 < 1 || !reservedMicros.Valid || reservedMicros.Int64 < 1 {
 				return app.TaskBilling{}, domain.NewError(domain.CodeInternal, "Task project cost snapshot is incomplete")

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
@@ -154,6 +155,24 @@ func TestTaskTerminalDeliveryWorkerUnknownPublishesOneSystemFallback(t *testing.
 	}
 	if gateway.lastFence.ModelCallID != claim.ModelCallID || gateway.lastFence.LeaseOwner != claim.LeaseOwner {
 		t.Fatalf("Gateway dispatch fence changed claim identity: %+v", gateway.lastFence)
+	}
+}
+
+func TestTaskTerminalDeliveryMetricsCountDurablePublicationOutcome(t *testing.T) {
+	store, _ := taskTerminalDeliveryTestStore(t, app.TaskTerminalDeliveryStateClaimed)
+	registry := prometheus.NewRegistry()
+	gateway := &taskTerminalDeliveryGatewayStub{modelID: "p1234567", completeStatus: app.TaskTerminalDeliveryModelNotDispatched,
+		completeErr: errors.New("synthetic capacity refusal")}
+	worker := newTaskTerminalDeliveryTestWorker(t, store, gateway, registry)
+	worked, err := worker.RunOnce(context.Background())
+	if err != nil || !worked || store.published != 1 {
+		t.Fatalf("terminal response publication: worked=%t published=%d err=%v", worked, store.published, err)
+	}
+	if got := gatheredWorkerCounter(t, worker.metrics.outcomes.WithLabelValues("published")); got != 1 {
+		t.Fatalf("published terminal delivery outcome = %v, want 1", got)
+	}
+	if got := gatheredWorkerCounter(t, worker.metrics.outcomes.WithLabelValues("already_published")); got != 0 {
+		t.Fatalf("already-published terminal delivery outcome = %v, want 0", got)
 	}
 }
 
@@ -430,15 +449,19 @@ func taskTerminalDeliveryTestStore(t *testing.T, state string) (*taskTerminalDel
 }
 
 func newTaskTerminalDeliveryTestWorker(t *testing.T, store *taskTerminalDeliveryStoreStub,
-	gateway *taskTerminalDeliveryGatewayStub) *TaskTerminalDeliveryWorker {
+	gateway *taskTerminalDeliveryGatewayStub, registerers ...prometheus.Registerer) *TaskTerminalDeliveryWorker {
 	t.Helper()
 	sealer, err := app.NewSealer(bytes.Repeat([]byte{0x32}, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	worker, err := NewTaskTerminalDeliveryWorker(TaskTerminalDeliveryWorkerOptions{Store: store, Models: gateway,
+	options := TaskTerminalDeliveryWorkerOptions{Store: store, Models: gateway,
 		ReplySealer: sealer, WorkerID: "terminal-worker", LeaseDuration: time.Minute,
-		PollInterval: time.Millisecond, Logger: zap.NewNop()})
+		PollInterval: time.Millisecond, Logger: zap.NewNop()}
+	if len(registerers) > 0 {
+		options.Metrics = registerers[0]
+	}
+	worker, err := NewTaskTerminalDeliveryWorker(options)
 	if err != nil {
 		t.Fatal(err)
 	}

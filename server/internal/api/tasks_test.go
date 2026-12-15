@@ -735,8 +735,16 @@ func TestTaskResponseIncludesVersionedFormalOutcomeReference(t *testing.T) {
 		t.Fatalf("formal Task outcome response = %#v err=%v", view.Outcome, err)
 	}
 	encoded, err := json.Marshal(view)
-	if err != nil || !strings.Contains(string(encoded), `"outcome":{"version":1,"state":"published","task_revision":3,"kind":"final","message_id":"m1234567"}`) {
+	if err != nil || !strings.Contains(string(encoded), "\"confirmation\":{\"state\":\"pending\",\"confirmed_at\":null}") {
 		t.Fatalf("versioned formal outcome was not encoded: %s err=%v", encoded, err)
+	}
+	confirmedAt := time.Date(2026, 12, 8, 1, 2, 3, 0, time.UTC)
+	value.Outcome.ConfirmedAt = &confirmedAt
+	view, err = toTaskResponse(value)
+	if err != nil || view.Outcome == nil || view.Outcome.Confirmation == nil ||
+		view.Outcome.Confirmation.State != "confirmed" || view.Outcome.Confirmation.ConfirmedAt == nil ||
+		!view.Outcome.Confirmation.ConfirmedAt.Equal(confirmedAt) {
+		t.Fatalf("confirmed formal outcome response = %#v err=%v", view.Outcome, err)
 	}
 
 	value.Outcome.TaskRevision++
@@ -913,8 +921,10 @@ func TestTaskModelRecoveryRetryReturnsUpdatedTaskAndUsesRevisionFence(t *testing
 }
 
 func TestTaskResponseProjectsOnlyValidAgentActivityPair(t *testing.T) {
+	progressedAt := time.Date(2026, time.December, 7, 3, 4, 5, 0, time.UTC)
 	value := app.TaskDetails{Task: apiTestTask(), Agents: []app.TaskAgentExecution{{
-		ID: "session01", DisplayName: "MAIN", TaskRevision: 1, Role: "main", Status: "running", ActivityPhase: "tool", ActivityState: "waiting",
+		ID: "session01", DisplayName: "MAIN", TaskRevision: 1, Role: "main", Status: "running",
+		ActivityProgressedAt: &progressedAt, ActivityPhase: "tool", ActivityState: "waiting",
 	}}}
 	view, err := toTaskResponse(value)
 	if err != nil || len(view.Agents) != 1 || view.Agents[0].ActivityPhase == nil || *view.Agents[0].ActivityPhase != "tool" ||
@@ -926,11 +936,12 @@ func TestTaskResponseProjectsOnlyValidAgentActivityPair(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(encoded), `"activity_phase":"tool"`) || !strings.Contains(string(encoded), `"activity_state":"waiting"`) ||
-		strings.Contains(string(encoded), "activity_id") {
+		!strings.Contains(string(encoded), `"activity_progressed_at":"2026-12-07T03:04:05Z"`) || strings.Contains(string(encoded), "activity_id") {
 		t.Fatalf("agent activity JSON has unexpected fields: %s", encoded)
 	}
 
 	value.Agents[0].ActivityPhase, value.Agents[0].ActivityState = "", ""
+	value.Agents[0].ActivityProgressedAt = nil
 	view, err = toTaskResponse(value)
 	if err != nil || len(view.Agents) != 1 || view.Agents[0].ActivityPhase != nil || view.Agents[0].ActivityState != nil {
 		t.Fatalf("unknown agent activity should be omitted: %#v, err=%v", view.Agents, err)
@@ -942,6 +953,10 @@ func TestTaskResponseProjectsOnlyValidAgentActivityPair(t *testing.T) {
 		if err != nil || len(invalidView.Agents) != 1 || invalidView.Agents[0].ActivityPhase != nil || invalidView.Agents[0].ActivityState != nil {
 			t.Errorf("invalid activity pair (%q,%q) was not omitted together: agents=%#v err=%v", pair[0], pair[1], invalidView.Agents, err)
 		}
+	}
+	value.Agents[0].ActivityProgressedAt = &time.Time{}
+	if _, err := toTaskResponse(value); err == nil {
+		t.Fatal("zero activity_progressed_at was accepted")
 	}
 }
 

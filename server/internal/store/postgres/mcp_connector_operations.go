@@ -398,8 +398,12 @@ func admitMCPConnectorOperationTaskPlanStepInTx(ctx context.Context, tx pgx.Tx, 
 	if blocked != "" {
 		return false, taskPlanStepBindingConflict(blocked)
 	}
+	actor, err := taskPlanOperationActorInTx(ctx, tx, fence, operation.Key)
+	if err != nil {
+		return false, err
+	}
 	binding := taskPlanStepExecutionBinding{kind: planStepExecutionMCP, executionID: operation.ID,
-		agentSessionID: toolCall.AgentSessionID, callID: toolCall.CallKey, toolName: toolCall.ToolName,
+		agentSessionID: actor, callID: toolCall.CallKey, toolName: toolCall.ToolName,
 		connectorID: operation.ConnectorID, requestDigest: toolCall.RequestDigest,
 		authorizationVersion: toolCall.AuthorizationVersion}
 	if err := verifyTaskPlanStepExecutionSource(ctx, tx, fence, &binding); err != nil {
@@ -413,7 +417,7 @@ func admitMCPConnectorOperationTaskPlanStepInTx(ctx context.Context, tx pgx.Tx, 
 		if !ready {
 			return false, taskPlanStepBindingConflict(reason)
 		}
-		if err := persistTaskPlanStepExecutionBindingInTx(ctx, tx, fence, planStepID, binding); err != nil {
+		if err := persistTaskPlanStepExecutionBindingInTx(ctx, tx, fence, planStepID, binding, true); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -627,7 +631,7 @@ func (s *Store) MarkMCPConnectorOperationUnknown(ctx context.Context, value app.
 			return idempotencyConflict()
 		}
 		if stored.Status == task.OperationUnknown && stored.Result == resultText {
-			return nil
+			return markTaskPlanAttemptSourceUnknownInTx(ctx, tx, stored.TaskID, planStepExecutionMCP, stored.ID)
 		}
 		if stored.Status != task.OperationDispatched || !task.CanTransitionOperation(stored.Status, task.OperationUnknown) {
 			return domain.NewError(domain.CodeConflict, "MCP connector operation is not dispatched")
@@ -645,7 +649,7 @@ WHERE id=$1 AND status='dispatched'`, stored.ID, envelope.Format, envelope.Ciphe
 		if command.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "MCP connector operation changed before unknown settlement")
 		}
-		return nil
+		return markTaskPlanAttemptSourceUnknownInTx(ctx, tx, stored.TaskID, planStepExecutionMCP, stored.ID)
 	})
 }
 

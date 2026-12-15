@@ -30,6 +30,7 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
 )
 
@@ -47,6 +48,7 @@ const cloudDSHJobListToolName = "dsh_job_list"
 const cloudDSHJobGetToolName = "dsh_job_get"
 const cloudDSHJobOutputToolName = "dsh_job_output"
 const cloudDSHJobCancelToolName = "dsh_job_cancel"
+const cloudDSHJobMessageToolName = "dsh_job_message"
 const cloudDSHResultEvidenceToolName = "morde_task_result_evidence"
 
 // ErrCloudDSHCompletionPending means dsh finished, but output and Task completion
@@ -68,27 +70,24 @@ func cloudDSHModelBudgetPlanDenialError(planErr, denialWriteErr error) error {
 	if denialWriteErr != nil {
 		return denialWriteErr
 	}
-	if cloudDSHModelBudgetPlanDenialReason(planErr) == "context_window_below_stage_minimum" {
+	if reason := cloudDSHModelBudgetPlanDenialReason(planErr); reason == "context_window_below_stage_minimum" ||
+		reason == app.TaskModelBudgetStageMinimumReason || reason == app.TaskModelBudgetDecisionRequiredReason {
 		// The runtime can reduce its DSH context and prepare a fresh request. Keep
-		// the session loop alive so it can consume the typed denial frame.
+		// the session loop alive so it can consume the typed denial frame. This
+		// covers both provider context pressure and task-token reservation pressure.
 		return nil
-	}
-	var budgetErr *domain.Error
-	if errors.As(planErr, &budgetErr) && budgetErr != nil && budgetErr.Code == domain.CodeQuotaExceeded &&
-		budgetErr.Details["reason"] == app.TaskModelBudgetStageMinimumReason {
-		// This is a local reservation decision, not a provider error, retry or
-		// capacity wait. Preserve only the typed fact through confirmed stop.
-		return cloudDSHModelResultError{stage: "model_call_reservation", category: "quota_exhausted",
-			reasonCode: app.TaskModelBudgetStageMinimumReason}
 	}
 	return errors.New("dsh model budget plan was denied")
 }
 
 func cloudDSHModelBudgetPlanDenialReason(planErr error) string {
 	var modelErr *domain.Error
-	if errors.As(planErr, &modelErr) && modelErr != nil &&
-		modelErr.Details["reason"] == "context_window_below_stage_minimum" {
-		return "context_window_below_stage_minimum"
+	if errors.As(planErr, &modelErr) && modelErr != nil && modelErr.Code == domain.CodeQuotaExceeded {
+		if reason, ok := modelErr.Details["reason"].(string); ok &&
+			(reason == "context_window_below_stage_minimum" || reason == app.TaskModelBudgetStageMinimumReason ||
+				reason == app.TaskModelBudgetDecisionRequiredReason) {
+			return reason
+		}
 	}
 	return ""
 }
@@ -137,16 +136,16 @@ func cloudDSHSafeRuntimeStartupStage(cause error) string {
 	return ""
 }
 
-// errCloudDSHBackgroundOutputPending asks the task worker to reclaim the Task
+// errCloudDSHBackgroundResultPending asks the task worker to reclaim the Task
 // after its lease expires so a completed parent checkpoint can resume with a
-// server-authored prompt to read durable background-job output.
+// server-authored prompt to read a bounded durable background-job result.
 // errCloudDSHNextActionPending asks the task worker to reclaim the Task
 // after its lease expires so the same DSH session can resume with the
 // specific gap that is still unverified, instead of delivering a candidate
 // that leaves a requirement without evidence.
 var errCloudDSHNextActionPending = errors.New("dsh proposed completion with unmet harness requirements")
 
-var errCloudDSHBackgroundOutputPending = errors.New("dsh background job output has not been consumed")
+var errCloudDSHBackgroundResultPending = errors.New("dsh background job result has not been consumed")
 
 type cloudDSHModelFailureCategory interface {
 	ModelFailureCategory() string
@@ -490,6 +489,7 @@ func cloudDSHModelFailureSummary(code string) string {
 }
 
 var cloudDSHID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+var cloudDSHOperationKey = regexp.MustCompile(`^agent:[a-f0-9]{64}$`)
 
 type CloudDSHInstances interface {
 	Start(context.Context, app.AgentInstanceStart) (app.AgentInstanceLease, bool, error)
@@ -520,6 +520,7 @@ type CloudDSHModelBudgetPlanRequest struct {
 	Step              int64
 	CallID            string
 	DSHCallID         string
+	DecisionTriggerID string
 	RecoveryCallID    string
 	RecoveryDSHCallID string
 	RequestDigest     string
@@ -531,8 +532,9 @@ type CloudDSHModelBudgetPlanRequest struct {
 // CloudDSHModelBudgetPlan is an opaque, one-call plan returned to the DSH
 // runtime. It does not represent an account or Task budget reservation.
 type CloudDSHModelBudgetPlan struct {
-	PlanID    string
-	MaxTokens int
+	PlanID            string
+	MaxTokens         int
+	DecisionTriggerID string
 }
 
 // CloudDSHModelBudgetPlanner enables the P0 opt-in worker/runtime probe when
@@ -589,13 +591,14 @@ func (adapter *cloudDSHModelBudgetPlannerAdapter) PrepareModelBudget(ctx context
 			fence.RecoveryCallID, fence.RecoveryDSHCallID = request.RecoveryCallID, request.RecoveryDSHCallID
 			return fence
 		}(), DSHCallID: request.DSHCallID, ModelID: request.ModelID, Purpose: purpose, ThroughSequence: request.ThroughSeq,
-		Turn: request.Turn, Step: request.Step, BudgetCallID: request.CallID,
+		Turn: request.Turn, Step: request.Step, BudgetCallID: request.CallID, DecisionTriggerID: request.DecisionTriggerID,
 		RequestDigest: request.RequestDigest, ProviderRequest: append(json.RawMessage(nil), request.Request...),
 	})
 	if err != nil {
 		return CloudDSHModelBudgetPlan{}, err
 	}
-	return CloudDSHModelBudgetPlan{PlanID: plan.PlanID, MaxTokens: plan.MaxTokens}, nil
+	return CloudDSHModelBudgetPlan{PlanID: plan.PlanID, MaxTokens: plan.MaxTokens,
+		DecisionTriggerID: plan.DecisionTriggerID}, nil
 }
 
 func (adapter *cloudDSHModelBudgetPlannerAdapter) SupportsTaskModelBudgetAdmission(ctx context.Context, value task.Task) (bool, error) {
@@ -649,6 +652,14 @@ type CloudDSHChildSessions interface {
 	Get(context.Context, app.AgentInstanceFence, string, string) (app.AgentChildSession, error)
 	RequestCancel(context.Context, app.AgentChildSessionCancelCommand) (app.AgentChildSession, bool, error)
 	Settle(context.Context, app.AgentChildSessionSettleCommand) (app.AgentChildSession, bool, error)
+}
+
+type CloudDSHChildMessages interface {
+	SetMessageSealer(*app.Sealer) error
+	CreateMessage(context.Context, app.AgentChildSessionMessageCommand) (app.AgentChildSessionMessage, bool, error)
+	ListMessages(context.Context, app.AgentInstanceFence, string) ([]app.AgentChildSessionMessage, error)
+	ClaimMessage(context.Context, app.AgentInstanceFence, string, string, string) (app.AgentChildSessionMessage, bool, error)
+	SettleMessage(context.Context, app.AgentChildSessionMessageSettlement) (app.AgentChildSessionMessage, bool, error)
 }
 
 type CloudDSHRecoveryTools interface {
@@ -769,6 +780,7 @@ type CloudDSHExecutorOptions struct {
 	Checkpoints          CloudDSHCheckpoints
 	Models               CloudDSHModels
 	ModelBudgetPlanner   CloudDSHModelBudgetPlanner
+	TaskBudgetDecisions  *app.TaskBudgetDecisionService
 	ToolCapabilities     CloudDSHModelToolCapability
 	ProjectContexts      CloudDSHProjectContexts
 	StreamCapability     CloudDSHTextStreamingCapability
@@ -796,6 +808,14 @@ func NewCloudDSHExecutor(options CloudDSHExecutorOptions) (*CloudDSHExecutor, er
 	}
 	if options.Tools != nil && reflect.ValueOf(options.Tools).Kind() == reflect.Pointer && reflect.ValueOf(options.Tools).IsNil() {
 		return nil, errors.New("configured dsh tool broker is nil")
+	}
+	if messages, ok := options.Children.(CloudDSHChildMessages); ok {
+		if options.SummarySealer == nil {
+			return nil, errors.New("dsh child message sealing is unavailable")
+		}
+		if err := messages.SetMessageSealer(options.SummarySealer); err != nil {
+			return nil, errors.New("dsh child message sealing could not be configured")
+		}
 	}
 	if options.ToolCapabilities == nil {
 		options.ToolCapabilities, _ = options.Models.(CloudDSHModelToolCapability)
@@ -856,10 +876,37 @@ func openCloudDSHTaskSummary(value task.Task, contextValue *task.ConversationCon
 }
 
 func cloudDSHDelegateTool(available []app.AgentToolDefinition) app.AgentToolDefinition {
+	return cloudDSHDelegateToolDefinition(available, true)
+}
+
+// cloudDSHDelegateToolWithChildWait is selected only after the Worker has the
+// durable child-wait lifecycle. The Broker catalog must contain the v1 plan
+// completion capability; the Store still enforces each individual admission.
+func cloudDSHDelegateToolWithChildWait(available []app.AgentToolDefinition) app.AgentToolDefinition {
+	return cloudDSHDelegateToolDefinition(available, true, true)
+}
+
+// cloudDSHLegacyDelegateTool reconstructs the pre-consult schema so sessions
+// whose DSH checkpoints pin that definition can still be restored safely.
+func cloudDSHLegacyDelegateTool(available []app.AgentToolDefinition) app.AgentToolDefinition {
+	return cloudDSHDelegateToolDefinition(available, false)
+}
+
+func cloudDSHDelegateToolDefinition(available []app.AgentToolDefinition, includeConsultDescription bool, enableChildWait ...bool) app.AgentToolDefinition {
+	allowWait := len(enableChildWait) == 1 && enableChildWait[0]
+	if allowWait {
+		strictPlan, hasWait := false, false
+		for _, tool := range available {
+			strictPlan = strictPlan || tool.Name == cloudDSHTaskPlanStepCompleteToolName
+			hasWait = hasWait || tool.Name == app.CloudDSHTaskWaitToolName && tool.WaitCapable
+		}
+		allowWait = strictPlan && hasWait
+	}
 	toolNames := make([]string, 0, len(available))
 	for _, tool := range available {
-		if tool.Name != cloudDSHDelegateToolName && tool.Name != "ask_user" && !tool.WaitCapable &&
-			tool.Name != app.CloudDSHPlanVerificationToolName {
+		childWait := allowWait && tool.Name == app.CloudDSHTaskWaitToolName && tool.WaitCapable
+		if tool.Name != cloudDSHDelegateToolName && tool.Name != cloudDSHConsultModeMarker && tool.Name != "ask_user" && (!tool.WaitCapable || childWait) &&
+			tool.Name != app.CloudDSHPlanVerificationToolName && !cloudDSHPlanMutationTool(tool.Name) {
 			toolNames = append(toolNames, tool.Name)
 		}
 	}
@@ -876,7 +923,14 @@ func cloudDSHDelegateTool(available []app.AgentToolDefinition) app.AgentToolDefi
 		"required":             []string{"title", "objective", "tool_names"},
 		"additionalProperties": false,
 	})
-	return app.AgentToolDefinition{ModelTool: app.ModelTool{Name: cloudDSHDelegateToolName, Description: "Delegate a bounded task to a resumable child Agent with a selected subset of the current Task tools.",
+	description := "Delegate a bounded task to a resumable child Agent with a selected subset of the current Task tools. Children diagnose failing checks in scope, repair, and re-run required verification before returning, waking the parent only on completion, unrecoverable failure, or a needed decision—never for routine progress."
+	if includeConsultDescription {
+		description += " For a read-only consultation, prefix title with the exact marker [consult] followed by a space (for example, [consult] Review API design). The server checks the selected tools against a read-only allowlist and makes the consult Agent a leaf without delegation or job controls. Titles without that marker retain normal work behavior."
+	}
+	if allowWait {
+		description += " A child using morde_task_wait must be a background work delegation bound to one current plan step."
+	}
+	return app.AgentToolDefinition{ModelTool: app.ModelTool{Name: cloudDSHDelegateToolName, Description: description,
 		Parameters: parameters}}
 }
 
@@ -890,12 +944,17 @@ func cloudDSHJobTools() []app.AgentToolDefinition {
 	job, _ := json.Marshal(map[string]any{"type": "object", "properties": map[string]any{
 		"job_id": map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
 	}, "required": []string{"job_id"}, "additionalProperties": false})
+	message, _ := json.Marshal(map[string]any{"type": "object", "properties": map[string]any{
+		"job_id":  map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
+		"message": map[string]any{"type": "string", "minLength": 1, "maxLength": app.AgentChildSessionMessageMaxBytes},
+	}, "required": []string{"job_id", "message"}, "additionalProperties": false})
 	cancel := job
 	return []app.AgentToolDefinition{
 		{ModelTool: app.ModelTool{Name: cloudDSHJobListToolName, Description: "List this task's delegated background jobs and their status.", Parameters: list}},
-		{ModelTool: app.ModelTool{Name: cloudDSHJobGetToolName, Description: "Get the status of one delegated background job.", Parameters: job}},
-		{ModelTool: app.ModelTool{Name: cloudDSHJobOutputToolName, Description: "Read committed delegated Agent output after after_seq and optional after_offset. This works for foreground and background children; when a result is truncated, continue until next_cursor reaches the checkpoint and next_offset is zero.", Parameters: output}},
+		{ModelTool: app.ModelTool{Name: cloudDSHJobGetToolName, Description: "Get one delegated job's status and bounded, structured final result. A known failure may include a bounded failure_summary as the worker's reported reason; it is not a verified result. An unavailable result includes explicit gaps and is not a conclusion.", Parameters: job}},
+		{ModelTool: app.ModelTool{Name: cloudDSHJobOutputToolName, Description: "On demand, inspect committed delegated Agent process output after after_seq and optional after_offset. This paged output is for investigating a specific detail; it is not the default final result.", Parameters: output}},
 		{ModelTool: app.ModelTool{Name: cloudDSHJobCancelToolName, Description: "Cancel one delegated background job and wait for safe stop confirmation.", Parameters: cancel}},
+		{ModelTool: app.ModelTool{Name: cloudDSHJobMessageToolName, Description: "Send a focused correction to one named running background child. Delivery is reported applied only after the exact child checkpoint stores it; an unknown result is not retried automatically.", Parameters: message}},
 	}
 }
 
@@ -951,11 +1010,22 @@ func cloudDSHResultEvidenceTool() app.AgentToolDefinition {
 	}}
 }
 
+const (
+	cloudDSHTaskPlanUpdateToolName       = "morde_task_plan_update"
+	cloudDSHTaskPlanStepCompleteToolName = "morde_task_plan_step_complete"
+)
+
+func cloudDSHPlanMutationTool(name string) bool {
+	return name == cloudDSHTaskPlanUpdateToolName || name == cloudDSHTaskPlanStepCompleteToolName
+}
+
 func cloudDSHJobTool(name string) bool {
-	return name == cloudDSHJobListToolName || name == cloudDSHJobGetToolName || name == cloudDSHJobOutputToolName || name == cloudDSHJobCancelToolName
+	return name == cloudDSHJobListToolName || name == cloudDSHJobGetToolName || name == cloudDSHJobOutputToolName ||
+		name == cloudDSHJobCancelToolName || name == cloudDSHJobMessageToolName
 }
 
 type cloudDSHDelegateArguments struct {
+	Mode            string   `json:"-"`
 	Title           string   `json:"title"`
 	Objective       string   `json:"objective"`
 	ToolNames       []string `json:"tool_names"`
@@ -972,10 +1042,16 @@ func validateCloudDSHDelegateArguments(raw []byte, parentDefinitions []app.Agent
 		arguments.ToolNames == nil || len(arguments.ToolNames) > 64 {
 		return cloudDSHDelegateArguments{}, nil, errors.New("child Agent request is invalid")
 	}
+	mode, title, validTitle := cloudDSHDelegateTitleMode(arguments.Title)
+	if !validTitle {
+		return cloudDSHDelegateArguments{}, nil, errors.New("child Agent title mode is invalid")
+	}
+	arguments.Mode, arguments.Title = mode, title
 	selected := make(map[string]struct{}, len(arguments.ToolNames))
 	for _, name := range arguments.ToolNames {
-		if !cloudDSHID.MatchString(name) || name == cloudDSHDelegateToolName || cloudDSHJobTool(name) ||
-			name == cloudDSHResultEvidenceToolName || name == "ask_user" || name == app.CloudDSHPlanVerificationToolName {
+		if !cloudDSHID.MatchString(name) || name == cloudDSHDelegateToolName || name == cloudDSHConsultModeMarker || cloudDSHJobTool(name) ||
+			name == cloudDSHResultEvidenceToolName || name == "ask_user" || name == app.CloudDSHPlanVerificationToolName ||
+			cloudDSHPlanMutationTool(name) {
 			return cloudDSHDelegateArguments{}, nil, errors.New("child Agent tool selection is invalid")
 		}
 		if _, exists := selected[name]; exists {
@@ -993,8 +1069,60 @@ func validateCloudDSHDelegateArguments(raw []byte, parentDefinitions []app.Agent
 	if len(selected) != 0 {
 		return cloudDSHDelegateArguments{}, nil, errors.New("child Agent requested a tool outside the parent authorization")
 	}
+	if arguments.Mode == "consult" {
+		for _, definition := range definitions {
+			if !cloudDSHConsultToolAllowed(definition) {
+				return cloudDSHDelegateArguments{}, nil, errors.New("consult child Agent requested a tool outside the read-only allowlist")
+			}
+		}
+	}
+	for _, definition := range definitions {
+		if definition.WaitCapable && definition.Name != app.CloudDSHTaskWaitToolName {
+			return cloudDSHDelegateArguments{}, nil, errors.New("child Agent requested an unsupported wait-capable tool")
+		}
+		if definition.Name != app.CloudDSHTaskWaitToolName {
+			continue
+		}
+		strictPlan := false
+		for _, parent := range parentDefinitions {
+			strictPlan = strictPlan || parent.Name == "morde_task_plan_step_complete"
+		}
+		if !strictPlan || !definition.WaitCapable || arguments.Mode != "work" || !arguments.RunInBackground {
+			return cloudDSHDelegateArguments{}, nil, errors.New("child wait requires a background delegated plan step")
+		}
+	}
 	sort.Slice(definitions, func(i, j int) bool { return definitions[i].Name < definitions[j].Name })
 	return arguments, definitions, nil
+}
+
+func cloudDSHDelegateTitleMode(title string) (string, string, bool) {
+	title = strings.TrimSpace(title)
+	if strings.HasPrefix(title, "[consult]") {
+		if !strings.HasPrefix(title, "[consult] ") {
+			return "", "", false
+		}
+		title = strings.TrimSpace(strings.TrimPrefix(title, "[consult] "))
+		if title == "" {
+			return "", "", false
+		}
+		return "consult", title, true
+	}
+	return "work", title, title != ""
+}
+
+func cloudDSHConsultToolAllowed(definition app.AgentToolDefinition) bool {
+	if definition.WaitCapable || definition.MCPConnectorID != "" || definition.MCPRemoteToolName != "" {
+		return false
+	}
+	switch definition.Name {
+	case "morde_web_search", "morde_web_read":
+		return definition.RequiredScope == identity.ScopeTaskSubmit
+	case "morde_read_task_attachment", "morde_workspace_list", "morde_workspace_read",
+		"morde_workspace_search", "morde_workspace_read_range", "morde_impact_map", "morde_task_activity":
+		return definition.RequiredScope == identity.ScopeTaskRead
+	default:
+		return false
+	}
 }
 
 // ExecuteTask leaves completion pending unless the stop receipt and the
@@ -1025,6 +1153,10 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	remainingActiveSeconds := app.TaskAttemptActiveSeconds(value)
+	if remainingActiveSeconds == 0 {
+		return errors.New("dsh task active-time budget is exhausted")
 	}
 	ctx, attemptSpan := e.startTaskAttemptTrace(ctx, value)
 	defer func() {
@@ -1200,6 +1332,11 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 			retErr = errors.Join(retErr, errors.New("dsh process-tree stop is unconfirmed"))
 			return
 		}
+		var waitPending cloudDSHPlanStepWaitReleasePending
+		if errors.As(retErr, &waitPending) {
+			retErr = releaseCloudDSHPlanStepWaitsAfterStop(ctx, e.options.Children, waitPending)
+			return
+		}
 		if freshAgent {
 			retErr = e.reportCloudDSHFreshStartupFailure(ctx, value, retErr)
 		}
@@ -1246,7 +1383,10 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 			retErr = nil
 		}
 	}()
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(value.Budget.ActiveSeconds)*time.Second)
+	// ClaimNextTask settles an expired lease's reserved interval into Usage
+	// before a recovery attempt reaches the executor. This deadline therefore
+	// uses only the remaining budget and cannot reset on lease reclaim.
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(remainingActiveSeconds)*time.Second)
 	defer cancel()
 	runCtx, cancelCause := context.WithCancelCause(runCtx)
 	defer cancelCause(nil)
@@ -1293,7 +1433,7 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 		return nil
 	}
 	// A disconnected child is reclaimed from its durable checkpoint; the operation ledger decides whether a tool can be replayed.
-	if err != nil && !errors.Is(err, errCloudDSHConnectionInterrupted) && !errors.Is(err, errCloudDSHBackgroundOutputPending) &&
+	if err != nil && !errors.Is(err, errCloudDSHConnectionInterrupted) && !errors.Is(err, errCloudDSHBackgroundResultPending) &&
 		!errors.Is(err, errCloudDSHNextActionPending) &&
 		!errors.Is(err, ErrCloudDSHCompletionPending) && !errors.Is(err, ErrCloudDSHWaitingForUser) &&
 		!errors.Is(err, errCloudDSHModelResultUnavailable) &&
@@ -1317,6 +1457,26 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 		return nil
 	}
 	return err
+}
+
+// Call only after the Account Runtime confirmed the exact Task process stopped.
+// The Store repeats the active fence and all-waits/no-independent-work checks.
+func releaseCloudDSHPlanStepWaitsAfterStop(ctx context.Context, children any, pending cloudDSHPlanStepWaitReleasePending) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	releaser, ok := children.(interface {
+		ReleasePlanChildWaits(context.Context, app.TaskPlanStepWaitRelease) error
+	})
+	if !ok {
+		return errors.Join(errCloudDSHBackgroundResultPending, errors.New("plan step wait release is unavailable"))
+	}
+	releaseCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := releaser.ReleasePlanChildWaits(releaseCtx, pending.release); err != nil {
+		return errors.Join(errCloudDSHBackgroundResultPending, err)
+	}
+	return nil
 }
 
 func validCloudDSHStepRetryForTask(value task.Task, now time.Time) bool {
@@ -1433,6 +1593,7 @@ type cloudDSHFrame struct {
 	ToolHistory              json.RawMessage `json:"tool_history,omitempty"`
 	CallID                   string          `json:"call_id,omitempty"`
 	DSHCallID                string          `json:"dsh_call_id,omitempty"`
+	BudgetDecisionTriggerID  string          `json:"budget_decision_trigger_id,omitempty"`
 	BudgetCallID             string          `json:"budget_call_id,omitempty"`
 	Turn                     *int64          `json:"turn,omitempty"`
 	Step                     *int64          `json:"step,omitempty"`
@@ -1444,6 +1605,12 @@ type cloudDSHFrame struct {
 	RequestHash              string          `json:"request_hash,omitempty"`
 	OperationKey             string          `json:"operation_key,omitempty"`
 	OperationID              string          `json:"operation_id,omitempty"`
+	ParentSessionID          string          `json:"parent_session_id,omitempty"`
+	ChildSessionID           string          `json:"child_session_id,omitempty"`
+	MessageID                string          `json:"message_id,omitempty"`
+	ContentSHA256            string          `json:"content_sha256,omitempty"`
+	MessageSequence          *int64          `json:"message_seq,omitempty"`
+	Content                  string          `json:"content,omitempty"`
 	StepID                   string          `json:"step_id,omitempty"`
 	ToolName                 string          `json:"tool_name,omitempty"`
 	Decision                 string          `json:"decision,omitempty"`
@@ -1516,11 +1683,12 @@ func readCloudDSHFrames(ctx context.Context, source io.Reader, out chan<- cloudD
 // the required keys for a frame type. The task runtime reports a failure
 // reason on "failed" frames; older runtimes omit it.
 var cloudDSHFrameOptionalFields = map[string][]string{
-	"failed":       {"reason"},
-	"settled":      {"harness_binding_digest"},
-	"tool_call":    {"current_task_turn_message_id"},
-	"model":        {"budget_plan_id", "budget_call_id", "request_digest"},
-	"child_settle": {"summary_truncated"},
+	"failed":               {"reason"},
+	"settled":              {"harness_binding_digest"},
+	"tool_call":            {"current_task_turn_message_id"},
+	"model":                {"budget_plan_id", "budget_call_id", "request_digest"},
+	"model_budget_prepare": {"budget_decision_trigger_id"},
+	"child_settle":         {"summary_truncated"},
 }
 
 func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
@@ -1550,6 +1718,7 @@ func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
 		"tool_call":                {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "name", "arguments"},
 		"child_create":             {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "arguments"},
 		"child_settle":             {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "status", "sha256", "summary"},
+		"child_message_ack":        {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "parent_session_id", "task_revision", "call_id", "message_id", "operation_key", "content_sha256", "message_seq", "from_seq", "through_seq", "checkpoint_digest"},
 		"job_cancel_result":        {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "job_id", "status"},
 		"model_cancel":             {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id"},
 		"settled":                  {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "state", "through_seq"},
@@ -1601,6 +1770,12 @@ func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
 			return cloudDSHFrame{}, errors.New("invalid dsh current Task turn message identity")
 		}
 	}
+	if frame.Type == "model_budget_prepare" {
+		if _, exists := keys["budget_decision_trigger_id"]; exists &&
+			(!validCloudDSHJSONStringField(keys, "budget_decision_trigger_id") || !cloudDSHID.MatchString(frame.BudgetDecisionTriggerID)) {
+			return cloudDSHFrame{}, errors.New("invalid dsh budget decision trigger identity")
+		}
+	}
 	if frame.Type == "tool_gate_resolution_ack" {
 		if !domain.ValidPendingRequestID(frame.RequestID) || frame.StateVersion < 1 || frame.Through == nil || *frame.Through < 0 ||
 			len(frame.CheckpointDigest) != sha256.Size*2 || frame.CheckpointDigest != strings.ToLower(frame.CheckpointDigest) {
@@ -1608,6 +1783,23 @@ func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
 		}
 		if _, err := hex.DecodeString(frame.CheckpointDigest); err != nil {
 			return cloudDSHFrame{}, errors.New("invalid dsh gate resolution checkpoint digest")
+		}
+	}
+	if frame.Type == "child_message_ack" {
+		if !cloudDSHID.MatchString(frame.ID) || !cloudDSHID.MatchString(frame.ParentSessionID) ||
+			!cloudDSHID.MatchString(frame.CallID) || frame.ParentSessionID == frame.SessionID || frame.TaskRevision == nil || *frame.TaskRevision < 0 ||
+			!domain.ValidMessageID(frame.MessageID) || !cloudDSHOperationKey.MatchString(frame.OperationKey) ||
+			len(frame.ContentSHA256) != sha256.Size*2 || frame.ContentSHA256 != strings.ToLower(frame.ContentSHA256) ||
+			frame.MessageSequence == nil || *frame.MessageSequence < 0 || frame.From == nil || *frame.From < 0 ||
+			frame.Through == nil || *frame.Through < *frame.From || *frame.MessageSequence < *frame.From || *frame.MessageSequence > *frame.Through ||
+			len(frame.CheckpointDigest) != sha256.Size*2 || frame.CheckpointDigest != strings.ToLower(frame.CheckpointDigest) {
+			return cloudDSHFrame{}, errors.New("invalid dsh child message acknowledgment")
+		}
+		if _, err := hex.DecodeString(frame.ContentSHA256); err != nil {
+			return cloudDSHFrame{}, errors.New("invalid dsh child message content digest")
+		}
+		if _, err := hex.DecodeString(frame.CheckpointDigest); err != nil {
+			return cloudDSHFrame{}, errors.New("invalid dsh child message checkpoint digest")
 		}
 	}
 	if frame.Type == "model" {

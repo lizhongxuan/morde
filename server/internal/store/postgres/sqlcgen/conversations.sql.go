@@ -12,7 +12,7 @@ import (
 )
 
 const getConversation = `-- name: GetConversation :one
-SELECT id, owner_id, host_id, title, created_at, updated_at, model_id, source_kind, message_seq, archived_at, project_id FROM conversations WHERE id = $1 AND owner_id = $2
+SELECT id, owner_id, host_id, title, created_at, updated_at, model_id, source_kind, message_seq, archived_at, project_id, bot_scope_key FROM conversations WHERE id = $1 AND owner_id = $2
 `
 
 type GetConversationParams struct {
@@ -35,6 +35,7 @@ func (q *Queries) GetConversation(ctx context.Context, arg GetConversationParams
 		&i.MessageSeq,
 		&i.ArchivedAt,
 		&i.ProjectID,
+		&i.BotScopeKey,
 	)
 	return i, err
 }
@@ -80,7 +81,7 @@ func (q *Queries) GetMessage(ctx context.Context, arg GetMessageParams) (Convers
 }
 
 const listConversations = `-- name: ListConversations :many
-SELECT id, owner_id, host_id, title, created_at, updated_at, model_id, source_kind, message_seq, archived_at, project_id FROM conversations
+SELECT id, owner_id, host_id, title, created_at, updated_at, model_id, source_kind, message_seq, archived_at, project_id, bot_scope_key FROM conversations
 WHERE owner_id = $1 AND project_id IS NULL
   AND ($2::text[] IS NULL OR host_id = ANY($2::text[]))
   AND ($3::text = '' OR strpos(lower(title), lower($3)) > 0)
@@ -126,6 +127,7 @@ func (q *Queries) ListConversations(ctx context.Context, arg ListConversationsPa
 			&i.MessageSeq,
 			&i.ArchivedAt,
 			&i.ProjectID,
+			&i.BotScopeKey,
 		); err != nil {
 			return nil, err
 		}

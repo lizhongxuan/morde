@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ type cloudDSHStreamFixture struct {
 	route          routeActionsTestFixture
 	task           task.Task
 	delta          app.CloudDSHTextDelta
+	agentFence     app.AgentInstanceFence
 	instanceID     string
 	conversationID string
 }
@@ -170,7 +172,7 @@ SELECT $1,'task',$2,$3,$4,$1,'p1234567',updated_at,0,$5,$6,$7,$7,$8,$9,$10,1,$11
 		t.Fatal(err)
 	}
 	return cloudDSHStreamFixture{route: f, task: claimed, instanceID: f.instanceID, conversationID: f.conversation.ID,
-		delta: app.CloudDSHTextDelta{Fence: modelFence, CallID: callID, MessageID: mustID(t, domain.NewMessageID),
+		agentFence: lease.Fence, delta: app.CloudDSHTextDelta{Fence: modelFence, CallID: callID, MessageID: mustID(t, domain.NewMessageID),
 			TurnID: mustID(t, domain.NewStepID), Text: "Hello "}}
 }
 
@@ -300,8 +302,9 @@ WHERE task_id=$1`, f.task.ID, mustID(t, domain.NewMessageID)); err != nil {
 					t.Fatal("changed result was admitted to route history")
 				}
 			}
-			if err := f.route.store.WithTx(ctx, func(tx pgx.Tx) error {
-				history, err := readTaskConversationContextMessages(ctx, tx, f.task.OwnerID, f.conversationID, later.Message.Sequence-1, nil, true)
+			err = f.route.store.WithTx(ctx, func(tx pgx.Tx) error {
+				history, err := readTaskConversationContextMessages(ctx, tx, f.task.OwnerID, f.conversationID,
+					later.Message.Sequence-1, nil, true, f.route.store.operationResultSealer.Load())
 				if err != nil {
 					return err
 				}
@@ -311,7 +314,14 @@ WHERE task_id=$1`, f.task.ID, mustID(t, domain.NewMessageID)); err != nil {
 					}
 				}
 				return nil
-			}); err != nil {
+			})
+			if tamper.name == "content" {
+				// A projection whose authenticated digest no longer matches is
+				// omitted from history; it need not fail the entire snapshot read.
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -345,16 +355,53 @@ func TestCloudDSHStreamPersistsLargeReplyAsBoundedDeltas(t *testing.T) {
 	if len(want) <= app.MaxAssistantMessageBytes || len(content) != len(want) || content != want || snapshot != want {
 		t.Fatalf("durable stream content mismatch: want bytes=%d conversation=%d snapshot=%d", len(want), len(content), len(snapshot))
 	}
+	stopLeaseRenewal := keepCloudDSHStreamLeasesAlive(t, ctx, f)
+	defer stopLeaseRenewal()
 	nearLimit := strings.Repeat("z", app.MaxAssistantReplyBytes-1)
-	if _, err := f.route.store.pool.Exec(ctx, `UPDATE conversation_messages SET content=$2 WHERE id=$1`, first.MessageID, nearLimit); err != nil {
+	var currentRevision int64
+	if err := f.route.store.pool.QueryRow(ctx, `SELECT current_revision FROM tasks WHERE id=$1`, f.task.ID).Scan(&currentRevision); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.route.store.pool.Exec(ctx, `UPDATE task_assistant_message_snapshots SET content=$2 WHERE task_id=$1`, f.task.ID, nearLimit); err != nil {
+	messageIdentity := taskAssistantOutputIdentity(taskAssistantOutputKindMessage, f.task.OwnerID, f.task.ID,
+		f.conversationID, first.MessageID, "", currentRevision)
+	messageRecord, err := f.route.store.sealTaskAssistantOutput(messageIdentity, nearLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshotIdentity := taskAssistantOutputIdentity(taskAssistantOutputKindSnapshot, f.task.OwnerID, f.task.ID,
+		f.conversationID, first.MessageID, first.TurnID, currentRevision)
+	snapshotRecord, err := f.route.store.sealTaskAssistantOutput(snapshotIdentity, nearLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.route.store.WithTx(ctx, func(tx pgx.Tx) error {
+		if err := f.route.store.saveTaskAssistantOutput(ctx, tx, messageIdentity, messageRecord); err != nil {
+			return err
+		}
+		if err := f.route.store.saveTaskAssistantOutput(ctx, tx, snapshotIdentity, snapshotRecord); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE conversation_messages SET content=$2 WHERE id=$1`, first.MessageID, messageRecord.Projection); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE task_assistant_message_snapshots SET content=$2 WHERE task_id=$1`, f.task.ID, snapshotRecord.Projection)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	var eventCountBefore int
 	if err := f.route.store.pool.QueryRow(ctx, `SELECT count(*) FROM task_events WHERE task_id=$1`, f.task.ID).Scan(&eventCountBefore); err != nil {
 		t.Fatal(err)
+	}
+	stopLeaseRenewal()
+	// The near-limit payload and its two protected copies can take longer under
+	// -race than the short Agent lease. Keep both leases alive as a live Worker
+	// would; lease expiry is not the behavior this test covers.
+	if _, err := f.route.store.RenewTaskLease(ctx, f.task.ID, f.task.Lease.Owner, f.task.Lease.Version, 10*time.Minute); err != nil {
+		t.Fatalf("renew Task lease before overflow check: %v", err)
+	}
+	if _, err := f.route.store.RenewAgentInstance(ctx, f.agentFence, app.MaxAgentLease); err != nil {
+		t.Fatalf("renew Agent lease before overflow check: %v", err)
 	}
 	overflow := first
 	overflow.Text = "yy"
@@ -377,6 +424,51 @@ func TestCloudDSHStreamPersistsLargeReplyAsBoundedDeltas(t *testing.T) {
 	}
 	if eventCountAfter != eventCountBefore {
 		t.Fatalf("overflow created a task event: before=%d after=%d", eventCountBefore, eventCountAfter)
+	}
+}
+
+func keepCloudDSHStreamLeasesAlive(t *testing.T, ctx context.Context, f cloudDSHStreamFixture) func() {
+	t.Helper()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	errs := make(chan error, 1)
+	var stopOnce sync.Once
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				if _, err := f.route.store.RenewTaskLease(ctx, f.task.ID, f.task.Lease.Owner, f.task.Lease.Version, 10*time.Minute); err != nil {
+					select {
+					case errs <- err:
+					default:
+					}
+					return
+				}
+				if _, err := f.route.store.RenewAgentInstance(ctx, f.agentFence, app.MaxAgentLease); err != nil {
+					select {
+					case errs <- err:
+					default:
+					}
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		stopOnce.Do(func() {
+			close(stop)
+			<-done
+			select {
+			case err := <-errs:
+				t.Errorf("Cloud DSH stream test lease renewal failed: %v", err)
+			default:
+			}
+		})
 	}
 }
 

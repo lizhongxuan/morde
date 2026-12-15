@@ -676,7 +676,7 @@ lease_expires_at=clock_timestamp()+interval '1 minute' WHERE id=$1`, taskID); er
 			t.Fatal(err)
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
-		if err := recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
+		if err := store.recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -701,6 +701,13 @@ WHERE task_id=$1 AND message_kind='task_start_plan' AND content=$2`, taskID, pla
 	}
 	if planMessage.ID == "" || planMessage.Role != conversation.RoleAssistant || planMessage.TaskID != taskID || planMessage.Content != plan {
 		t.Fatalf("durable Task start plan projection = %+v", planMessage)
+	}
+	var protectedPlanCount int
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM task_assistant_output_records
+WHERE task_id=$1 AND owner_id=$2 AND conversation_id=$3 AND output_kind='assistant_message'
+ AND object_id=$4 AND task_revision=0 AND state='sealed_v2'`, taskID, claim.Message.OwnerID,
+		claim.Message.ConversationID, planMessage.ID).Scan(&protectedPlanCount); err != nil || protectedPlanCount != 1 {
+		t.Fatalf("protected Task start plan count=%d err=%v", protectedPlanCount, err)
 	}
 	start()
 	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_messages
@@ -816,14 +823,23 @@ context_window_tokens=32768,context_window_override_tokens=32768,context_window_
 		}
 		return message
 	}
+	useLegacyRouteHandler := func(message conversation.Message) {
+		t.Helper()
+		if _, err := store.pool.Exec(ctx, `UPDATE conversation_message_routes SET execution_version=1 WHERE message_id=$1 AND state='pending'`,
+			message.ID); err != nil {
+			t.Fatalf("prepare route-model fixture on the legacy handler: %v", err)
+		}
+	}
 	for index, priorContent := range priorContents {
 		prior := accept(priorContent, fmt.Sprintf("route-prior-%03d", index))
+		useLegacyRouteHandler(prior)
 		claimed, found, err := store.ClaimConversationRoute(ctx, "route-prior-worker", time.Minute)
 		if err != nil || !found || claimed.Message.ID != prior.ID {
 			t.Fatalf("claim prior route: message=%s found=%t err=%v", claimed.Message.ID, found, err)
 		}
 	}
 	message := accept(content, "route-client-message-01")
+	useLegacyRouteHandler(message)
 	claim, ok, err := store.ClaimConversationRoute(ctx, "route-worker-1", time.Minute)
 	if err != nil || !ok || claim.Message.ID != message.ID {
 		t.Fatalf("claim route: message=%s found=%t err=%v", claim.Message.ID, ok, err)
@@ -1318,8 +1334,14 @@ func TestConversationRouteRetryAttemptsMigrationKeepsUnknownEvidence(t *testing.
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("restore current schema before exercising the route worker: %v", err)
 	}
+	messageID := claim.Message.ID
+	recovered, found, err := store.ClaimConversationRoute(ctx, "route-unknown-migration-recovery", time.Minute)
+	if err != nil || !found || recovered.Message.ID != messageID {
+		t.Fatalf("reclaim route after execution-version migration: found=%t err=%v", found, err)
+	}
+	claim = recovered
 	if err := store.pool.QueryRow(ctx, `SELECT aggregation_started_at,aggregation_deadline,aggregation_state
-FROM conversation_message_routes WHERE message_id=$1`, claim.Message.ID).
+FROM conversation_message_routes WHERE message_id=$1`, messageID).
 		Scan(&claim.AggregationStartedAt, &claim.AggregationDeadline, &claim.AggregationState); err != nil {
 		t.Fatalf("reload the migrated route claim: %v", err)
 	}

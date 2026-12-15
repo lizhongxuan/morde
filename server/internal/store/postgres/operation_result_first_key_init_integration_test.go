@@ -353,6 +353,12 @@ func TestFirstKeyMigrationClassifiesPriorData(t *testing.T) {
 			if state != want {
 				t.Fatalf("migration classified %s as %s, want %s", name, state, want)
 			}
+			// Version 310 is the boundary under test for bootstrap classification.
+			// First-key verification runs against the current schema, whose source
+			// lock includes task_assistant_output_records from migration 313.
+			if _, err := provider.UpTo(ctx, 313); err != nil {
+				t.Fatal(err)
+			}
 			err = store.EnsureOperationResultSealerIdentity(ctx)
 			if name == "fresh" && err != nil || name != "fresh" && domain.CodeOf(err) != domain.CodeInvalidState {
 				t.Fatalf("initialization for %s: %v", name, err)

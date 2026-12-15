@@ -139,14 +139,20 @@ type taskValidationReviewModelsStub struct {
 	execution app.TaskValidationReviewModel
 	reviewer  app.TaskValidationReviewModel
 	text      string
+	mode      app.TaskValidationReviewMode
 }
 
 func (s taskValidationReviewModelsStub) ResolveTaskValidationReviewExecutionModel(context.Context, app.TaskValidationReviewClaim) (app.TaskValidationReviewModel, error) {
 	return s.execution, nil
 }
 
-func (s taskValidationReviewModelsStub) ResolveTaskValidationReviewModel(context.Context, string, app.TaskValidationReviewModel) (string, error) {
-	return s.reviewer.ConnectionID, nil
+func (s taskValidationReviewModelsStub) ResolveTaskValidationReviewModel(_ context.Context, _ string,
+	_ app.TaskValidationReviewModel, _ bool) (app.TaskValidationReviewModelSelection, error) {
+	mode := s.mode
+	if mode == "" {
+		mode = app.TaskValidationReviewCrossFamily
+	}
+	return app.TaskValidationReviewModelSelection{ConnectionID: s.reviewer.ConnectionID, Mode: mode}, nil
 }
 
 func (s taskValidationReviewModelsStub) CompleteTaskValidationReviewDSHModel(_ context.Context, fence app.TaskValidationReviewModelFence,
@@ -294,9 +300,13 @@ func (s *taskValidationGateModelsStub) ResolveTaskValidationReviewExecutionModel
 }
 
 func (s *taskValidationGateModelsStub) ResolveTaskValidationReviewModel(context.Context,
-	string, app.TaskValidationReviewModel) (string, error) {
+	string, app.TaskValidationReviewModel, bool) (app.TaskValidationReviewModelSelection, error) {
 	s.resolves++
-	return s.reviewer.ConnectionID, nil
+	mode := s.mode
+	if mode == "" {
+		mode = app.TaskValidationReviewCrossFamily
+	}
+	return app.TaskValidationReviewModelSelection{ConnectionID: s.reviewer.ConnectionID, Mode: mode}, nil
 }
 
 type taskValidationGateWorkerFixture struct {
@@ -532,7 +542,9 @@ func TestTaskValidationReviewWorkerCompletesToolFreeIndependentReview(t *testing
 	if err != nil || !found {
 		t.Fatalf("RunOnce() = %v, %v", found, err)
 	}
-	if queue.retried || queue.completion.SessionID == "" || queue.completion.ReviewerModel.Identity.Family == queue.completion.ExecutionModel.Identity.Family {
+	if queue.retried || queue.completion.SessionID == "" || queue.completion.ReviewerModel.Identity.Family == queue.completion.ExecutionModel.Identity.Family ||
+		queue.completion.ReviewMode != app.TaskValidationReviewCrossFamily ||
+		queue.completion.ExecutionModel.SessionID == queue.completion.ReviewerModel.SessionID {
 		t.Fatalf("worker did not persist an independent review: %#v", queue)
 	}
 	if queue.completion.Report.Recommendation != app.TaskValidationPass || queue.completion.ReviewerModel.ThroughSequence != 0 {
@@ -951,12 +963,18 @@ func TestTaskValidationReviewPromptIncludesReplaySection(t *testing.T) {
 		Checks: []app.TaskValidationReplayCheckEvidence{{CheckID: "verify", Kind: task.PlanVerificationCheckTest,
 			Basis: task.PlanVerificationCheckRiskSelected, CoveragePaths: []string{"server"}, Status: app.TaskValidationReplayPending}}}
 	prompt, err := taskValidationReviewPrompt(app.TaskValidationReviewInput{
-		Objective: "Fix the bug", Result: "Fixed", Replay: replay})
+		Objective: "Fix the bug", Result: "private executor self assessment", Replay: replay,
+		LockedAcceptance: &app.TaskValidationReviewAcceptance{PlanRevision: 1, Goal: "Fix the bug", Scope: "server/app",
+			AcceptanceCriteria: []string{"the empty literal is preserved"}, VerificationMethod: "run the regression test"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(prompt, `"replay":{"state":"pending","requirement_set_verified":false,"final_workspace_snapshot_verified":false,"plan_revision":1,"checks":[{"check_id":"verify","kind":"test","basis":"risk_selected","coverage_paths":["server"],"requirement_source_verified":false,"actual_coverage_verified":false,"status":"pending"}]}`) {
+	if !strings.Contains(prompt, `"locked_acceptance":{"plan_revision":1,"goal":"Fix the bug","scope":"server/app","acceptance_criteria":["the empty literal is preserved"],"verification_method":"run the regression test"}`) ||
+		!strings.Contains(prompt, `"replay":{"state":"pending","requirement_set_verified":false,"final_workspace_snapshot_verified":false,"plan_revision":1,"checks":[{"check_id":"verify","kind":"test","basis":"risk_selected","coverage_paths":["server"],"requirement_source_verified":false,"actual_coverage_verified":false,"status":"pending"}]}`) {
 		t.Fatalf("review prompt missing typed replay facts = %s", prompt)
+	}
+	if strings.Contains(prompt, "private executor self assessment") || strings.Contains(prompt, `"result"`) {
+		t.Fatalf("review prompt exposed the executor's final self-assessment: %s", prompt)
 	}
 	for _, expected := range []string{"actual_coverage_verified=true", "发现与执行的测试包/测试根清单",
 		"普通 shell 退出码或 parser 布尔字段本身不够", "若用户/项目明确要求全量测试而计划只声明定向检查"} {
@@ -970,6 +988,62 @@ func TestTaskValidationReviewPromptIncludesReplaySection(t *testing.T) {
 	}
 	if strings.Contains(prompt, `"replay"`) {
 		t.Fatalf("review prompt without replay must omit the section, got %s", prompt)
+	}
+}
+
+func TestTaskValidationReviewAllowsSameModelOnlyWithLockedCandidateAndRunEvidence(t *testing.T) {
+	input := app.TaskValidationReviewInput{LockedAcceptance: &app.TaskValidationReviewAcceptance{PlanRevision: 3},
+		Replay: &app.TaskValidationReplayEvidence{State: app.TaskValidationReplayPass, RequirementSetVerified: true,
+			FinalWorkspaceSnapshotVerified: true, PlanRevision: 3, Checks: []app.TaskValidationReplayCheckEvidence{{
+				CheckID: "g13", Status: app.TaskValidationReplayPass, ActualCoverageVerified: true,
+				RegressionRunnerEvidence: &app.TaskValidationRegressionRunnerEvidence{FinalCandidateSnapshotVerified: true},
+			}}}}
+	if !taskValidationReviewAllowsSameModel(input) {
+		t.Fatal("same-model review was denied despite locked acceptance, candidate and trusted run evidence")
+	}
+	input.LockedAcceptance = nil
+	if taskValidationReviewAllowsSameModel(input) {
+		t.Fatal("same-model review was allowed without locked acceptance")
+	}
+	input.LockedAcceptance = &app.TaskValidationReviewAcceptance{PlanRevision: 3}
+	input.Replay.Checks[0].ActualCoverageVerified = false
+	if taskValidationReviewAllowsSameModel(input) {
+		t.Fatal("same-model review was allowed without a trusted run receipt")
+	}
+	input.Replay.Checks[0].ActualCoverageVerified = true
+	input.Replay.Checks[0].RegressionRunnerEvidence.FinalCandidateSnapshotVerified = false
+	if taskValidationReviewAllowsSameModel(input) {
+		t.Fatal("same-model review was allowed without a receipt bound to the final candidate")
+	}
+}
+
+func TestTaskValidationReviewInputCarriesPlanAcceptanceButHidesExecutorResult(t *testing.T) {
+	result := "executor says the fix is complete"
+	digest := sha256.Sum256([]byte(result))
+	claim := app.TaskValidationReviewClaim{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567",
+		TaskID: "q1234567", TaskRevision: 4, ResultEventSequence: 9, ResultSHA256: digest[:], ClaimGeneration: 1, LeaseOwner: "worker"}
+	revision := int64(4)
+	plan := &task.Plan{TaskRevision: revision, Revision: 7, Goal: "Fix the value regression", Scope: "server/internal/app",
+		VerificationMethod: "run the focused regression", CostEstimateState: "unknown", Steps: []task.PlanStep{{
+			ID: "s1234567", Title: "Preserve the value", Description: "", Outputs: []string{}, CompletionCriteria: []string{"the literal brackets are preserved"},
+			Status: task.PlanStepPending,
+		}}}
+	if err := plan.Validate(); err != nil {
+		t.Fatalf("locked acceptance plan is invalid: %v", err)
+	}
+	worker := TaskValidationReviewWorker{options: TaskValidationReviewWorkerOptions{Snapshots: taskValidationReviewSnapshotStub{details: app.TaskDetails{
+		Task: task.Task{ID: claim.TaskID, OwnerID: claim.OwnerID, InitiatorID: claim.InitiatorID, ConversationID: claim.ConversationID,
+			Status: task.StatusCompleted, CurrentRevision: &revision, DesiredRevision: &revision, Objective: "Fix the value regression", Result: result},
+		Plan: plan,
+	}}}}
+	input, err := worker.reviewInput(context.Background(), claim)
+	if err != nil || input.LockedAcceptance == nil || input.LockedAcceptance.PlanRevision != plan.Revision ||
+		len(input.LockedAcceptance.AcceptanceCriteria) != 1 || input.LockedAcceptance.AcceptanceCriteria[0] != "the literal brackets are preserved" {
+		t.Fatalf("review input acceptance=%+v err=%v", input.LockedAcceptance, err)
+	}
+	prompt, err := taskValidationReviewPrompt(input)
+	if err != nil || !strings.Contains(prompt, "the literal brackets are preserved") || strings.Contains(prompt, result) || strings.Contains(prompt, `"result"`) {
+		t.Fatalf("review prompt did not bind acceptance without exposing executor result: prompt=%s err=%v", prompt, err)
 	}
 }
 

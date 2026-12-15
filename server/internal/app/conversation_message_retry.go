@@ -22,6 +22,8 @@ const (
 	ConversationMessageRetryReasonNotFailed               = "route_not_failed"
 	ConversationMessageRetryReasonTaskAttached            = "task_already_created"
 	ConversationMessageRetryReasonMessageTooLong          = "message_too_long"
+	ConversationMessageRetryReasonPartialReplyInterrupted = "partial_reply_interrupted"
+	ConversationMessageRetryReasonPrivacyResetRequired    = "privacy_context_reset_required"
 	ConversationMessageRetryReasonReconciliationRequired  = "reconciliation_required"
 	ConversationMessageRetryReasonProcessing              = "route_processing"
 	ConversationMessageRetryReasonReviewNotRetryable      = "result_review_not_retryable"

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
@@ -8,7 +9,15 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/task"
 )
+
+func cloudDSHWorkspaceReadTestTool() app.AgentToolDefinition {
+	return app.AgentToolDefinition{ModelTool: app.ModelTool{Name: "morde_workspace_read", Description: "Read the authorized Task Workspace.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"expected_revision":{"type":"integer"},"path":{"type":"string"}},"required":["expected_revision","path"],"additionalProperties":false}`)},
+		RequiredScope: identity.ScopeTaskRead}
+}
 
 func TestCloudDSHChildDelegateExceedsDepthLimit(t *testing.T) {
 	// An explicitly restricted depth of 1 permits direct children of the
@@ -64,6 +73,123 @@ func TestCloudDSHChildDelegateExceedsDepthLimit(t *testing.T) {
 	}
 }
 
+func TestCloudDSHConsultChildIsReadOnlyLeaf(t *testing.T) {
+	const arguments = `{"title":"[consult] Consult","objective":"Read the authorized project file and report","tool_names":["morde_workspace_read"]}`
+	fence, root, frame, value := cloudDSHChildCreateFixture(t, arguments, false)
+	children := &cloudDSHTestChildSessions{}
+	tools := &cloudDSHTestTools{admissionStatus: app.AgentToolCallAdmitted}
+	executor := &CloudDSHExecutor{options: CloudDSHExecutorOptions{Tools: tools, Children: children}}
+	states := map[string]*cloudDSHSessionState{root.identity.SessionID: root}
+
+	if superseded, err := executor.createCloudDSHChildSession(context.Background(), value, fence, frame, states,
+		[]app.AgentToolDefinition{cloudDSHWorkspaceReadTestTool()}, &cloudDSHFrameBuffer{}, nil, nil); err != nil || superseded {
+		t.Fatalf("consult child creation = superseded %t, err %v", superseded, err)
+	}
+	if children.creates != 1 || !bytes.Contains(children.createCommand.Arguments, []byte(`[consult]`)) ||
+		children.createCommand.Title != "Consult" ||
+		!sameWorkerToolNames(children.createCommand.AllowedTools,
+			cloudDSHStoredChildAllowedTools([]string{"morde_workspace_read"}, true)) {
+		t.Fatalf("consult mode was not durably bound or its marker leaked into display title: command=%+v", children.createCommand)
+	}
+	child := states[children.child.SessionID]
+	if child == nil || child.canDelegate || len(child.definitions) != 1 || child.definitions[0].Name != "morde_workspace_read" {
+		t.Fatalf("consult child capabilities are not read-only and leaf-scoped: %+v", child)
+	}
+	for _, definition := range child.definitions {
+		if cloudDSHJobTool(definition.Name) || definition.Name == cloudDSHDelegateToolName {
+			t.Fatalf("consult child received a job or delegation control: %s", definition.Name)
+		}
+	}
+}
+
+func TestCloudDSHConsultBackgroundJobRecoveryRestoresReadOnlyLeaf(t *testing.T) {
+	parent := []app.AgentToolDefinition{cloudDSHWorkspaceReadTestTool(), cloudDSHWriteTool()}
+	stored := cloudDSHStoredChildAllowedTools([]string{"morde_workspace_read"}, true)
+	definitions, canDelegate, err := cloudDSHRestoreChildSessionTools(parent, stored, true)
+	if err != nil || canDelegate || len(definitions) != 1 || definitions[0].Name != "morde_workspace_read" {
+		t.Fatalf("recovered consult tools=%+v can_delegate=%t err=%v", definitions, canDelegate, err)
+	}
+	payload, err := json.Marshal(cloudDSHToolPayload(definitions))
+	if err != nil || bytes.Contains(payload, []byte(cloudDSHConsultModeMarker)) {
+		t.Fatalf("consult persistence marker leaked into the DSH tool payload: %s err=%v", payload, err)
+	}
+	for _, definition := range definitions {
+		if cloudDSHJobTool(definition.Name) || definition.Name == cloudDSHDelegateToolName || definition.Name == "file_write" {
+			t.Fatalf("recovered consult child gained a write or control tool: %s", definition.Name)
+		}
+	}
+	unsafeStored := cloudDSHStoredChildAllowedTools([]string{"file_write"}, true)
+	if _, _, err := cloudDSHRestoreChildSessionTools(parent, unsafeStored, true); err == nil {
+		t.Fatal("recovered consult child with a persisted write tool was accepted")
+	}
+}
+
+func TestCloudDSHConsultChildRemainsReadOnlyLeafAfterCheckpointRecovery(t *testing.T) {
+	const arguments = `{"title":"[consult] Review API","objective":"Read the authorized project file and report","tool_names":["morde_workspace_read"]}`
+	fence, root, frame, value := cloudDSHChildCreateFixture(t, arguments, false)
+	children := &cloudDSHTestChildSessions{}
+	tools := &cloudDSHTestTools{admissionStatus: app.AgentToolCallAdmitted}
+	executor := &CloudDSHExecutor{options: CloudDSHExecutorOptions{Tools: tools, Children: children}}
+	states := map[string]*cloudDSHSessionState{root.identity.SessionID: root}
+	if superseded, err := executor.createCloudDSHChildSession(context.Background(), value, fence, frame, states,
+		[]app.AgentToolDefinition{cloudDSHWorkspaceReadTestTool()}, &cloudDSHFrameBuffer{}, nil, nil); err != nil || superseded {
+		t.Fatalf("initial consult child creation = superseded %t, err %v", superseded, err)
+	}
+
+	recoveryFence, recoveryRoot, recoveryFrame, recoveryValue := cloudDSHChildCreateFixture(t, arguments, true)
+	recoveryStates := map[string]*cloudDSHSessionState{recoveryRoot.identity.SessionID: recoveryRoot}
+	if superseded, err := executor.createCloudDSHChildSession(context.Background(), recoveryValue, recoveryFence, recoveryFrame, recoveryStates,
+		[]app.AgentToolDefinition{cloudDSHWorkspaceReadTestTool()}, &cloudDSHFrameBuffer{}, nil, nil); err != nil || superseded {
+		t.Fatalf("restored consult child = superseded %t, err %v", superseded, err)
+	}
+	child := recoveryStates[children.child.SessionID]
+	if children.creates != 2 || child == nil || child.canDelegate || len(child.definitions) != 1 ||
+		child.definitions[0].Name != "morde_workspace_read" || children.createCommand.Title != "Review API" ||
+		!sameWorkerToolNames(children.child.AllowedTools, cloudDSHStoredChildAllowedTools([]string{"morde_workspace_read"}, true)) ||
+		!bytes.Contains(children.createCommand.Arguments, []byte(`[consult]`)) {
+		t.Fatalf("recovered consult authorization changed: creates=%d child=%+v command=%+v", children.creates, child, children.createCommand)
+	}
+	for _, definition := range child.definitions {
+		if cloudDSHJobTool(definition.Name) || definition.Name == cloudDSHDelegateToolName || definition.Name == "file_write" {
+			t.Fatalf("recovered consult child gained a write or control tool: %s", definition.Name)
+		}
+	}
+}
+
+func TestCloudDSHParallelWebResearchDelegationIsRootOnlyAndLimited(t *testing.T) {
+	const arguments = `{"title":"Read source","objective":"Read an independent public news source","tool_names":["file_read"],"run_in_background":true}`
+	fence, root, frame, value := cloudDSHChildCreateFixture(t, arguments, false)
+	value.ConversationContext = &task.ConversationContext{AgentToolProfile: task.AgentToolProfileWebResearchParallel}
+	children := &cloudDSHTestChildSessions{}
+	executor := &CloudDSHExecutor{options: CloudDSHExecutorOptions{
+		Tools: &cloudDSHTestTools{admissionStatus: app.AgentToolCallAdmitted}, Children: children,
+	}}
+	states := map[string]*cloudDSHSessionState{root.identity.SessionID: root}
+	if superseded, err := executor.createCloudDSHChildSession(context.Background(), value, fence, frame, states,
+		[]app.AgentToolDefinition{cloudDSHReadTool()}, &cloudDSHFrameBuffer{}, nil, nil); err != nil || superseded {
+		t.Fatalf("root news delegation = superseded %t, err %v", superseded, err)
+	}
+	if children.createCommand.MaxChildren != cloudDSHWebResearchParallelMaxChildren {
+		t.Fatalf("parallel news sibling cap = %d, want %d", children.createCommand.MaxChildren, cloudDSHWebResearchParallelMaxChildren)
+	}
+
+	childIdentity := root.identity
+	childIdentity.SessionID = "child_parent"
+	child := newCloudDSHSessionState(fence, childIdentity, root.identity.SessionID, "root_spawn",
+		[]app.AgentToolDefinition{cloudDSHReadTool()}, true, false, root.through, root.checkpointDigest)
+	child.history.calls[frame.CallID] = root.history.calls[frame.CallID]
+	frame.cloudDSHIdentity = childIdentity
+	states = map[string]*cloudDSHSessionState{childIdentity.SessionID: child}
+	if superseded, err := executor.createCloudDSHChildSession(context.Background(), value, fence, frame, states,
+		child.definitions, &cloudDSHFrameBuffer{}, nil, nil); err == nil || superseded ||
+		!strings.Contains(err.Error(), "only from the root") {
+		t.Fatalf("nested parallel-news delegation = superseded %t, err %v", superseded, err)
+	}
+	if children.creates != 1 {
+		t.Fatalf("nested news delegation created another child: %d", children.creates)
+	}
+}
+
 func TestCloudDSHNestedDelegateRejectsSiblingToolsAndThirdLevel(t *testing.T) {
 	const arguments = `{"title":"Inspect","objective":"Read the project","tool_names":["file_read"]}`
 	fence, root, frame, value := cloudDSHChildCreateFixture(t, arguments, false)
@@ -95,7 +221,7 @@ func TestCloudDSHNestedDelegateRejectsSiblingToolsAndThirdLevel(t *testing.T) {
 func TestCloudDSHChildDelegationToolsDoNotExpandStoredSelection(t *testing.T) {
 	ordinary := []app.AgentToolDefinition{cloudDSHReadTool()}
 	definitions, err := cloudDSHChildDelegationTools(ordinary, true)
-	if err != nil || len(definitions) != 6 || !cloudDSHToolAllowed(definitions, cloudDSHDelegateToolName) {
+	if err != nil || len(definitions) != 7 || !cloudDSHToolAllowed(definitions, cloudDSHDelegateToolName) {
 		t.Fatalf("coordinator tools = %v, err %v", definitions, err)
 	}
 	for _, name := range []string{cloudDSHDelegateToolName, cloudDSHJobListToolName, cloudDSHResultEvidenceToolName} {

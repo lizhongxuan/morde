@@ -37,7 +37,7 @@ function nextOutputFrame(output) {
   })
 }
 
-function modelBudgetPlanResponse(request, { cap = 768, planID = 'budget_plan_123' } = {}) {
+function modelBudgetPlanResponse(request, { cap = 768, planID = 'budget_plan_123', triggerID } = {}) {
   return {
     type: 'model_budget_plan', id: request.id,
     ...Object.fromEntries(['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id']
@@ -45,16 +45,18 @@ function modelBudgetPlanResponse(request, { cap = 768, planID = 'budget_plan_123
     through_seq: request.through_seq, call_id: request.call_id, dsh_call_id: request.dsh_call_id,
     request_digest: request.request_digest,
     ok: true, budget_plan_id: planID, max_tokens: cap,
+    ...(triggerID === undefined ? {} : { budget_decision_trigger_id: triggerID }),
   }
 }
 
-function modelBudgetDenialResponse(request, denialReason) {
+function modelBudgetDenialResponse(request, denialReason, triggerID) {
   return {
     type: 'model_budget_plan', id: request.id,
     ...Object.fromEntries(['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id']
       .map(key => [key, request[key]])),
     through_seq: request.through_seq, call_id: request.call_id, dsh_call_id: request.dsh_call_id,
     request_digest: request.request_digest, ok: false, denial_reason: denialReason,
+    ...(triggerID === undefined ? {} : { budget_decision_trigger_id: triggerID }),
   }
 }
 
@@ -182,6 +184,10 @@ const budgetJobTools = [
     required: ['job_id', 'after_seq'], additionalProperties: false,
   } },
   { name: 'dsh_job_cancel', description: 'Cancel a background job.', parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'], additionalProperties: false } },
+  { name: 'dsh_job_message', description: 'Send a focused correction to one background job.', parameters: {
+    type: 'object', properties: { job_id: { type: 'string' }, message: { type: 'string', minLength: 1, maxLength: 32 * 1024 } },
+    required: ['job_id', 'message'], additionalProperties: false,
+  } },
 ]
 
 async function createIPC(start = startFrame('budget_session_123')) {
@@ -333,8 +339,127 @@ test('an explicit denial fails closed without turning it into a valid plan', asy
   output.destroy()
 })
 
-test('only the typed context-window denial can request one compaction retry', async t => {
-  await t.test('preserves the safe context-pressure signal', async () => {
+test('a regular root model request receives a typed budget-decision trigger from the Worker', async () => {
+  const { ipc, input, output } = await createIPC()
+  const framePromise = nextOutputFrame(output)
+  const promise = ipc.prepareModelBudget(taskIdentity(), 8, '12121212-1212-4212-8212-121212121212',
+    draftPayload(new AbortController().signal))
+  const request = await framePromise
+  assert.equal(Object.hasOwn(request, 'budget_decision_trigger_id'), false)
+  const rejected = assert.rejects(promise, error => {
+    assert.equal(error.code, 'TASK_BUDGET_DECISION_REQUIRED')
+    assert.equal(error.triggerID, 'trigger_budget_001')
+    return true
+  })
+  writeFrame(input, modelBudgetDenialResponse(request, 'task_budget_decision_required', 'trigger_budget_001'))
+  await rejected
+  assert.equal(ipc.failed, false)
+  input.destroy()
+  output.destroy()
+})
+
+test('a budget-decision retry sends and requires the same Worker trigger ID', async t => {
+  await t.test('matching trigger ID is echoed on the accepted plan', async () => {
+    const { ipc, input, output } = await createIPC()
+    const triggerID = 'trigger_budget_002'
+    const framePromise = nextOutputFrame(output)
+    const promise = ipc.prepareModelBudget(taskIdentity(), 9, '13131313-1313-4313-8313-131313131313', {
+      ...draftPayload(new AbortController().signal), budgetDecisionTriggerID: triggerID,
+    })
+    const request = await framePromise
+    assert.equal(request.budget_decision_trigger_id, triggerID)
+    writeFrame(input, modelBudgetPlanResponse(request, { triggerID }))
+    const plan = await promise
+    assert.equal(plan.budgetDecisionTriggerID, triggerID)
+    assert.equal(ipc.failed, false)
+    input.destroy()
+    output.destroy()
+  })
+
+  for (const [name, response] of [
+    ['missing trigger echo', request => modelBudgetPlanResponse(request)],
+    ['mismatched trigger echo', request => modelBudgetPlanResponse(request, { triggerID: 'trigger_budget_other' })],
+  ]) await t.test(name, async () => {
+    const { ipc, input, output } = await createIPC()
+    const framePromise = nextOutputFrame(output)
+    const promise = ipc.prepareModelBudget(taskIdentity(), 10, '14141414-1414-4414-8414-141414141414', {
+      ...draftPayload(new AbortController().signal), budgetDecisionTriggerID: 'trigger_budget_003',
+    })
+    const request = await framePromise
+    const rejected = assert.rejects(promise, /model budget response did not match its request/)
+    writeFrame(input, response(request))
+    await rejected
+    assert.equal(ipc.failed, true)
+    input.destroy()
+    output.destroy()
+  })
+})
+
+test('budget-decision triggers reject child sessions and malformed Worker trigger responses', async t => {
+  await t.test('a child cannot submit a decision trigger ID', async () => {
+    const { ipc, input, output } = await createIPC(startFrame('budget_root_session_123'))
+    await assert.rejects(ipc.prepareModelBudget(taskIdentity('budget_child_session_123'), 1,
+      '15151515-1515-4515-8515-151515151515', {
+        ...draftPayload(new AbortController().signal), budgetDecisionTriggerID: 'trigger_budget_child',
+      }), /model budget request is invalid/)
+    assert.equal(output.read(), null)
+    assert.equal(ipc.modelBudgetAdmissions.size, 0)
+    input.destroy()
+    output.destroy()
+  })
+
+  const malformedResponses = [
+    ['missing trigger ID', request => modelBudgetDenialResponse(request, 'task_budget_decision_required')],
+    ['invalid trigger ID', request => modelBudgetDenialResponse(request, 'task_budget_decision_required', 'bad trigger id')],
+    ['unknown response field', request => ({
+      ...modelBudgetDenialResponse(request, 'task_budget_decision_required', 'trigger_budget_004'), unexpected: true,
+    })],
+  ]
+  for (const [name, response] of malformedResponses) await t.test(name, async () => {
+    const { ipc, input, output } = await createIPC()
+    const framePromise = nextOutputFrame(output)
+    const promise = ipc.prepareModelBudget(taskIdentity(), 11, '16161616-1616-4616-8616-161616161616',
+      draftPayload(new AbortController().signal))
+    const request = await framePromise
+    const rejected = assert.rejects(promise, /model budget response did not match its request/)
+    writeFrame(input, response(request))
+    await rejected
+    assert.equal(ipc.failed, true)
+    input.destroy()
+    output.destroy()
+  })
+
+  await t.test('a child request cannot receive a decision-required trigger', async () => {
+    const { ipc, input, output } = await createIPC(startFrame('budget_root_session_456'))
+    const framePromise = nextOutputFrame(output)
+    const promise = ipc.prepareModelBudget(taskIdentity('budget_child_session_456'), 12,
+      '17171717-1717-4717-8717-171717171717', draftPayload(new AbortController().signal))
+    const request = await framePromise
+    const rejected = assert.rejects(promise, /model budget response did not match its request/)
+    writeFrame(input, modelBudgetDenialResponse(request, 'task_budget_decision_required', 'trigger_budget_child'))
+    await rejected
+    assert.equal(ipc.failed, true)
+    input.destroy()
+    output.destroy()
+  })
+
+  await t.test('an invalid trigger ID cannot be sent by the root', async () => {
+    const { ipc, input, output } = await createIPC()
+    await assert.rejects(ipc.prepareModelBudget(taskIdentity(), 13, '18181818-1818-4818-8818-181818181818', {
+      ...draftPayload(new AbortController().signal), budgetDecisionTriggerID: 'invalid trigger id',
+    }), /model budget request is invalid/)
+    assert.equal(output.read(), null)
+    assert.equal(ipc.modelBudgetAdmissions.size, 0)
+    input.destroy()
+    output.destroy()
+  })
+})
+
+test('typed context and task-budget pressure denials can request one compaction retry', async t => {
+  for (const [name, denialReason] of [
+    ['context window', 'context_window_below_stage_minimum'],
+    ['task token budget', 'model_budget_below_stage_minimum'],
+  ]) await t.test(`preserves the safe ${name} pressure signal`, async () => {
     const { ipc, input, output } = await createIPC()
     const framePromise = nextOutputFrame(output)
     const promise = ipc.prepareModelBudget(taskIdentity(), 8, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
@@ -343,7 +468,7 @@ test('only the typed context-window denial can request one compaction retry', as
     const denial = {
       type: 'model_budget_plan', id: request.id, ...taskIdentity(), through_seq: request.through_seq,
       call_id: request.call_id, dsh_call_id: request.dsh_call_id, request_digest: request.request_digest,
-      ok: false, denial_reason: 'context_window_below_stage_minimum',
+      ok: false, denial_reason: denialReason,
     }
     const rejected = assert.rejects(promise, error => error.code === 'MODEL_BUDGET_CONTEXT_PRESSURE')
     writeFrame(input, denial)

@@ -1645,9 +1645,11 @@ func TestPostgresAssistantTextDeltasAreOrderedLeasedAndFinalizedAtomically(t *te
 	}
 	messageID := mustID(t, domain.NewMessageID)
 	turnID := mustID(t, domain.NewStepID)
+	secret := "split-secret-token-42"
+	expectedReply := "api_key=" + secret
 	firstDelta := app.AssistantTextDelta{
 		TaskID: claimed.ID, LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version,
-		MessageID: messageID, TurnID: turnID, Delta: "Hello ",
+		MessageID: messageID, TurnID: turnID, Delta: "api_key=",
 	}
 	if _, err := store.AppendAssistantTextDelta(ctx, firstDelta); err != nil {
 		t.Fatalf("AppendAssistantTextDelta(first): %v", err)
@@ -1663,7 +1665,7 @@ func TestPostgresAssistantTextDeltasAreOrderedLeasedAndFinalizedAtomically(t *te
 			return err
 		}
 		nextDelta := firstDelta
-		nextDelta.Delta = "world."
+		nextDelta.Delta = secret
 		if _, err := store.AppendAssistantTextDelta(ctx, nextDelta); err != nil {
 			return err
 		}
@@ -1684,14 +1686,14 @@ func TestPostgresAssistantTextDeltasAreOrderedLeasedAndFinalizedAtomically(t *te
 	}); err != nil {
 		t.Fatalf("read Task while a new assistant delta commits: %v", err)
 	}
-	if snapshotSequence != 3 || snapshotContent != "Hello " || snapshotStatus != string(app.AssistantMessageStreaming) {
+	if snapshotSequence != 3 || snapshotContent != "api_key=" || snapshotStatus != string(app.AssistantMessageStreaming) {
 		t.Fatalf("concurrent delta snapshot = sequence %d, content %q, status %q", snapshotSequence, snapshotContent, snapshotStatus)
 	}
 	streamingSnapshot, err := store.GetTask(ctx, claimed.ID, owner.ID)
 	if err != nil || streamingSnapshot.AssistantMessage == nil ||
 		streamingSnapshot.AssistantMessage.Status != app.AssistantMessageStreaming ||
 		streamingSnapshot.AssistantMessage.Message.ID != messageID ||
-		streamingSnapshot.AssistantMessage.Message.Content != "Hello world." || streamingSnapshot.Task.EventSequence != 4 {
+		streamingSnapshot.AssistantMessage.Message.Content != expectedReply || streamingSnapshot.Task.EventSequence != 4 {
 		t.Fatalf("streaming task snapshot = %#v, err=%v", streamingSnapshot, err)
 	}
 	step := task.Step{
@@ -1700,10 +1702,10 @@ func TestPostgresAssistantTextDeltasAreOrderedLeasedAndFinalizedAtomically(t *te
 	}
 	finalMessage := conversation.Message{
 		ID: messageID, ConversationID: created.Conversation.ID, OwnerID: owner.ID,
-		ActorID: claimed.InitiatorID, Role: conversation.RoleAssistant, Content: "Hello world.", TaskID: claimed.ID,
+		ActorID: claimed.InitiatorID, Role: conversation.RoleAssistant, Content: expectedReply, TaskID: claimed.ID,
 	}
 	progress := app.TaskProgress{
-		TaskID: claimed.ID, LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version,
+		TaskID: claimed.ID, LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version, Result: expectedReply,
 		Status: task.StatusRunning, CurrentStep: turnID, Steps: []task.Step{step},
 		Event:            task.Event{TaskID: claimed.ID, Type: "task.step", Payload: []byte(`{"step_id":"` + turnID + `","status":"succeeded"}`)},
 		AssistantMessage: &finalMessage,
@@ -1738,7 +1740,7 @@ func TestPostgresAssistantTextDeltasAreOrderedLeasedAndFinalizedAtomically(t *te
 	}); err != nil {
 		t.Fatalf("read Task while final assistant message commits: %v", err)
 	}
-	if beforeFinalSequence != 4 || beforeFinalContent != "Hello world." || beforeFinalStatus != string(app.AssistantMessageStreaming) {
+	if beforeFinalSequence != 4 || beforeFinalContent != "api_key=[已隐藏]" || beforeFinalStatus != string(app.AssistantMessageStreaming) {
 		t.Fatalf("pre-final Task snapshot = sequence %d, content %q, status %q", beforeFinalSequence, beforeFinalContent, beforeFinalStatus)
 	}
 	events, err := store.ListTaskEvents(ctx, owner.ID, claimed.ID, 0, 20)
@@ -1753,7 +1755,7 @@ func TestPostgresAssistantTextDeltasAreOrderedLeasedAndFinalizedAtomically(t *te
 			t.Fatalf("event[%d] sequence = %d, want %d", index, event.Sequence, index+1)
 		}
 	}
-	for index, want := range []string{"Hello ", "world."} {
+	for index := 0; index < 2; index++ {
 		if events[index+2].Type != "task.message" {
 			t.Fatalf("delta event[%d] type = %q", index, events[index+2].Type)
 		}
@@ -1761,7 +1763,8 @@ func TestPostgresAssistantTextDeltasAreOrderedLeasedAndFinalizedAtomically(t *te
 		if err := json.Unmarshal(events[index+2].Payload, &payload); err != nil {
 			t.Fatal(err)
 		}
-		if payload["message_id"] != messageID || payload["turn_id"] != turnID || payload["delta"] != want || payload["done"] != nil {
+		if payload["message_id"] != messageID || payload["turn_id"] != turnID || payload["delta"] != nil ||
+			payload["content"] != nil || payload["done"] != false || payload["task_revision"] != float64(0) {
 			t.Fatalf("delta payload = %#v", payload)
 		}
 	}
@@ -1772,8 +1775,32 @@ func TestPostgresAssistantTextDeltasAreOrderedLeasedAndFinalizedAtomically(t *te
 	if err := json.Unmarshal(events[5].Payload, &finalPayload); err != nil {
 		t.Fatal(err)
 	}
-	if finalPayload["message_id"] != messageID || finalPayload["turn_id"] != turnID || finalPayload["content"] != finalMessage.Content || finalPayload["done"] != true {
+	if finalPayload["message_id"] != messageID || finalPayload["turn_id"] != turnID || finalPayload["content"] != nil ||
+		finalPayload["delta"] != nil || finalPayload["done"] != true || finalPayload["task_revision"] != float64(0) {
 		t.Fatalf("final assistant event payload = %#v", finalPayload)
+	}
+	var storedResult, storedMessage, storedSnapshot string
+	if err := store.pool.QueryRow(ctx, `SELECT result FROM tasks WHERE id=$1`, claimed.ID).Scan(&storedResult); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.pool.QueryRow(ctx, `SELECT content FROM conversation_messages WHERE id=$1`, messageID).Scan(&storedMessage); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.pool.QueryRow(ctx, `SELECT content FROM task_assistant_message_snapshots WHERE task_id=$1`, claimed.ID).Scan(&storedSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	for label, stored := range map[string]string{"Task result": storedResult, "message": storedMessage, "snapshot": storedSnapshot} {
+		if strings.Contains(stored, secret) || !strings.Contains(stored, "[已隐藏") {
+			t.Errorf("persisted %s is not a redacted projection: %q", label, stored)
+		}
+	}
+	var ciphertext []byte
+	if err := store.pool.QueryRow(ctx, `SELECT output_ciphertext FROM task_assistant_output_records
+WHERE task_id=$1 AND output_kind='assistant_snapshot' AND object_id=$2`, claimed.ID, messageID).Scan(&ciphertext); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(ciphertext), secret) {
+		t.Fatal("assistant output ciphertext contains the split synthetic credential")
 	}
 	messages, err := store.ListMessages(ctx, owner.ID, created.Conversation.ID, app.PageRequest{Limit: 20})
 	var storedAssistant *conversation.Message
@@ -1793,6 +1820,9 @@ func TestPostgresAssistantTextDeltasAreOrderedLeasedAndFinalizedAtomically(t *te
 		completedSnapshot.AssistantMessage.Message.Sequence != storedAssistant.Sequence ||
 		completedSnapshot.Task.EventSequence != events[len(events)-1].Sequence {
 		t.Fatalf("completed task snapshot = %#v, err=%v", completedSnapshot, err)
+	}
+	if completedSnapshot.Task.Result != expectedReply {
+		t.Fatalf("authorized Task result = %q, want exact model output", completedSnapshot.Task.Result)
 	}
 	if _, err := store.AppendAssistantTextDelta(ctx, app.AssistantTextDelta{
 		TaskID: claimed.ID, LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version + 1,
@@ -1944,7 +1974,7 @@ func TestPostgresAssistantMessageSnapshotBoundsAccumulatedText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claimed, found, err := store.ClaimNextTask(ctx, "snapshot-worker", time.Minute)
+	claimed, found, err := store.ClaimNextTask(ctx, "snapshot-worker", 10*time.Minute)
 	if err != nil || !found || claimed.ID != created.Task.ID {
 		t.Fatalf("ClaimNextTask() = %#v found=%t err=%v", claimed, found, err)
 	}

@@ -571,7 +571,7 @@ func runSearchDSHWorkerTask(t *testing.T, objective, idempotencyKey, workerID st
 	executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 		SupervisorID: workerID, AccountRuntimes: accountRuntimes, Instances: instances,
 		Checkpoints: checkpoints, Models: model, ToolCapabilities: cloudDSHTestToolCapability{allowed: true},
-		Tools: broker, Children: children, Completion: broker,
+		Tools: broker, Children: children, SummarySealer: sealer, Completion: broker,
 	})
 	if err != nil {
 		t.Fatalf("create Cloud DSH executor: %v", err)

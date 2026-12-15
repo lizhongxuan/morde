@@ -416,6 +416,7 @@ SET state='reviewed',lease_owner=NULL,lease_expires_at=NULL,
     validation_state=$25,
     artifact_content_evidence=$26::jsonb,
     final_workspace_snapshot_proof=$27::jsonb,
+    review_mode=$28,execution_session_id=$29,
     reviewer_session_id=$8,execution_model_id=$9,execution_connection_version=$10,execution_endpoint=$11,execution_configured_model=$12,
     execution_reported_model=$13,execution_model_family=$14,execution_catalog_version=$15,execution_model_call_id=$24,
     reviewer_model_id=$16,reviewer_connection_version=$17,reviewer_endpoint=$18,reviewer_configured_model=$19,reviewer_reported_model=$20,
@@ -440,7 +441,8 @@ WHERE review.task_id=$1 AND review.task_revision=$3 AND review.owner_id=$2
 			completion.ReviewerModel.Endpoint,
 			completion.ReviewerModel.ConfiguredModel, completion.ReviewerModel.ReportedModel,
 			completion.ReviewerModel.Identity.Family, completion.ReviewerModel.Identity.CatalogVersion, report,
-			completion.ExecutionModel.CallID, string(verdict.State), artifactContentEvidence, snapshotEvidence)
+			completion.ExecutionModel.CallID, string(verdict.State), artifactContentEvidence, snapshotEvidence,
+			string(completion.ReviewMode), completion.ExecutionModel.SessionID)
 		if err != nil {
 			return fmt.Errorf("complete Task validation review: %w", err)
 		}
@@ -448,7 +450,7 @@ WHERE review.task_id=$1 AND review.task_revision=$3 AND review.owner_id=$2
 		if !completed {
 			return nil
 		}
-		verdictDigest, err := taskValidationDeliveryVerdictDigest(claim, verdict, evaluations, report, artifactContentEvidence)
+		verdictDigest, err := taskValidationDeliveryVerdictDigest(claim, completion.ReviewMode, verdict, evaluations, report, artifactContentEvidence)
 		if err != nil {
 			return err
 		}
@@ -472,9 +474,10 @@ type taskValidationDeliveryVerdictCheck struct {
 
 // taskValidationDeliveryVerdictDigest binds the outbox identity to the
 // server-owned conclusion and its bounded review/evidence references.
-func taskValidationDeliveryVerdictDigest(claim app.TaskValidationReviewClaim, verdict app.TaskValidationSummary,
+func taskValidationDeliveryVerdictDigest(claim app.TaskValidationReviewClaim, reviewMode app.TaskValidationReviewMode, verdict app.TaskValidationSummary,
 	evaluations []app.TaskValidationCheckEvaluation, report, artifactContentEvidence []byte) ([]byte, error) {
 	if !app.ValidTaskValidationReviewClaim(claim) || !app.ValidTaskValidationState(verdict.State) ||
+		(reviewMode != app.TaskValidationReviewSameModel && reviewMode != app.TaskValidationReviewCrossFamily) ||
 		len(evaluations) != 7 || !json.Valid(report) || !json.Valid(artifactContentEvidence) {
 		return nil, domain.InvalidArgument("task_validation_delivery", "Task validation delivery facts are invalid")
 	}
@@ -482,6 +485,12 @@ func taskValidationDeliveryVerdictDigest(claim app.TaskValidationReviewClaim, ve
 	for index, evaluation := range evaluations {
 		checks[index] = taskValidationDeliveryVerdictCheck{ID: evaluation.ID, Outcome: evaluation.Outcome,
 			NotApplicableReason: evaluation.NotApplicableReason, NonBlockingNote: evaluation.NonBlockingNote}
+	}
+	version := 1
+	var persistedReviewMode *app.TaskValidationReviewMode
+	if reviewMode == app.TaskValidationReviewSameModel {
+		version = 2
+		persistedReviewMode = &reviewMode
 	}
 	encoded, err := json.Marshal(struct {
 		Version                 int                                  `json:"version"`
@@ -494,8 +503,9 @@ func taskValidationDeliveryVerdictDigest(claim app.TaskValidationReviewClaim, ve
 		Checks                  []taskValidationDeliveryVerdictCheck `json:"checks"`
 		ReviewReport            json.RawMessage                      `json:"review_report"`
 		ArtifactContentEvidence json.RawMessage                      `json:"artifact_content_evidence"`
-	}{1, claim.TaskID, claim.TaskRevision, claim.ResultEventSequence, claim.ResultSHA256, claim.ClaimGeneration,
-		verdict.State, checks, report, artifactContentEvidence})
+		ReviewMode              *app.TaskValidationReviewMode        `json:"review_mode,omitempty"`
+	}{version, claim.TaskID, claim.TaskRevision, claim.ResultEventSequence, claim.ResultSHA256, claim.ClaimGeneration,
+		verdict.State, checks, report, artifactContentEvidence, persistedReviewMode})
 	if err != nil {
 		return nil, fmt.Errorf("encode Task validation delivery verdict: %w", err)
 	}

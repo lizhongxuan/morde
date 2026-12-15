@@ -71,7 +71,7 @@ func TestPostgresSharedProjectCapacityWaitMakesProgressUnderOtherOwnerTraffic(t 
 		if err := settleCapacityFairnessProjectCall(t, ownerA.store, projectID, reservation); err != nil {
 			t.Fatalf("settle owner A project call round %d: %v", round, err)
 		}
-		result, err := ownerA.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+		result, err := ownerA.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 		if err != nil || result.Deferred != 1 || result.Requeued != 0 || result.Paused != 0 {
 			t.Fatalf("reconcile other owner's waiter during traffic round %d: %+v err=%v", round, result, err)
 		}
@@ -86,7 +86,7 @@ func TestPostgresSharedProjectCapacityWaitMakesProgressUnderOtherOwnerTraffic(t 
 	if err := settleCapacityFairnessProjectCall(t, ownerA.store, projectID, ownerBActiveReservation); err != nil {
 		t.Fatalf("settle waiting owner's prior active call: %v", err)
 	}
-	reconciled, err := ownerA.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	reconciled, err := ownerA.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || reconciled.Requeued != 1 || reconciled.Deferred != 0 || reconciled.Paused != 0 {
 		t.Fatalf("reconcile other owner's waiter after its slot frees: %+v err=%v", reconciled, err)
 	}
@@ -200,7 +200,7 @@ func TestPostgresModelBudgetCapacitySlotClaimProtectsFIFOWaiter(t *testing.T) {
 	assertCapacityWaitTaskState(t, f, waitingFence.TaskID, string(task.StatusWaitingUser), app.TaskModelBudgetCapacityWaitReason)
 	assertCapacityFairnessSlotMarker(t, f, waitingFence, waitingRequest.BudgetCallID, true)
 
-	reconciled, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	reconciled, err := f.store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || reconciled.Requeued != 1 || reconciled.Deferred != 0 {
 		t.Fatalf("reconcile FIFO waiter after current call settled: %+v err=%v", reconciled, err)
 	}

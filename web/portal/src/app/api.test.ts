@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, consumeServerSentEvents, requestFetch, unwrapApiResponse } from '../api/client';
+import type { components } from '../api/schema';
 import { enterHostInNewTab, portalApi } from './api';
 import type { TaskCandidateObservation } from './api';
 import { projectApi } from './project-api';
@@ -100,6 +101,52 @@ describe('typed Portal API client', () => {
     expect(await requests[1]!.json()).toEqual(body);
     await expect(portalApi.recordTaskCandidateObservation('q7654321', body)).rejects.toThrow('任务身份与请求路径不一致');
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses the generated event trigger and monitor routes with version and idempotency fields', async () => {
+    const requests: Request[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(input instanceof Request ? new Request(input, init) : new Request(new URL(String(input), window.location.origin), init));
+      return Response.json({});
+    }));
+    const eventBody: components['schemas']['CreateEventTriggerRequest'] = {
+      name: '部署完成', target_conversation_id: 'c1234567', protocol: 'github', event_types: ['repository_dispatch'], action: 'wake_wait',
+      action_event_type: 'external_confirmation', instruction: '继续已有等待', allowed_tools: [], resource_ids: [],
+    };
+    const monitorBody: components['schemas']['CreateMonitorRequest'] = {
+      conversation_id: 'c1234567',
+      condition: { kind: 'task', task: { task_id: 'q1234567', task_revision: 1, subject: 'task', expected_task_state: 'completed' } },
+      policy: { mode: 'once', expires_at: '2027-01-01T00:00:00Z' },
+      action: { kind: 'notify', conversation_id: 'c1234567' },
+    };
+
+    await portalApi.eventTriggers();
+    await portalApi.createEventTrigger(eventBody, 'event-create-0001');
+    await portalApi.updateEventTrigger('e1234567', { ...eventBody, expected_revision: 3 });
+    await portalApi.eventTriggerAction('e1234567', { action: 'rotate_secret', expected_revision: 4 });
+    await portalApi.eventTriggerDeliveries('e1234567', 25);
+    await portalApi.monitors({ status: 'enabled' });
+    await portalApi.createMonitor(monitorBody, 'monitor-create-01');
+    await portalApi.monitorAction('n1234567', { action: 'pause', expected_version: 2 }, 'monitor-action-01');
+    await portalApi.monitorObservations('n1234567', 25);
+
+    expect(requests.map((request) => [request.method, new URL(request.url).pathname])).toEqual([
+      ['GET', '/api/event-triggers'], ['POST', '/api/event-triggers'], ['PATCH', '/api/event-triggers/e1234567'],
+      ['POST', '/api/event-triggers/e1234567/actions'], ['GET', '/api/event-triggers/e1234567/deliveries'],
+      ['GET', '/api/monitors'], ['POST', '/api/monitors'], ['POST', '/api/monitors/n1234567/actions'],
+      ['GET', '/api/monitors/n1234567/observations'],
+    ]);
+    expect(requests[1]?.headers.get('Idempotency-Key')).toBe('event-create-0001');
+    expect(await requests[1]?.json()).toEqual(eventBody);
+    expect(await requests[2]?.json()).toMatchObject({ expected_revision: 3, action: 'wake_wait' });
+    expect(new URL(requests[4]!.url).searchParams.get('limit')).toBe('25');
+    expect(new URL(requests[5]!.url).searchParams.get('status')).toBe('enabled');
+    expect(new URL(requests[5]!.url).searchParams.get('limit')).toBe('100');
+    expect(requests[6]?.headers.get('Idempotency-Key')).toBe('monitor-create-01');
+    expect(await requests[6]?.json()).toEqual(monitorBody);
+    expect(requests[7]?.headers.get('Idempotency-Key')).toBe('monitor-action-01');
+    expect(await requests[7]?.json()).toEqual({ action: 'pause', expected_version: 2 });
+    expect(new URL(requests[8]!.url).searchParams.get('limit')).toBe('25');
   });
 
   it('reads streamed task events while tracing and cancelling the request', async () => {
@@ -355,6 +402,44 @@ describe('typed Portal API client', () => {
     expect([request!.method, new URL(request!.url).pathname, new URL(request!.url).search]).toEqual([
       'GET', '/api/personal-data/memory/global/history', '?limit=25&cursor=signed-history-cursor',
     ]);
+  });
+
+  it('records a final Task result read against its exact published message anchor', async () => {
+    let request: Request | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      request = new Request(new URL(typeof input === 'string' ? input : input.toString(), window.location.origin), init);
+      return new Response(null, { status: 204 });
+    }));
+
+    await portalApi.recordConversationResultReadReceipt({
+      conversation_id: 'c1234567', task_id: 'q1234567', task_revision: 4, message_id: 'm1234567',
+    });
+
+    expect([request!.method, new URL(request!.url).pathname]).toEqual(['POST', '/api/conversation-result-read-receipts']);
+    expect(request!.headers.get('Content-Type')).toBe('application/json');
+    expect(await request!.json()).toEqual({
+      conversation_id: 'c1234567', task_id: 'q1234567', task_revision: 4, message_id: 'm1234567',
+    });
+    expect(request!.credentials).toBe('include');
+  });
+
+  it('confirms a final Task result only through the explicit confirmation endpoint', async () => {
+    let request: Request | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      request = new Request(new URL(typeof input === 'string' ? input : input.toString(), window.location.origin), init);
+      return new Response(null, { status: 204 });
+    }));
+
+    await portalApi.confirmConversationResult({
+      conversation_id: 'c1234567', task_id: 'q1234567', task_revision: 4, message_id: 'm1234567',
+    });
+
+    expect([request!.method, new URL(request!.url).pathname]).toEqual(['POST', '/api/conversation-result-confirmations']);
+    expect(request!.headers.get('Content-Type')).toBe('application/json');
+    expect(await request!.json()).toEqual({
+      conversation_id: 'c1234567', task_id: 'q1234567', task_revision: 4, message_id: 'm1234567',
+    });
+    expect(request!.credentials).toBe('include');
   });
 
   it('sends only the username and password during registration', async () => {
@@ -1068,7 +1153,7 @@ describe('typed Portal API client', () => {
     expect(requests[4]?.headers.get('Idempotency-Key')).toBe('task-submit-key-001');
     expect(requests[5]?.headers.get('Idempotency-Key')).toBe('task-message-key-001');
     expect(requests[3]?.headers.get('X-Morde-Service-Instance-ID')).toBe(serviceID);
-    expect(requests[3]?.headers.get('X-Morde-Conversation-Message-Kinds')).toBe('task_start_plan');
+    expect(requests[3]?.headers.get('X-Morde-Conversation-Message-Kinds')).toBe('task_start_plan,task_progress');
     expect(requests[5]?.headers.get('X-Morde-Service-Instance-ID')).toBe(serviceID);
     expect(requests[3]?.headers.get('X-Morde-Actor-ID')).toBe('u1234567');
     expect(requests[5]?.headers.get('X-Morde-Actor-ID')).toBe('u1234567');
@@ -1079,7 +1164,7 @@ describe('typed Portal API client', () => {
     expect(requests.every((request) => request.credentials === 'include')).toBe(true);
   });
 
-  it('opts in to task-start plan messages for project conversation history', async () => {
+  it('opts in to task-start plan and progress messages for project conversation history', async () => {
     let request: Request | undefined;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       request = new Request(input, init);
@@ -1088,7 +1173,7 @@ describe('typed Portal API client', () => {
 
     await projectApi.projectConversationMessages('j1234567', 'c2345678');
 
-    expect(request?.headers.get('X-Morde-Conversation-Message-Kinds')).toBe('task_start_plan');
+    expect(request?.headers.get('X-Morde-Conversation-Message-Kinds')).toBe('task_start_plan,task_progress');
   });
 
   it('loads every page of active tasks for a conversation', async () => {
@@ -1241,5 +1326,40 @@ describe('typed Portal API client', () => {
     expect([request!.method, new URL(request!.url).pathname, new URL(request!.url).search]).toEqual(['POST', '/api/mcp/connectors/k1234567/oauth/authorize', '']);
     expect(await request!.json()).toEqual({ expected_revision: 4, client_id: 'local-client', client_secret: 'local-client-secret' });
     expect(request!.credentials).toBe('include');
+  });
+
+  it('reads, creates and revision-fences imported skill shares with idempotency keys', async () => {
+    const share: components['schemas']['PersonalSkillShare'] = {
+      share_id: 'ss_1234567', skill_id: 'si_1234567', version: 4, digest: 'a'.repeat(64),
+      name: '发布检查', description: '核对发布步骤', project_id: 'j1234567', member_id: 'u1234567',
+      state: 'active', available: true, revision: 3, created_at: '2026-12-08T00:00:00Z', updated_at: '2026-12-08T00:00:00Z',
+      revoked_at: null, replay: false,
+    };
+    const requests: Request[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? new Request(input, init)
+        : new Request(new URL(String(input), window.location.origin), init);
+      requests.push(request);
+      if (request.method === 'GET') return Response.json([share], { headers: { 'Cache-Control': 'no-store' } });
+      if (request.method === 'POST') return Response.json(share);
+      return Response.json({ ...share, state: 'revoked', available: false, revision: 4, revoked_at: '2026-12-08T00:01:00Z' });
+    }));
+
+    const body: components['schemas']['PersonalSkillShareCreateRequest'] = {
+      version: 4, expected_skill_revision: 8, project_id: 'j1234567', member_id: 'u1234567',
+    };
+    await expect(portalApi.personalSkillShares('si_1234567')).resolves.toEqual([share]);
+    await expect(portalApi.sharePersonalSkill('si_1234567', body, 'share-key-0001')).resolves.toEqual(share);
+    await expect(portalApi.revokePersonalSkillShare('si_1234567', 'ss_1234567', 3))
+      .resolves.toMatchObject({ state: 'revoked', revision: 4 });
+
+    expect(requests.map((request) => [request.method, new URL(request.url).pathname])).toEqual([
+      ['GET', '/api/skills/si_1234567/shares'], ['POST', '/api/skills/si_1234567/shares'],
+      ['DELETE', '/api/skills/si_1234567/shares/ss_1234567'],
+    ]);
+    expect(requests[0]?.cache).toBe('no-store');
+    expect(requests[1]?.headers.get('Idempotency-Key')).toBe('share-key-0001');
+    expect(await requests[1]?.json()).toEqual(body);
+    expect(await requests[2]?.json()).toEqual({ expected_revision: 3 });
   });
 });

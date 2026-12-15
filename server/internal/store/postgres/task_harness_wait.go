@@ -296,17 +296,28 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='waiting'`, task
 				return nil
 			}
 		}
-		if taskRow.UsageActiveSeconds >= int64(taskRow.BudgetActiveSeconds) ||
-			taskRow.UsageToolCalls >= int64(taskRow.BudgetToolCalls) {
-			return domain.NewError(domain.CodeQuotaExceeded, "task budget exhausted before harness wait resume")
+		if taskRow.UsageActiveSeconds >= int64(taskRow.BudgetActiveSeconds) {
+			if _, err := tx.Exec(ctx, `UPDATE task_harness_waits SET state='superseded',updated_at=clock_timestamp()
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='waiting'`, taskID, revision, waitSeq); err != nil {
+				return fmt.Errorf("supersede exhausted harness wait: %w", err)
+			}
+			return parkTaskForActiveTimeBudget(ctx, tx, taskRow, taskRow.UsageActiveSeconds)
+		}
+		if taskRow.UsageToolCalls >= int64(taskRow.BudgetToolCalls) {
+			return domain.NewError(domain.CodeQuotaExceeded, "task tool-call budget exhausted before harness wait resume")
 		}
 		var conversationContext *task.ConversationContext
 		if taskRow.CheckpointThroughSeq < 0 || (!taskRow.ProjectID.Valid && taskRow.InitiatorID == taskRow.OwnerID) {
-			conversationContext, err = readTaskConversationContext(ctx, tx, rowTaskDomain(taskRow))
+			conversationContext, err = readTaskConversationContext(ctx, tx, rowTaskDomain(taskRow), s.operationResultSealer.Load())
 			if errors.Is(err, errTaskContextSnapshotUnavailable) {
 				const explanation = "此任务的历史上下文无法恢复，请重新发送消息。"
-				if _, err := tx.Exec(ctx, `UPDATE tasks SET result=CASE WHEN result='' THEN $3 ELSE result || E'\n\n' || $3 END
-WHERE id=$1 AND owner_id=$2`, taskID, taskOwnerID, explanation); err != nil {
+				resultProjection, protectErr := s.appendTaskAssistantResultInTx(ctx, tx, taskOwnerID, taskRow.ID,
+					taskRow.ConversationID, taskRow.CurrentRevision, taskRow.CurrentStep, taskRow.Result, explanation)
+				if protectErr != nil {
+					return fmt.Errorf("protect unavailable conversation snapshot result: %w", protectErr)
+				}
+				if _, err := tx.Exec(ctx, `UPDATE tasks SET result=$3
+WHERE id=$1 AND owner_id=$2`, taskID, taskOwnerID, resultProjection); err != nil {
 					return fmt.Errorf("record unavailable conversation snapshot: %w", err)
 				}
 				if err := requestTaskCancellationForAuthorization(ctx, tx, taskID, taskOwnerID); err != nil {
@@ -371,6 +382,9 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='waiting'`, task
 				return err
 			}
 		}
+		if err := closeTaskActiveTimeIntervalInTx(ctx, tx, taskID, nil); err != nil {
+			return err
+		}
 		var operationKeys []string
 		rows, err := tx.Query(ctx, `SELECT operation_key FROM task_operations WHERE task_id=$1 AND status='unknown' AND lease_version=$2 ORDER BY operation_key`, taskID, newVersion)
 		if err != nil {
@@ -389,13 +403,18 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='waiting'`, task
 			return fmt.Errorf("read recovered operations: %w", err)
 		}
 		rows.Close()
+		remainingSeconds := int64(taskRow.BudgetActiveSeconds) - taskRow.UsageActiveSeconds
+		claimLeaseMillis := leaseMillis
+		if remainingMillis := remainingSeconds * 1000; remainingMillis < claimLeaseMillis {
+			claimLeaseMillis = remainingMillis
+		}
 		var eventSequence int64
 		err = tx.QueryRow(ctx, `UPDATE tasks SET status='running', waiting_reason='', lease_owner=$2, lease_version=$3,
-lease_expires_at=clock_timestamp()+($4::bigint * interval '1 millisecond'),
-runtime_lease_safe_after=GREATEST(COALESCE(runtime_lease_safe_after, '-infinity'::timestamptz), clock_timestamp()+($4::bigint * interval '1 millisecond')),
-updated_at=clock_timestamp(),
+ active_time_accounted_until=$5, active_time_attempt_started_at=NULL, lease_expires_at=$5::timestamptz+($4::bigint * interval '1 millisecond'),
+runtime_lease_safe_after=GREATEST(COALESCE(runtime_lease_safe_after, '-infinity'::timestamptz), $5::timestamptz+($4::bigint * interval '1 millisecond')),
+updated_at=$5,
 event_seq=event_seq+1
-WHERE id=$1 AND current_revision=desired_revision RETURNING event_seq`, taskID, request.Worker, newVersion, leaseMillis).Scan(&eventSequence)
+WHERE id=$1 AND current_revision=desired_revision RETURNING event_seq`, taskID, request.Worker, newVersion, claimLeaseMillis, now).Scan(&eventSequence)
 		if err != nil {
 			return fmt.Errorf("set task lease for harness wait resume: %w", err)
 		}

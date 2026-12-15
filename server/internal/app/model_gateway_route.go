@@ -140,13 +140,7 @@ func (s *ModelGatewayService) CompleteConversationSummaryModel(ctx context.Conte
 	if err != nil {
 		return ModelResponse{}, err
 	}
-	if !validConversationSummaryIdentity(fence.Identity) ||
-		fence.Identity.ServiceInstanceID != claimIdentity.ServiceInstanceID || fence.Identity.OwnerID != claimIdentity.OwnerID ||
-		fence.Identity.ActorID != claimIdentity.ActorID || fence.Identity.ConversationID != claimIdentity.ConversationID ||
-		fence.Identity.ScopeKind != claimIdentity.ScopeKind || fence.Identity.ScopeID != claimIdentity.ScopeID ||
-		fence.Identity.AuthorizationVersion != claimIdentity.AuthorizationVersion ||
-		(fence.Identity.ScopeKind == ConversationSummaryPersonalScope && fence.Identity.ScopeVersion != 0) ||
-		(fence.Identity.ScopeKind == ConversationSummaryProjectScope && fence.Identity.ScopeVersion < 1) {
+	if !ConversationSummaryIdentityMatchesClaim(fence.Identity, claimIdentity) || !validConversationSummaryIdentity(fence.Identity) {
 		return ModelResponse{}, domain.NewError(domain.CodeConflict, "conversation summary authorization identity changed")
 	}
 	if err := validateGatewayModelInput(request.Input, nil); err != nil {
@@ -448,7 +442,8 @@ func legacyConversationRouteModelRequest(value ConversationRouteContext, request
 	if err != nil {
 		return ModelRequest{}, domain.InvalidArgument("route_context", "legacy route request cannot be encoded")
 	}
-	request.Instructions = legacyConversationRouteInstructions + "\n\n" + conversationRouteAcknowledgementInstructions
+	request.Instructions = legacyConversationRouteInstructions + "\n\n" + conversationRouteAcknowledgementInstructions +
+		"\n\n" + conversationRouteReplyInstructions
 	directToolContextEligible := ConversationRouteDirectToolContextEligible(value)
 	if directToolContextEligible {
 		request.Instructions += "\n\n" + conversationRouteDirectToolInstructions
@@ -602,7 +597,7 @@ func (s *ModelGatewayService) ClassifyConversationRoute(ctx context.Context, cla
 	call := ModelCallReservation{Source: ModelCallRoute, Route: &ConversationRouteModelFence{Claim: claim, Context: value},
 		ProjectID: claim.Input.ProjectID, PersonalModel: endpoint.Personal, OwnerID: value.ActorID,
 		ModelID: value.ModelID, ProviderModel: endpoint.Endpoint.ModelID, ConnectionVersion: endpoint.Version,
-		CallID: callID, RequestDigest: digest, ReservedTokens: reserve}
+		CallID: callID, RequestDigest: digest, ReservedTokens: reserve, InteractiveModelCallReserve: s.interactiveModelCallReserve}
 	if request.MaxOutputTokens != legacyRequest.MaxOutputTokens || request.DisableThinking != legacyRequest.DisableThinking || request.JSONMode != legacyRequest.JSONMode {
 		// Reuse a previously settled review across the budget migration. Never
 		// redispatch an old call with unresolved usage or use its old reserve.
@@ -768,7 +763,8 @@ func (s *ModelGatewayService) CompleteConversationCoordinatorModel(ctx context.C
 	call := ModelCallReservation{Source: ModelCallRoute, Route: &ConversationRouteModelFence{Claim: claim, Context: value},
 		ProjectID: claim.Input.ProjectID, PersonalModel: endpoint.Personal, OwnerID: value.ActorID,
 		ModelID: value.ModelID, ProviderModel: endpoint.Endpoint.ModelID, ConnectionVersion: endpoint.Version,
-		CallID: callID, RequestDigest: digest, LegacyCallID: legacyCallID, LegacyDigest: legacyDigest, ReservedTokens: reserve}
+		CallID: callID, RequestDigest: digest, LegacyCallID: legacyCallID, LegacyDigest: legacyDigest, ReservedTokens: reserve,
+		InteractiveModelCallReserve: s.interactiveModelCallReserve}
 	prior, err := store.PrepareConversationRouteModelCall(ctx, call, nil)
 	if errors.Is(err, ErrRouteProjectReservationRequired) {
 		projectReservation, rateErr := s.routeProjectReservation(ctx, call, request)

@@ -116,7 +116,8 @@ func (s *ModelGatewayService) GenerateConversationLongReply(ctx context.Context,
 		call := ModelCallReservation{Source: ModelCallRoute, Route: &ConversationRouteModelFence{Claim: claim, Context: value},
 			ProjectID: claim.Input.ProjectID, PersonalModel: endpoint.Personal, OwnerID: value.ActorID,
 			ModelID: value.ModelID, ProviderModel: endpoint.Endpoint.ModelID, ConnectionVersion: endpoint.Version,
-			CallID: callID, RequestDigest: digest, ReservedTokens: reserve, RouteOutputBudget: plan}
+			CallID: callID, RequestDigest: digest, ReservedTokens: reserve, RouteOutputBudget: plan,
+			InteractiveModelCallReserve: s.interactiveModelCallReserve}
 		return request, call, nil
 	}
 	// A successful full reservation already proves the selected send cap fits;

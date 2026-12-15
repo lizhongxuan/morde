@@ -438,6 +438,7 @@ type workerApplicationAdapter struct {
 	workspaceBlockGC             *app.WorkspaceBlockGarbageCollector
 	workspaceSyncNodeProvisioner *worker.WorkspaceSyncNodeProvisioner
 	modelBudgetCapacityWaits     app.TaskModelBudgetCapacityWaitStore
+	interactiveModelCallReserve  int32
 	hostUsage                    *app.HostUsageService
 	logger                       *zap.Logger
 }
@@ -453,7 +454,8 @@ func (a workerApplicationAdapter) Reconcile(ctx context.Context) (map[string]int
 	actions, reconcileErr := a.WorkerApp.Reconcile(ctx)
 	var modelBudgetCapacityErr error
 	if a.modelBudgetCapacityWaits != nil {
-		stats, err := a.modelBudgetCapacityWaits.ReconcileTaskModelBudgetCapacityWaits(ctx, app.TaskModelBudgetCapacityReconcileBatchSize)
+		stats, err := a.modelBudgetCapacityWaits.ReconcileTaskModelBudgetCapacityWaits(ctx,
+			app.TaskModelBudgetCapacityReconcileBatchSize, a.interactiveModelCallReserve)
 		modelBudgetCapacityErr = err
 		if err == nil && (stats.Requeued > 0 || stats.Paused > 0 || stats.Discarded > 0 || stats.Deferred > 0) {
 			logger := a.logger

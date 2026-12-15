@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"morde/server/internal/domain/conversation"
+	"morde/server/internal/domain/eventtrigger"
 	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/schedule"
 	"morde/server/internal/domain/task"
@@ -119,6 +120,7 @@ type TaskOutcome struct {
 	TaskRevision int64
 	Kind         TaskOutcomeKind
 	MessageID    string
+	ConfirmedAt  *time.Time
 }
 
 type TaskK2Projection struct {
@@ -164,6 +166,8 @@ type TaskDetails struct {
 	ExternalWait                    *TaskExternalWaitOutcome
 	ValidationReplayEvidence        *TaskValidationReplayEvidence `json:"-"`
 	Billing                         *TaskBilling
+
+	ConversationDeliveryBlockedReason string
 }
 
 type TaskBilling struct {
@@ -202,17 +206,18 @@ type TaskCostSummary struct {
 }
 
 type TaskAgentExecution struct {
-	ID            string
-	ParentID      string
-	StepID        string
-	SpawnKey      string
-	DisplayName   string
-	TaskRevision  int64
-	Role          string
-	Status        string
-	ObservedAt    *time.Time
-	ActivityPhase string
-	ActivityState string
+	ID                   string
+	ParentID             string
+	StepID               string
+	SpawnKey             string
+	DisplayName          string
+	TaskRevision         int64
+	Role                 string
+	Status               string
+	ObservedAt           *time.Time
+	ActivityProgressedAt *time.Time
+	ActivityPhase        string
+	ActivityState        string
 }
 
 const (
@@ -534,6 +539,45 @@ type IdempotencyRecord struct {
 	RelatedID   string
 }
 
+// TaskSubmissionSource binds an internally authorized Task submission to a
+// durable source occurrence. It records the source policy and request
+// fingerprints for idempotency and reconciliation; it does not grant execution
+// authority by itself.
+type TaskSubmissionSource struct {
+	OwnerID              string
+	Kind                 string
+	SourceID             string
+	ReceiptID            string
+	SourceRevision       int64
+	SecretVersion        int64
+	Protocol             eventtrigger.WebhookProtocol
+	EventType            string
+	PayloadSHA256        []byte
+	RequestSHA256        []byte
+	TargetConversationID string
+	TargetHostID         string
+	TargetModelID        string
+	AllowedTools         []string
+	ResourceIDs          []string
+	PermissionSHA256     []byte
+	WorkerID             string
+	LeaseVersion         int64
+}
+
+// TaskSubmissionSourceReader resolves only a durable source identity and its
+// Task result. Callers must still verify that the result matches the receipt
+// they are reconciling.
+type TaskSubmissionSourceReader interface {
+	GetTaskSubmissionSource(context.Context, string, string, string) (TaskSubmissionSource, TaskSubmissionResult, bool, error)
+}
+
+// TaskSubmissionSourceTaskReader exposes the immutable tool/resource ceiling
+// for one source-created Task. Runtime admission separately rechecks that the
+// source trigger is still active.
+type TaskSubmissionSourceTaskReader interface {
+	GetTaskSubmissionSourceByTask(context.Context, string, string) (TaskSubmissionSource, bool, error)
+}
+
 type TaskSubmission struct {
 	Conversation                *conversation.Conversation
 	Task                        task.Task
@@ -544,6 +588,7 @@ type TaskSubmission struct {
 	BatchItems                  []task.BatchItem
 	MCPConnectorIDs             []string
 	Idempotency                 IdempotencyRecord
+	Source                      *TaskSubmissionSource
 }
 
 type TaskSubmissionResult struct {
@@ -657,6 +702,13 @@ type CloudDSHSkillReadCommit struct {
 	SkillVersion          string
 	PersonalSkillRevision int64
 	BundleVersion         string
+	SkillSource           string
+	SkillOwnerID          string
+	SkillImportVersion    int64
+	SkillDigest           string
+	SkillShareID          string
+	ProjectID             string
+	InitiatorID           string
 	SourceRef             string
 	ContentSHA256         string
 	OutputSHA256          string
@@ -736,6 +788,8 @@ type TaskEventPage struct {
 	Status          task.Status
 	CurrentSequence int64
 	Items           []task.Event
+
+	ConversationDeliveryBlockedReason string
 }
 
 type TaskWorkspaceViewDeletion struct {
@@ -776,6 +830,39 @@ type TaskReader interface {
 // the same existing transaction.
 type TaskProgressStore interface {
 	CommitTaskProgress(context.Context, TaskProgress) (task.Event, error)
+}
+
+// TaskProgressMessageFactReference is the verified identity of a committed,
+// user-readable Task activity fact. The Store revalidates every field against
+// its source event and step before it persists a chat message.
+type TaskProgressMessageFactReference struct {
+	RecordID       string
+	TaskID         string
+	AgentSessionID string
+	EventSequence  int64
+	StepID         string
+	CallID         string
+	TaskRevision   int64
+}
+
+// TaskProgressMessageCommit binds one user-facing stage update to the exact
+// root DSH tool call and to its cited activity facts.
+type TaskProgressMessageCommit struct {
+	Fence    ModelTaskFence
+	CallID   string
+	Summary  string
+	FactRefs []TaskProgressMessageFactReference
+}
+
+type TaskProgressMessageResult struct {
+	MessageID string
+	Replayed  bool
+}
+
+// TaskProgressMessageStore persists the protected assistant message, source
+// and call receipts, and task.message event atomically.
+type TaskProgressMessageStore interface {
+	CommitTaskProgressMessage(context.Context, TaskProgressMessageCommit) (TaskProgressMessageResult, error)
 }
 
 // TaskOperationStore is the durable ledger used to dispatch and reconcile work.

@@ -753,7 +753,7 @@ FROM account_agent_runtimes WHERE service_instance_id=$1::uuid AND owner_id=$2`,
 		executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 			ToolCapabilities: toolCapabilities, SupervisorID: "supervisor-test", AccountRuntimes: manager,
 			Instances: instances, Checkpoints: checkpoints, Models: dshModels,
-			Tools: taskTools, Children: taskChildren, Completion: toolBroker,
+			Tools: taskTools, Children: taskChildren, SummarySealer: sealer, Completion: toolBroker,
 		})
 		if err != nil {
 			t.Fatal(err)

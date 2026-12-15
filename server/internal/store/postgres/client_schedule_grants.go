@@ -46,9 +46,9 @@ WHERE s.owner_id=$1 AND s.auth_kind='client' AND s.auth_client_installation_id=$
   )`, principal.UserID, principal.ClientInstallationID, token.ID); err != nil {
 			return fmt.Errorf("move schedules to renewed grant: %w", err)
 		}
-		if _, err := tx.Exec(ctx, `UPDATE tokens SET revoked_at=COALESCE(revoked_at,clock_timestamp())
+		if err := revokeTokensWithPrivacyRecordInTx(ctx, tx, principal.UserID, `UPDATE tokens SET revoked_at=COALESCE(revoked_at,clock_timestamp())
 WHERE owner_id=$1 AND client_installation_id=$2 AND kind='client'
-  AND scopes=ARRAY['schedule:read','schedule:manage']::text[] AND revoked_at IS NULL AND id<>$3`,
+  AND scopes=ARRAY['schedule:read','schedule:manage']::text[] AND revoked_at IS NULL AND id<>$3 RETURNING id`,
 			principal.UserID, principal.ClientInstallationID, token.ID); err != nil {
 			return fmt.Errorf("rotate client schedule grants: %w", err)
 		}
@@ -71,9 +71,9 @@ func (s *Store) RevokeClientScheduleGrants(ctx context.Context, principal identi
 		if err := validateScheduleGrantPrincipalInTx(ctx, tx, principal); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE tokens SET revoked_at=COALESCE(revoked_at,clock_timestamp())
+		if err := revokeTokensWithPrivacyRecordInTx(ctx, tx, principal.UserID, `UPDATE tokens SET revoked_at=COALESCE(revoked_at,clock_timestamp())
 WHERE owner_id=$1 AND client_installation_id=$2 AND kind='client'
-  AND scopes=ARRAY['schedule:read','schedule:manage']::text[] AND revoked_at IS NULL`, principal.UserID, principal.ClientInstallationID); err != nil {
+  AND scopes=ARRAY['schedule:read','schedule:manage']::text[] AND revoked_at IS NULL RETURNING id`, principal.UserID, principal.ClientInstallationID); err != nil {
 			return fmt.Errorf("revoke client schedule grants: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO audit_logs(actor_id,actor_kind,action,target)

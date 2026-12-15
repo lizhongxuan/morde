@@ -159,7 +159,7 @@ FOR UPDATE`, value.ID, value.OwnerID, value.InitiatorID, value.ProjectID, value.
 		if err := lockProjectRecoveryResources(ctx, tx, row); err != nil {
 			return err
 		}
-		result, err = readTaskConversationContextWithProjectLock(ctx, tx, current, true)
+		result, err = readTaskConversationContextWithProjectLock(ctx, tx, current, true, s.operationResultSealer.Load())
 		return err
 	})
 	if err != nil {
@@ -201,9 +201,12 @@ FOR UPDATE`, value.ID, value.OwnerID, value.InitiatorID, value.ProjectID, value.
 		if err != nil {
 			return fmt.Errorf("generate project recovery stop request: %w", err)
 		}
+		if err := closeTaskActiveTimeIntervalInTx(ctx, tx, value.ID, nil); err != nil {
+			return err
+		}
 		var sequence int64
 		err = tx.QueryRow(ctx, `UPDATE tasks SET status='pausing',waiting_reason='project_recovery_unavailable',
-lease_version=lease_version+1,lease_owner='',lease_expires_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()
+`+taskSettleActiveTimeAndClearAssignment+`,lease_version=lease_version+1,lease_owner='',lease_expires_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 AND status='running' AND lease_owner=$3 AND lease_version=$4 RETURNING event_seq`,
 			value.ID, value.OwnerID, value.Lease.Owner, value.Lease.Version).Scan(&sequence)
 		if err != nil {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -11,6 +13,7 @@ import (
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
 	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/project"
 	"morde/server/internal/domain/task"
 )
@@ -18,10 +21,108 @@ import (
 const taskExperienceMaxAge = 30 * 24 * time.Hour
 const taskExperienceMaxMethodBytes = 1200
 
-// This is a shadow-stage candidate, not a preference or a chat memory.
-// The existing Task and its checked result remain the source of truth. Store
-// only the reference: neither the method nor the result is duplicated here.
-// No runtime tool, prompt injection, or automatic capture is enabled.
+var taskExperienceOneTimeExceptionPhrases = []string{
+	"仅此一次", "只此一次", "只允许这一次", "只允许本次", "仅适用于本次任务", "仅适用于当前任务",
+	"仅限本次使用", "本次例外", "这次例外", "这次破例", "此次破例", "临时例外", "一次性例外", "本次特殊处理",
+	"only this time", "just this once", "one-time exception", "one time exception", "one-off exception",
+	"temporary exception", "exception for this task", "for this task only", "for this run only", "not a general rule",
+}
+
+type TaskExperienceSkillCandidateService struct {
+	tasks    taskExperienceCandidateTaskReader
+	shadow   taskExperienceCandidateShadow
+	personal *PersonalMutationService
+}
+
+type taskExperienceCandidateTaskReader interface {
+	Get(context.Context, identity.Principal, string) (TaskDetails, error)
+}
+
+type taskExperienceCandidateShadow interface {
+	CaptureVerified(context.Context, identity.Principal, TaskExperienceScope, string, string) (TaskExperienceRecord, string, bool, error)
+}
+
+func NewTaskExperienceSkillCandidateService(tasks taskExperienceCandidateTaskReader, shadow taskExperienceCandidateShadow,
+	personalData *PersonalMutationService) (*TaskExperienceSkillCandidateService, error) {
+	if tasks == nil || shadow == nil || personalData == nil {
+		return nil, domain.NewError(domain.CodeInvalidArgument, "task experience candidate dependencies are required")
+	}
+	return &TaskExperienceSkillCandidateService{tasks: tasks, shadow: shadow, personal: personalData}, nil
+}
+
+// CreateCandidate is called only by the user's explicit action on a completed
+// Task. The client selects a verified claim; all identity and text are derived
+// again from the authorized, currently published Task result.
+func (s *TaskExperienceSkillCandidateService) CreateCandidate(ctx context.Context, principal identity.Principal,
+	taskID, claimID, mutationID string) (personal.Object, error) {
+	if s == nil || ctx == nil || ctx.Err() != nil || !domain.ValidTaskID(taskID) {
+		return personal.Object{}, domain.NewError(domain.CodeNotFound, "task not found")
+	}
+	details, err := s.tasks.Get(ctx, principal, taskID)
+	if err != nil {
+		return personal.Object{}, err
+	}
+	value := details.Task
+	if details.ReadRestricted || value.InternalTool || value.ProjectID != "" || value.OwnerID != principal.UserID ||
+		value.InitiatorID != principal.UserID || !domain.ValidConversationID(value.ConversationID) {
+		return personal.Object{}, domain.NewError(domain.CodeForbidden, "only a personal Task result can create a Skill candidate")
+	}
+	scope := TaskExperienceScope{AccountID: principal.UserID, ConversationID: value.ConversationID}
+	entry, method, ok, err := s.shadow.CaptureVerified(ctx, principal, scope, taskID, claimID)
+	if err != nil {
+		return personal.Object{}, err
+	}
+	if !ok {
+		return personal.Object{}, domain.NewError(domain.CodeConflict, "Task result is not a current published validation source")
+	}
+	source := personal.SkillCandidateSource{
+		Kind: personal.SkillCandidateSourceTaskValidationResult, TaskID: entry.Evidence.TaskID,
+		ConversationID: entry.Scope.ConversationID, TaskRevision: entry.Evidence.TaskRevision,
+		ResultSequence: entry.Evidence.ResultSequence, ResultSHA256: entry.Evidence.ResultSHA256,
+		MessageID: entry.Evidence.MessageID, ClaimID: entry.Evidence.ClaimID, ShadowVersion: entry.Version,
+	}
+	if !personal.ValidSkillCandidateSource(source) {
+		return personal.Object{}, domain.NewError(domain.CodeInternal, "verified Task source identity is invalid")
+	}
+	objectID := taskExperienceSkillCandidateID(principal.UserID, source)
+	body := personal.SkillCandidateBody{
+		Scope: "personal", Status: personal.SkillCandidatePending,
+		Name: "已验证任务方法", Description: "来自已完成且通过核验的任务结果；审阅后才会启用。",
+		Content: method, Source: &source,
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return personal.Object{}, fmt.Errorf("encode task experience candidate: %w", err)
+	}
+	if existing, readErr := s.personal.GetPersonalObject(ctx, principal, personal.ObjectTypeSkillCandidate, objectID); readErr == nil {
+		var previous personal.SkillCandidateBody
+		if existing.ObjectType != personal.ObjectTypeSkillCandidate || existing.ObjectID != objectID ||
+			personal.ValidateObjectBody(existing.ObjectType, existing.ObjectID, existing.Body) != nil || json.Unmarshal(existing.Body, &previous) != nil ||
+			previous.Source == nil || *previous.Source != source {
+			return personal.Object{}, domain.NewError(domain.CodeConflict, "Task source already has a different Skill candidate")
+		}
+		return existing, nil
+	} else if domain.CodeOf(readErr) != domain.CodeNotFound {
+		return personal.Object{}, readErr
+	}
+	return s.personal.createTaskExperienceSkillCandidate(ctx, principal, PersonalMutationCommand{
+		MutationID: mutationID, ObjectType: personal.ObjectTypeSkillCandidate, ObjectID: objectID,
+		BaseRevision: 0, Body: encoded,
+	})
+}
+
+func taskExperienceSkillCandidateID(ownerID string, source personal.SkillCandidateSource) string {
+	identity := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%s", ownerID, source.TaskID, source.TaskRevision,
+		source.ResultSequence, source.ClaimID)
+	digest := sha256.Sum256([]byte(identity))
+	return "sk_" + hex.EncodeToString(digest[:4])
+}
+
+// This row stores only the source reference, not method or result content.
+// It does not auto-recall or inject Task process into DSH. The separate
+// PersonalData Skill candidate is created only by explicit user action; only
+// an explicitly activated Skill is served by the existing Skill read tool,
+// which revalidates this reference before returning the method.
 type taskExperienceCandidate struct {
 	Scope      taskExperienceScope
 	Evidence   taskExperienceEvidence
@@ -79,10 +180,30 @@ func (s *TaskService) readTaskExperienceDetails(ctx context.Context, principal i
 
 func resolveTaskExperiencePublishedMessage(ctx context.Context, store TaskConversationMessageStore, principal identity.Principal,
 	scope taskExperienceScope, details TaskDetails) (TaskDetails, error) {
-	value, snapshot := details.Task, details.AssistantMessage
-	if details.ReadRestricted || snapshot == nil || !domain.ValidMessageID(snapshot.Message.ID) ||
-		scope.AccountID != principal.UserID || value.OwnerID != scope.AccountID || value.InitiatorID != scope.AccountID ||
-		value.ProjectID != scope.ProjectID || value.ConversationID != scope.ConversationID {
+	value := details.Task
+	if details.ReadRestricted || scope.AccountID != principal.UserID || value.OwnerID != scope.AccountID ||
+		value.InitiatorID != scope.AccountID || value.ProjectID != scope.ProjectID || value.ConversationID != scope.ConversationID {
+		return TaskDetails{}, nil
+	}
+	snapshot := details.AssistantMessage
+	messageID := ""
+	if outcome := details.Outcome; outcome != nil && details.ResultMessagePublished && outcome.Kind == TaskOutcomeKindFinal &&
+		value.CurrentRevision != nil && value.DesiredRevision != nil && *value.CurrentRevision == *value.DesiredRevision &&
+		outcome.TaskRevision == *value.CurrentRevision && details.ValidationEvidence != nil &&
+		details.ValidationEvidence.TaskRevision == outcome.TaskRevision && details.ValidationEvidence.EventSequence > 0 &&
+		domain.ValidMessageID(outcome.MessageID) {
+		// Routed Task results are published through the formal outcome slot. That
+		// message can differ from the streamed Task snapshot (or the Task may have
+		// no streamed snapshot), so bind the source to the exact published outcome
+		// while keeping claim offsets and the result digest tied to Task.Result.
+		revision, sequence := outcome.TaskRevision, details.ValidationEvidence.EventSequence
+		snapshot = &AssistantMessageSnapshot{Status: AssistantMessageCompleted,
+			TaskRevision: &revision, ResultEventSequence: &sequence}
+		messageID = outcome.MessageID
+	} else if snapshot != nil && domain.ValidMessageID(snapshot.Message.ID) {
+		messageID = snapshot.Message.ID
+	}
+	if snapshot == nil || !domain.ValidMessageID(messageID) {
 		return TaskDetails{}, nil
 	}
 	cursor := ""
@@ -99,7 +220,7 @@ func resolveTaskExperiencePublishedMessage(ctx context.Context, store TaskConver
 			return TaskDetails{}, err
 		}
 		for _, message := range messages.Items {
-			if message.ID == snapshot.Message.ID {
+			if message.ID == messageID {
 				resolved := *snapshot
 				resolved.Message = message
 				details.AssistantMessage = &resolved
@@ -158,9 +279,15 @@ func taskExperienceSource(details TaskDetails, scope taskExperienceScope, claimI
 		return taskExperienceEvidence{}, "", false
 	}
 	msg := snapshot.Message
+	formalOutcomeMessage := details.ResultMessagePublished && details.Outcome != nil &&
+		details.Outcome.Kind == TaskOutcomeKindFinal && details.Outcome.MessageID == msg.ID &&
+		details.Outcome.TaskRevision == evidence.TaskRevision && value.CurrentRevision != nil &&
+		value.DesiredRevision != nil && *value.CurrentRevision == *value.DesiredRevision
 	digest := sha256.Sum256([]byte(value.Result))
-	if msg.Role != conversation.RoleAssistant || msg.OwnerID != scope.AccountID || msg.ActorID != scope.AccountID || msg.TaskID != value.ID ||
-		msg.ConversationID != scope.ConversationID || !domain.ValidMessageID(msg.ID) || msg.Content != value.Result ||
+	if msg.Role != conversation.RoleAssistant || msg.OwnerID != scope.AccountID || msg.ActorID != scope.AccountID ||
+		(msg.TaskID != value.ID && (!formalOutcomeMessage || msg.TaskID != "")) ||
+		msg.ConversationID != scope.ConversationID || !domain.ValidMessageID(msg.ID) ||
+		(msg.Content != value.Result && !formalOutcomeMessage) ||
 		msg.DeliveryStatus != conversation.DeliveryApplied || !taskExperienceOutputMatches(msg, evidence) ||
 		hex.EncodeToString(digest[:]) != evidence.ResultSHA256 {
 		return taskExperienceEvidence{}, "", false
@@ -183,7 +310,8 @@ func taskExperienceSource(details TaskDetails, scope taskExperienceScope, claimI
 			}
 		}
 		method = strings.TrimSpace(value.Result[claim.StartByte:claim.EndByte])
-		if method == "" || !utf8.ValidString(method) || cloudDSHHistoryCredentialPattern.MatchString(method) {
+		if method == "" || !utf8.ValidString(method) || cloudDSHHistoryCredentialPattern.MatchString(method) ||
+			taskExperienceContainsOneTimeException(method) {
 			return taskExperienceEvidence{}, "", false
 		}
 	}
@@ -194,6 +322,16 @@ func taskExperienceSource(details TaskDetails, scope taskExperienceScope, claimI
 		TaskID: value.ID, TaskRevision: evidence.TaskRevision, ResultSequence: evidence.EventSequence,
 		ResultSHA256: evidence.ResultSHA256, MessageID: msg.ID, ClaimID: claimID,
 	}, method, true
+}
+
+func taskExperienceContainsOneTimeException(method string) bool {
+	normalized := strings.ToLower(method)
+	for _, phrase := range taskExperienceOneTimeExceptionPhrases {
+		if strings.Contains(normalized, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // Older non-streaming final rows have no output fields. Only an exact

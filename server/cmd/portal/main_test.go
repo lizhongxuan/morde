@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -673,17 +675,20 @@ func TestModelUsageMetricsUseBoundedLabelsAndCountSettledUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	metrics.observe(app.ModelUsageObservation{Source: app.ModelCallTask, Known: true, InputTokens: 9, OutputTokens: 4})
-	metrics.observe(app.ModelUsageObservation{Source: app.ModelCallRoute, Known: false})
+	metrics.observe(app.ModelUsageObservation{Source: app.ModelCallTask, AgentRole: app.ModelUsageAgentRoleMain,
+		Duration: 250 * time.Millisecond, Known: true, InputTokens: 9, OutputTokens: 4})
+	metrics.observe(app.ModelUsageObservation{Source: app.ModelCallRoute, AgentRole: app.ModelUsageAgentRoleNotApplicable,
+		Duration: 500 * time.Millisecond, Known: false})
 	metrics.observe(app.ModelUsageObservation{Source: "untrusted-model-name", Known: true, InputTokens: 999})
 	response := httptest.NewRecorder()
 	metricsHandler(registry).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	body := response.Body.String()
 	for _, expected := range []string{
-		`cloudhost_model_usage_calls_total{source="task",usage_state="known"} 1`,
-		`cloudhost_model_usage_calls_total{source="route",usage_state="unknown"} 1`,
-		`cloudhost_model_usage_tokens_total{direction="input",source="task"} 9`,
-		`cloudhost_model_usage_tokens_total{direction="output",source="task"} 4`,
+		`cloudhost_model_usage_calls_total{agent_role="main",source="task",usage_state="known"} 1`,
+		`cloudhost_model_usage_calls_total{agent_role="not_applicable",source="route",usage_state="unknown"} 1`,
+		`cloudhost_model_usage_tokens_total{agent_role="main",direction="input",source="task"} 9`,
+		`cloudhost_model_usage_tokens_total{agent_role="main",direction="output",source="task"} 4`,
+		`cloudhost_model_usage_call_duration_seconds_count{agent_role="main",source="task",usage_state="known"} 1`,
 	} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("model metrics missing %q:\n%s", expected, body)
@@ -692,6 +697,102 @@ func TestModelUsageMetricsUseBoundedLabelsAndCountSettledUsage(t *testing.T) {
 	if strings.Contains(body, "untrusted-model-name") || strings.Contains(body, "999") {
 		t.Fatalf("unbounded model label escaped into metrics:\n%s", body)
 	}
+}
+
+func TestModelUsageMetricsSyntheticSixteenCallsAtFourLanes(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	metrics, err := newModelUsageMetrics(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const calls, lanes = 16, 4
+	durations := make([]time.Duration, calls)
+	observations := make([]app.ModelUsageObservation, calls)
+	var inputTokens, outputTokens int64
+	for index := 0; index < calls; index++ {
+		duration := time.Duration(index+1) * 100 * time.Millisecond
+		durations[index] = duration
+		role := app.ModelUsageAgentRoleMain
+		if index%2 == 1 {
+			role = app.ModelUsageAgentRoleSubagent
+		}
+		input, output := int64(index+1)*100, int64(index+1)*50
+		inputTokens += input
+		outputTokens += output
+		observations[index] = app.ModelUsageObservation{Source: app.ModelCallTask, AgentRole: role,
+			Duration: duration, Known: true, InputTokens: input, OutputTokens: output}
+	}
+	var group sync.WaitGroup
+	for lane := 0; lane < lanes; lane++ {
+		group.Add(1)
+		go func(lane int) {
+			defer group.Done()
+			for index := lane; index < calls; index += lanes {
+				metrics.observe(observations[index])
+			}
+		}(lane)
+	}
+	group.Wait()
+	metrics.observe(app.ModelUsageObservation{Source: app.ModelCallReview, AgentRole: app.ModelUsageAgentRoleNotApplicable,
+		Duration: 300 * time.Millisecond})
+	metrics.observe(app.ModelUsageObservation{Source: app.ModelCallTerminalDelivery, AgentRole: app.ModelUsageAgentRoleNotApplicable,
+		Duration: 400 * time.Millisecond})
+	response := httptest.NewRecorder()
+	metricsHandler(registry).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := response.Body.String()
+	for _, expected := range []string{
+		`cloudhost_model_usage_calls_total{agent_role="main",source="task",usage_state="known"} 8`,
+		`cloudhost_model_usage_calls_total{agent_role="subagent",source="task",usage_state="known"} 8`,
+		`cloudhost_model_usage_tokens_total{agent_role="main",direction="input",source="task"} 6400`,
+		`cloudhost_model_usage_tokens_total{agent_role="subagent",direction="input",source="task"} 7200`,
+		`cloudhost_model_usage_tokens_total{agent_role="main",direction="output",source="task"} 3200`,
+		`cloudhost_model_usage_tokens_total{agent_role="subagent",direction="output",source="task"} 3600`,
+		`cloudhost_model_usage_calls_total{agent_role="not_applicable",source="review",usage_state="unknown"} 1`,
+		`cloudhost_model_usage_calls_total{agent_role="not_applicable",source="terminal_delivery",usage_state="unknown"} 1`,
+	} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("synthetic model usage metrics missing %q:\n%s", expected, body)
+		}
+	}
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mainCount, subagentCount uint64
+	var mainDuration, subagentDuration float64
+	for _, family := range families {
+		if family.GetName() != "cloudhost_model_usage_call_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			labels := make(map[string]string, len(metric.GetLabel()))
+			for _, label := range metric.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if labels["source"] != "task" || labels["usage_state"] != "known" {
+				continue
+			}
+			switch labels["agent_role"] {
+			case "main":
+				mainCount, mainDuration = metric.GetHistogram().GetSampleCount(), metric.GetHistogram().GetSampleSum()
+			case "subagent":
+				subagentCount, subagentDuration = metric.GetHistogram().GetSampleCount(), metric.GetHistogram().GetSampleSum()
+			}
+		}
+	}
+	if mainCount != 8 || subagentCount != 8 || math.Abs(mainDuration-6.4) > 1e-9 || math.Abs(subagentDuration-7.2) > 1e-9 {
+		t.Fatalf("synthetic model duration histograms: main=%d/%.3f subagent=%d/%.3f",
+			mainCount, mainDuration, subagentCount, subagentDuration)
+	}
+	// Samples are generated in ascending 100 ms steps; nearest-rank p50/p95 are
+	// the 8th and 16th samples respectively.
+	p50 := durations[(calls*50+99)/100-1]
+	p95 := durations[(calls*95+99)/100-1]
+	if p50 != 800*time.Millisecond || p95 != 1600*time.Millisecond || inputTokens != 13_600 || outputTokens != 6_800 {
+		t.Fatalf("synthetic percentile/token calculation = p50:%s p95:%s input:%d output:%d", p50, p95, inputTokens, outputTokens)
+	}
+	t.Logf("local synthetic model sample: calls=%d lanes=%d input_tokens=%d output_tokens=%d provider_p50=%s provider_p95=%s",
+		calls, lanes, inputTokens, outputTokens, p50, p95)
 }
 
 func TestModelBudgetShadowMetricsUseBoundedLabelsAndKeepRouteOutOfLabels(t *testing.T) {

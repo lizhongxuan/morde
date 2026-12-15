@@ -171,7 +171,12 @@ VALUES ('p1234567',$1,'route test','http://127.0.0.1','test',decode(repeat('01',
 }
 
 func (f routeActionsTestFixture) receive(t *testing.T, clientID, content string, input app.ConversationRoutingInput) app.ConversationRouteClaim {
-	return f.receiveInConversation(t, f.conversation.ID, clientID, content, input)
+	return f.receiveVersion(t, f.conversation.ID, clientID, content, input, 1)
+}
+
+func (f routeActionsTestFixture) receiveMainAgent(t *testing.T, clientID, content string,
+	input app.ConversationRoutingInput) app.ConversationRouteClaim {
+	return f.receiveVersion(t, f.conversation.ID, clientID, content, input, app.ConversationRouteExecutionVersionMainAgent)
 }
 
 func TestConversationRoutePersistsValidatedWebResearchToolProfile(t *testing.T) {
@@ -195,7 +200,7 @@ func TestConversationRoutePersistsValidatedWebResearchToolProfile(t *testing.T) 
 	snapshot.Context.ModelID = claim.Input.ModelID
 	rawDecision := `{"action":"tool","tool_name":"morde_web_search","tool_arguments":{"query":"今天科技新闻","category":"news","time_range":"day"}}`
 	decision := app.ParseConversationRouteDecisionForContext(rawDecision, snapshot.Context)
-	if decision.Action != app.ConversationRouteNew || decision.AgentToolProfile != task.AgentToolProfileWebResearch {
+	if decision.Action != app.ConversationRouteNew || decision.AgentToolProfile != task.AgentToolProfileWebResearchParallel {
 		t.Fatalf("search route decision = %+v", decision)
 	}
 	if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, decision); err != nil {
@@ -203,7 +208,7 @@ func TestConversationRoutePersistsValidatedWebResearchToolProfile(t *testing.T) 
 	}
 	claimed, found, err := f.store.ClaimNextTask(ctx, "web-research-profile-worker", time.Minute)
 	if err != nil || !found || claimed.ConversationContext == nil ||
-		claimed.ConversationContext.AgentToolProfile != task.AgentToolProfileWebResearch {
+		claimed.ConversationContext.AgentToolProfile != task.AgentToolProfileWebResearchParallel {
 		t.Fatalf("claimed search Task profile = %+v found=%t err=%v", claimed.ConversationContext, found, err)
 	}
 	if claimed.Authorization.Kind != f.authorization.Kind || claimed.Authorization.TokenID != f.authorization.TokenID ||
@@ -244,6 +249,11 @@ func TestConversationRoutePersistsExplicitWebResearchProfile(t *testing.T) {
 
 func (f routeActionsTestFixture) receiveInConversation(t *testing.T, conversationID, clientID, content string,
 	input app.ConversationRoutingInput) app.ConversationRouteClaim {
+	return f.receiveVersion(t, conversationID, clientID, content, input, 1)
+}
+
+func (f routeActionsTestFixture) receiveVersion(t *testing.T, conversationID, clientID, content string,
+	input app.ConversationRoutingInput, executionVersion int16) app.ConversationRouteClaim {
 	t.Helper()
 	ctx := context.Background()
 	if f.projectID != "" {
@@ -259,6 +269,10 @@ func (f routeActionsTestFixture) receiveInConversation(t *testing.T, conversatio
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_message_routes SET execution_version=$2
+WHERE message_id=$1 AND state='pending'`, message.ID, executionVersion); err != nil {
+		t.Fatalf("set test conversation route execution version: %v", err)
 	}
 	claim, found, err := f.store.ClaimConversationRoute(ctx, "route-actions-test", time.Minute)
 	if err != nil || !found || claim.Message.ID != message.ID {
@@ -560,7 +574,7 @@ lease_expires_at=clock_timestamp()+interval '1 minute' WHERE id=$1`, taskID); er
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
+	if err := f.store.recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -606,7 +620,7 @@ lease_expires_at=clock_timestamp()+interval '1 minute' WHERE id=$1`, taskID); er
 			t.Fatal(err)
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
-		if err := recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
+		if err := f.store.recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Commit(ctx); err != nil {

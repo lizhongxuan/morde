@@ -26,8 +26,12 @@ type cloudDSHTaskPlanInput struct {
 	RequirementManifest *task.PlanVerificationRequirementManifest `json:"requirement_manifest,omitempty"`
 	RequirementRebase   *cloudDSHTaskPlanRequirementRebaseInput   `json:"requirement_rebase,omitempty"`
 	// FixPlan is optional: when present it marks the task as a bug fix.
-	FixPlan       *task.FixPlan           `json:"fix_plan,omitempty"`
-	ProductChange *task.ProductChangePlan `json:"product_change,omitempty"`
+	FixPlan               *task.FixPlan           `json:"fix_plan,omitempty"`
+	ProductChange         *task.ProductChangePlan `json:"product_change,omitempty"`
+	StageIndex            int                     `json:"stage_index,omitempty"`
+	StageTotal            int                     `json:"stage_total,omitempty"`
+	ContinuesPlanRevision int64                   `json:"continues_plan_revision,omitempty"`
+	CarriedStepIDs        []string                `json:"carried_step_ids,omitempty"`
 }
 
 type cloudDSHTaskPlanRequirementRebaseInput struct {
@@ -73,11 +77,11 @@ type CloudDSHTaskPlanRequirementSourceResolver interface {
 
 func cloudDSHTaskPlanDefinition() AgentToolDefinition {
 	return AgentToolDefinition{ModelTool: ModelTool{Name: cloudDSHTaskPlanToolName,
-		Description: strings.TrimSpace(`For complex work give goal/scope/method/criteria. Don't ask permission or expand scope. Costs stay unknown unless verified; revise on approach change.
+		Description: strings.TrimSpace(`For complex work give goal, scope, method and criteria. Don't expand scope. Keep unverified costs unknown.
 
-Fix plans label step verification_applicability and source-link explicit user/project checks through requirement_manifest; use risk_selected for risk checks. Bound commands and use Workspace-relative coverage. run required checks before completing their step. If a check fails or cannot run, keep it unmet. use full_suite only when requested or justified by risk; else targeted. Server resolves refs/digests. Plans are candidates; do not claim completeness or verification.
+For each step specify verification_applicability: check with verification_check, or not_applicable when no check is required. Link explicit user/project checks through requirement_manifest; use risk_selected for risk checks. Bound commands and use Workspace-relative coverage. Failed or unrun checks remain unmet. Use full_suite only when requested or risk-justified; else targeted. Server resolves refs/digests; plans do not prove completion.
 
-For user_message cite locator=current_task_input/current_task_turn_input or locator=history_search_result plus the exact history_result_token from authorized morde_current_conversation_history_search. Search has fixed through_sequence and may omit later messages. Never infer or invent IDs or hashes.
+For user_message cite locator=current_task_input/current_task_turn_input or history_search_result plus its exact history_result_token from authorized morde_current_conversation_history_search. Search has fixed through_sequence and may omit later messages. Never invent IDs or hashes.
 
 For project_file cite path/revision from authorized immutable reads; server verifies bytes/hash. This grants no access. Legacy applicability stays unknown.
 
@@ -90,7 +94,7 @@ Optional fix_plan: up to 8 files/risks/alternatives; root_cause: summary, repro 
 }
 
 func cloudDSHTaskPlanParameters() json.RawMessage {
-	parameters := json.RawMessage(`{"type":"object","properties":{"goal":{"type":"string","minLength":1,"maxLength":2048},"scope":{"type":"string","maxLength":2048},"verification_method":{"type":"string","maxLength":1024},"fix_plan":{"type":"object","properties":{"changed_files":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":512}},"risks":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":512}},"alternatives":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":512}},"root_cause":{"type":"object","properties":{"summary":{"type":"string","minLength":1,"maxLength":1024},"repro_output":{"type":"string","minLength":1,"maxLength":4096},"code_lines":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","maxLength":512}}},"required":["summary","repro_output","code_lines"],"additionalProperties":false}},"additionalProperties":false},"steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":40},"title":{"type":"string","minLength":1,"maxLength":160},"description":{"type":"string","maxLength":1024},"depends_on":{"type":"array","maxItems":8,"items":{"type":"string"}},"outputs":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":256}},"completion_criteria":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":512}},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"verification_applicability":{"type":"string","enum":["check","not_applicable"]},"verification_check":{"type":"object","properties":{"kind":{"type":"string","enum":["test","build","lint","typecheck","other"]},"basis":{"type":"string","enum":["required","risk_selected"]},"command":{"type":"string","minLength":1,"maxLength":1024},"coverage_paths":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","maxLength":512}},"scope_mode":{"type":"string","enum":["full_suite","targeted"]},"selectors":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":256}},"requirement_ids":{"type":"array","maxItems":32,"items":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,39}$"}}},"required":["kind","basis","command","scope_mode","coverage_paths","requirement_ids"],"additionalProperties":false}},"required":["id","title","status"],"additionalProperties":false}},"requirement_manifest":{"type":"object","properties":{"version":{"type":"integer","enum":[1]},"obligations":{"type":"array","maxItems":32,"items":{"type":"object","properties":{"ref":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,39}$"},"statement":{"type":"string","minLength":1,"maxLength":512},"kind":{"type":"string","enum":["test","build","lint","typecheck","other"]},"scope_mode":{"type":"string","enum":["full_suite","targeted"]},"coverage_paths":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","maxLength":512}},"selectors":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":256}},"source":{"type":"object","properties":{"kind":{"type":"string","enum":["user_message","project_file"]},"locator":{"type":"string","enum":["current_task_input","current_task_turn_input","history_search_result"]},"history_result_token":{"type":"string","minLength":1,"maxLength":2048},"workspace_path":{"type":"string","maxLength":512},"workspace_revision":{"type":"integer","minimum":0}},"required":["kind"],"additionalProperties":false}},"required":["ref","statement","kind","scope_mode","coverage_paths","source"],"additionalProperties":false}}},"required":["version","obligations"],"additionalProperties":false}},"required":["goal","steps","requirement_manifest"],"additionalProperties":false}`)
+	parameters := json.RawMessage(`{"type":"object","properties":{"goal":{"type":"string","minLength":1,"maxLength":2048},"scope":{"type":"string","maxLength":2048},"verification_method":{"type":"string","maxLength":1024},"fix_plan":{"type":"object","properties":{"changed_files":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":512}},"risks":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":512}},"alternatives":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":512}},"root_cause":{"type":"object","properties":{"summary":{"type":"string","minLength":1,"maxLength":1024},"repro_output":{"type":"string","minLength":1,"maxLength":4096},"code_lines":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","maxLength":512}}},"required":["summary","repro_output","code_lines"],"additionalProperties":false}},"additionalProperties":false},"steps":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":40},"title":{"type":"string","minLength":1,"maxLength":160},"description":{"type":"string","maxLength":1024},"depends_on":{"type":"array","maxItems":8,"items":{"type":"string"}},"outputs":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":256}},"completion_criteria":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":512}},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"verification_applicability":{"type":"string","enum":["check","not_applicable"]},"verification_check":{"type":"object","properties":{"kind":{"type":"string","enum":["test","build","lint","typecheck","other"]},"basis":{"type":"string","enum":["required","risk_selected"]},"command":{"type":"string","minLength":1,"maxLength":1024},"coverage_paths":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","maxLength":512}},"scope_mode":{"type":"string","enum":["full_suite","targeted"]},"selectors":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":256}},"requirement_ids":{"type":"array","maxItems":32,"items":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,39}$"}}},"required":["kind","basis","command","scope_mode","coverage_paths","requirement_ids"],"additionalProperties":false}},"required":["id","title","status"],"additionalProperties":false}},"requirement_manifest":{"type":"object","properties":{"version":{"type":"integer","enum":[1]},"obligations":{"type":"array","maxItems":32,"items":{"type":"object","properties":{"ref":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,39}$"},"statement":{"type":"string","minLength":1,"maxLength":512},"kind":{"type":"string","enum":["test","build","lint","typecheck","other"]},"scope_mode":{"type":"string","enum":["full_suite","targeted"]},"coverage_paths":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","maxLength":512}},"selectors":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":256}},"source":{"type":"object","properties":{"kind":{"type":"string","enum":["user_message","project_file"]},"locator":{"type":"string","enum":["current_task_input","current_task_turn_input","history_search_result"]},"history_result_token":{"type":"string","minLength":1,"maxLength":2048},"workspace_path":{"type":"string","maxLength":512},"workspace_revision":{"type":"integer","minimum":0}},"required":["kind"],"additionalProperties":false}},"required":["ref","statement","kind","scope_mode","coverage_paths","source"],"additionalProperties":false}}},"required":["version","obligations"],"additionalProperties":false}},"required":["goal","steps","requirement_manifest"],"additionalProperties":false}`)
 	var schema map[string]any
 	if err := json.Unmarshal(parameters, &schema); err != nil {
 		panic("invalid static task plan tool schema")
@@ -168,6 +172,14 @@ func cloudDSHTaskPlanParameters() json.RawMessage {
 		},
 		"required":             []string{"entry_point", "entry_point_evidence", "state_observations", "reversible_assumption", "reversal_plan", "material_decision", "delivery_impact", "design_review_only"},
 		"additionalProperties": false,
+	}
+	properties["stage_index"] = map[string]any{"type": "integer", "minimum": 1, "maximum": task.MaxPlanStages}
+	properties["stage_total"] = map[string]any{"type": "integer", "minimum": 1, "maximum": task.MaxPlanStages}
+	properties["continues_plan_revision"] = map[string]any{"type": "integer", "minimum": 1}
+	properties["carried_step_ids"] = map[string]any{
+		"type":     "array",
+		"maxItems": task.MaxPlanSteps,
+		"items":    map[string]any{"type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$"},
 	}
 	encoded, err := json.Marshal(schema)
 	if err != nil {
@@ -385,11 +397,14 @@ func (b *CloudDSHToolBroker) executeTaskPlan(ctx context.Context, claimed task.T
 	}
 	current := details.Task
 	if current.CurrentRevision == nil || current.AgentSessionID == "" || current.Authorization.Version < 1 ||
-		call.TaskFence == nil || call.TaskFence.AgentSessionID != current.AgentSessionID ||
+		call.TaskFence == nil || call.TaskFence.AgentSessionID == "" ||
 		current.Authorization.Version != claimed.Authorization.Version ||
 		(claimed.AgentSessionID != "" && current.AgentSessionID != claimed.AgentSessionID) ||
 		!sameCloudDSHAuthorization(current.Authorization, claimed.Authorization) {
 		return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "task plan authorization or revision changed")
+	}
+	if call.TaskFence.AgentSessionID != current.AgentSessionID {
+		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "child agent session cannot mutate parent task plan")
 	}
 	if err := b.authorizeSkillTask(ctx, current); err != nil {
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "task authorization does not allow plan updates")
@@ -406,9 +421,15 @@ func (b *CloudDSHToolBroker) executeTaskPlan(ctx context.Context, claimed task.T
 		}
 		return AgentToolResult{}, domain.InvalidArgument("task_plan.product_change", "design_review_only cannot be disabled in a new plan revision for the same Task revision")
 	}
+	var carriedStepIDs []string
+	if len(input.CarriedStepIDs) > 0 {
+		carriedStepIDs = append([]string(nil), input.CarriedStepIDs...)
+	}
 	plan := task.Plan{TaskRevision: *current.CurrentRevision, Goal: input.Goal, Scope: input.Scope,
 		VerificationMethod: input.VerificationMethod, CostEstimateState: "unknown", Steps: input.Steps,
-		RequirementManifest: input.RequirementManifest, FixPlan: input.FixPlan, ProductChange: input.ProductChange}
+		RequirementManifest: input.RequirementManifest, FixPlan: input.FixPlan, ProductChange: input.ProductChange,
+		StageIndex: input.StageIndex, StageTotal: input.StageTotal,
+		ContinuesPlanRevision: input.ContinuesPlanRevision, CarriedStepIDs: carriedStepIDs}
 	if plan.RequirementManifest == nil && !cloudDSHTaskPlanHasLegacyRequirementSource(plan) {
 		plan.RequirementManifest = &task.PlanVerificationRequirementManifest{Version: 1, Obligations: []task.PlanVerificationObligation{}}
 	}
@@ -463,7 +484,9 @@ func (b *CloudDSHToolBroker) executeTaskPlan(ctx context.Context, claimed task.T
 			replay.Goal != input.Goal || replay.Scope != input.Scope || replay.VerificationMethod != input.VerificationMethod ||
 			!reflect.DeepEqual(replay.Steps, plan.Steps) || !reflect.DeepEqual(replay.RequirementManifest, plan.RequirementManifest) ||
 			!reflect.DeepEqual(replay.RequirementRebase, plan.RequirementRebase) || !reflect.DeepEqual(replay.FixPlan, input.FixPlan) ||
-			!reflect.DeepEqual(replay.ProductChange, plan.ProductChange) {
+			!reflect.DeepEqual(replay.ProductChange, plan.ProductChange) ||
+			replay.StageIndex != plan.StageIndex || replay.StageTotal != plan.StageTotal ||
+			replay.ContinuesPlanRevision != plan.ContinuesPlanRevision || !reflect.DeepEqual(replay.CarriedStepIDs, plan.CarriedStepIDs) {
 			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "checkpointed task plan does not match its original call")
 		}
 		plan = replay
@@ -512,7 +535,9 @@ func (b *CloudDSHToolBroker) executeTaskPlan(ctx context.Context, claimed task.T
 			stored.Scope != input.Scope || stored.VerificationMethod != input.VerificationMethod || !reflect.DeepEqual(stored.Steps, plan.Steps) ||
 			!reflect.DeepEqual(stored.RequirementManifest, plan.RequirementManifest) ||
 			!reflect.DeepEqual(stored.RequirementRebase, plan.RequirementRebase) || !reflect.DeepEqual(stored.FixPlan, input.FixPlan) ||
-			!reflect.DeepEqual(stored.ProductChange, plan.ProductChange)) {
+			!reflect.DeepEqual(stored.ProductChange, plan.ProductChange) ||
+			stored.StageIndex != plan.StageIndex || stored.StageTotal != plan.StageTotal ||
+			stored.ContinuesPlanRevision != plan.ContinuesPlanRevision || !reflect.DeepEqual(stored.CarriedStepIDs, plan.CarriedStepIDs)) {
 			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "stored task plan replay receipt is invalid")
 		}
 		if err == nil {
@@ -1018,6 +1043,10 @@ func validCloudDSHTaskPlanCommit(value CloudDSHTaskPlanCommit) bool {
 		utf8.ValidString(value.AgentSessionID) && value.AuthorizationVersion > 0 && value.CallID != "" && len(value.CallID) <= 256 &&
 		utf8.ValidString(value.CallID) && value.Plan.Validate() == nil && len(value.FingerprintSHA256) == 64 &&
 		value.FingerprintSHA256 == cloudDSHTaskPlanFingerprint(value)
+}
+
+func CloudDSHTaskPlanFingerprint(value CloudDSHTaskPlanCommit) string {
+	return cloudDSHTaskPlanFingerprint(value)
 }
 
 func ValidCloudDSHTaskPlanCommit(value CloudDSHTaskPlanCommit) bool {

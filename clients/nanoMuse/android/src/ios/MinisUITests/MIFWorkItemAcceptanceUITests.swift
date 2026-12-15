@@ -48,13 +48,12 @@ final class MIFWorkItemAcceptanceUITests: XCTestCase {
         app.terminate()
     }
 
-    func testUnresolvedRecoveryMessageOpensItsTaskDetails() {
+    func testUnresolvedRecoveryMessageKeepsTaskDetailsInParallelTaskList() {
         let app = launchExecutionFixture(extraArguments: [
             "-morde.localTaskPagesUnresolvedRecoveryFixture",
         ])
         let status = app.staticTexts["morde.chat.message.taskRecovery.status.q0000101"]
         let lastWork = app.staticTexts["morde.chat.message.taskRecovery.lastWork.q0000101"]
-        let openTask = app.buttons["morde.chat.message.taskRecovery.open.q0000101"]
 
         XCTAssertTrue(status.waitForExistence(timeout: 15),
                       "The source message must say that no final answer was returned and the result is unconfirmed.")
@@ -64,13 +63,28 @@ final class MIFWorkItemAcceptanceUITests: XCTestCase {
         XCTAssertTrue(lastWork.label.contains("Found the current release requirements."))
         XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "private provider failure details")).firstMatch.exists,
                        "The original message must not expose raw provider failure details.")
-        XCTAssertTrue(openTask.waitForExistence(timeout: 10))
-        openTask.tap()
+        XCTAssertFalse(app.buttons["morde.chat.message.taskRecovery.open.q0000101"].exists,
+                       "Recovery details should be opened from the independent task list.")
+        let chatTab = app.buttons["morde.shell.tab.chat"]
+        let tasksTab = app.buttons["morde.shell.tab.tasks"]
+        XCTAssertTrue(chatTab.isSelected, "The fixture should begin in its original chat.")
+        tasksTab.tap()
+        XCTAssertTrue(tasksTab.isSelected)
+        let taskRow = app.buttons["morde.tasks.row.q0000101"]
+        XCTAssertTrue(taskRow.waitForExistence(timeout: 15),
+                      "The unresolved task should remain available in the independent task list.")
+        taskRow.tap()
 
         let objective = app.staticTexts["morde.task.objective"]
         XCTAssertTrue(objective.waitForExistence(timeout: 15),
-                      "Opening the recovery entry must navigate to the associated task detail.")
+                      "The task list must navigate to the associated task detail.")
         XCTAssertEqual(objective.label, "Local unresolved recovery fixture")
+        app.buttons["morde.task.back"].tap()
+        XCTAssertTrue(tasksTab.isSelected, "Task details should return to the independent task list.")
+        chatTab.tap()
+        XCTAssertTrue(chatTab.isSelected)
+        XCTAssertTrue(status.exists,
+                      "Opening task details must not replace or erase the original chat.")
         app.terminate()
     }
 

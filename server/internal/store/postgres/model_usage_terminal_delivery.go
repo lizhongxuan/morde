@@ -13,6 +13,28 @@ import (
 	"morde/server/internal/domain"
 )
 
+// This gate applies only before a new provider dispatch. Settlement and
+// recovery of already dispatched model usage keep their existing paths.
+func lockTaskModelDispatchPrivacyInTx(ctx context.Context, tx pgx.Tx, request app.ModelCallReservation) error {
+	switch request.Source {
+	case app.ModelCallTask:
+		if request.Task != nil {
+			return lockTaskDispatchPrivacyInTx(ctx, tx, request.Task.TaskID, request.Task.OwnerID, request.Task.InitiatorID)
+		}
+	case app.ModelCallReview:
+		if request.Review != nil {
+			claim := request.Review.Claim
+			return lockTaskDispatchPrivacyInTx(ctx, tx, claim.TaskID, claim.OwnerID, claim.InitiatorID)
+		}
+	case app.ModelCallTerminalDelivery:
+		if request.TerminalDelivery != nil {
+			fence := request.TerminalDelivery
+			return lockTaskDispatchPrivacyInTx(ctx, tx, fence.TaskID, fence.OwnerID, fence.InitiatorID)
+		}
+	}
+	return nil
+}
+
 func validTaskTerminalDeliveryModelCallReservation(request app.ModelCallReservation) bool {
 	fence := request.TerminalDelivery
 	if request.Source != app.ModelCallTerminalDelivery || fence == nil || request.Task != nil || request.Review != nil ||

@@ -759,7 +759,7 @@ func (s *Store) MarkTaskHubOperationUnknown(ctx context.Context, value app.TaskH
 			return idempotencyConflict()
 		}
 		if stored.Status == task.OperationUnknown {
-			return nil
+			return markTaskPlanAttemptSourceUnknownInTx(ctx, tx, stored.TaskID, planStepExecutionHub, stored.Key)
 		}
 		if stored.Status != task.OperationDispatched || !task.CanTransitionOperation(stored.Status, task.OperationUnknown) {
 			return domain.NewError(domain.CodeConflict, "Hub Task operation is not dispatched")
@@ -772,7 +772,7 @@ WHERE owner_id=$1 AND task_id=$2 AND operation_key=$3 AND status='dispatched'`, 
 		if command.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "Hub Task operation changed before unknown settlement")
 		}
-		return nil
+		return markTaskPlanAttemptSourceUnknownInTx(ctx, tx, stored.TaskID, planStepExecutionHub, stored.Key)
 	})
 }
 

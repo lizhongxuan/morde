@@ -62,6 +62,9 @@ VALUES ($1::uuid,$2,$3)`, f.instanceID, f.ownerID, suppressed.Message.ID); err !
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_message_routes SET execution_version=1 WHERE message_id=$1`, child.ID); err != nil {
+		t.Fatalf("prepare summary descendant on the legacy route handler: %v", err)
+	}
 	if _, found, err := f.store.ClaimConversationRoute(ctx, "summary-child-held", time.Minute); err != nil || !found {
 		t.Fatalf("claim early-sequence descendant: found=%t err=%v", found, err)
 	}
@@ -240,6 +243,11 @@ func TestConversationRouteRetainsPendingOriginalWhenSummaryOmitsIt(t *testing.T)
 	value := snapshot.Context
 	value.SummaryText = document.Text
 	value.History = app.ConversationRouteHistoryWithoutSummarySources(value.History, snapshot.Summary.Sources)
+	value.SummarySourceRefs, value.SummarySourceRefsCount, value.SummarySourceRefsIncomplete, err =
+		app.ProjectConversationRouteSummarySourceReferences(snapshot.Summary.Sources, snapshot.Summary.SourcesSHA256)
+	if err != nil {
+		t.Fatalf("project summary source references: %v", err)
+	}
 	request, err := app.ConversationRouteModelRequest(value)
 	if err != nil {
 		t.Fatal(err)
@@ -253,7 +261,7 @@ func TestConversationRouteRetainsPendingOriginalWhenSummaryOmitsIt(t *testing.T)
 	value.PendingPredecessor = &metadata
 	checkFence := func() error {
 		return f.store.WithTx(ctx, func(tx pgx.Tx) error {
-			return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: current, Context: value}, value.ModelID)
+			return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: current, Context: value}, value.ModelID, f.store.operationResultSealer.Load())
 		})
 	}
 	if err := checkFence(); err != nil {
@@ -280,6 +288,11 @@ func TestConversationRouteRetainsPendingOriginalWhenSummaryOmitsIt(t *testing.T)
 	value = newSnapshot.Context
 	value.HistoryIncomplete, value.ModelID, value.SummaryText = true, current.Input.ModelID, document.Text
 	value.History = app.ConversationRouteHistoryWithoutSummarySources(value.History, newSnapshot.Summary.Sources)
+	value.SummarySourceRefs, value.SummarySourceRefsCount, value.SummarySourceRefsIncomplete, err =
+		app.ProjectConversationRouteSummarySourceReferences(newSnapshot.Summary.Sources, newSnapshot.Summary.SourcesSHA256)
+	if err != nil {
+		t.Fatalf("project updated summary source references: %v", err)
+	}
 	value.PendingPredecessor = &metadata
 	if err := checkFence(); err != nil {
 		t.Fatalf("updated summary version did not authorize the unchanged proof: %v", err)

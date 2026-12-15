@@ -67,7 +67,7 @@ func TestStep5IndependentAgentChildSpawnsPersistDistinctSessionsStepsAndEvents(t
 	for index, child := range children {
 		wantName := fmt.Sprintf("SUBAGENT %02d", index+1)
 		stored, err := service.Get(ctx, fixture.fence, fixture.fence.AgentSessionID, child.SessionID)
-		if child.DisplayName != wantName || err != nil || stored.DisplayName != wantName {
+		if child.DisplayName != wantName || child.TaskRevision < 0 || err != nil || stored.DisplayName != wantName || stored.TaskRevision != child.TaskRevision {
 			t.Fatalf("child display name changed across persistence: child=%+v stored=%+v err=%v; want %q",
 				child, stored, err, wantName)
 		}
@@ -285,6 +285,11 @@ WHERE task_id=$1 AND owner_id=(SELECT owner_id FROM tasks WHERE id=$1) AND sessi
  AND parent_session_id=$3 AND spawn_key=$4 AND step_id=$5`,
 		taskID, child.SessionID, parentSessionID, child.SpawnKey, child.Step.ID).Scan(&sessionCount); err != nil || sessionCount != 1 {
 		t.Fatalf("child %q session rows=%d err=%v; want 1", child.SessionID, sessionCount, err)
+	}
+	var taskRevision int64
+	if err := store.pool.QueryRow(ctx, `SELECT task_revision FROM task_agent_sessions WHERE task_id=$1 AND session_id=$2`,
+		taskID, child.SessionID).Scan(&taskRevision); err != nil || taskRevision < 0 || taskRevision != child.TaskRevision {
+		t.Fatalf("child %q persisted task revision=%d, mapped revision=%d err=%v", child.SessionID, taskRevision, child.TaskRevision, err)
 	}
 	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM task_steps WHERE task_id=$1 AND id=$2 AND status='running'`,
 		taskID, child.Step.ID).Scan(&stepCount); err != nil || stepCount != 1 {

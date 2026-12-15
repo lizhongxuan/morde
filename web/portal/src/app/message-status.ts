@@ -2,6 +2,12 @@ import type { components } from '../api/schema';
 
 type ConversationMessage = components['schemas']['ConversationMessage'];
 
+export const taskConversationPrivacyBlockedText = '会话因隐私设置变化而中断，任务结果未投递到聊天。请新建空白会话并重新描述你的请求。';
+
+export function taskConversationPrivacyBlocked(task: { conversation_delivery_blocked_reason?: string | null } | null | undefined): boolean {
+  return task?.conversation_delivery_blocked_reason === 'privacy_context_blocked';
+}
+
 export function routingStatusText(status: ConversationMessage['routing_status']): string | null {
   if (status === 'pending') return '已受理，等待处理';
   if (status === 'processing') return '正在处理消息';
@@ -31,6 +37,8 @@ export function routingFailureText(reason: ConversationMessage['routing_failure_
   if (reason === 'model_unavailable') return '暂时无法确定具体原因';
   if (reason === 'runtime_unavailable') return '云端执行服务暂时不可用';
   if (reason === 'routing_context_unavailable') return '暂时无法获取完整的会话上下文';
+  if (reason === 'partial_reply_interrupted') return '回复已中断，已显示的内容可能不完整。请新建空白会话并重新描述你的请求。';
+  if (reason === 'privacy_context_reset_required') return '当前会话无法继续处理新消息。请新建空白会话并重新描述你的请求。';
   if (reason === 'message_too_long') return '消息及上下文超过当前模型输入上限，原文已保留；请缩短后重新发送。';
   return '暂时无法完成消息处理';
 }

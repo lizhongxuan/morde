@@ -7,7 +7,7 @@ import { conversationFinalAppliedEvent, newConversationDeliveryObserver } from '
 import { useNativePCFinalDelivery } from '../app/use-native-pc-final-delivery';
 import type { FinalConversationDelivery } from '../app/conversation-delivery-observation';
 import type { ConversationDeliveryStatus, HostEmbedTicket, HostEmbedTicketRequest, HostMemberPermission,
-  TaskActivityPage, TaskActivityRecord, TaskActivityScope, TaskStepOutputStream } from '../app/api';
+  ConversationTurnGate, TaskActivityPage, TaskActivityRecord, TaskActivityScope, TaskStepOutputStream } from '../app/api';
 import type { components } from '../api/schema';
 import { readK2TaskProjection } from '../app/k2-task-projection';
 import type { MessageOutboxEntry } from '../app/use-message-outbox';
@@ -17,7 +17,7 @@ import type { MessageVariantOutboxEntry } from '../app/use-message-variant-outbo
 import { buildMessageVariantTimeline, createMessageVariant, messageVariantActionLabel } from '../app/message-variants';
 import type { VersionableMessage } from '../app/message-variants';
 import { clearProcessingRetryKey, processingRetryKey, retryEligibilityNeedsRefresh } from '../app/message-processing-retry';
-import { routingFailureText, userVisibleRoutingStatusText } from '../app/message-status';
+import { routingFailureText, taskConversationPrivacyBlocked, taskConversationPrivacyBlockedText, userVisibleRoutingStatusText } from '../app/message-status';
 import { maxMessageBytes, needsMessageUpload, uploadMessage } from '../app/message-upload';
 import { conversationTitleFromText, firstOutboxConversationMessage, messageOutbox, outboxReceiptRequest } from '../app/message-outbox';
 import type { PendingConversationMessage, PendingMessageAttachment } from '../app/message-outbox';
@@ -61,6 +61,7 @@ type AssistantTaskAttention = {
 };
 type AssistantTaskStatusInput = {
   status: string;
+  conversation_delivery_blocked_reason?: string | null;
   event_sequence?: number;
   current_step?: string | null;
   current_revision?: number | null;
@@ -158,6 +159,13 @@ type NativeWorkbenchBridge = {
   closeHostWorkbenchEmbed?: (nonce: string) => Promise<unknown>;
   onHostWorkbenchMessage?: (listener: (value: unknown) => void) => () => void;
 };
+type DesktopSessionBridge = {
+  portalSessionState?: () => Promise<unknown>;
+  onPortalSessionState?: (listener: (value: unknown) => void) => () => void;
+};
+function desktopSessionBridge(): DesktopSessionBridge | undefined {
+  return (window as Window & { morde?: DesktopSessionBridge }).morde;
+}
 type ComputerLockAck = { nonce: string; seq: number; locked: boolean; resolve: (acknowledged: boolean) => void; promise: Promise<boolean>; timer: number };
 function nativeWorkbenchBridge(): NativeWorkbenchBridge | undefined {
   return (window as Window & { morde?: NativeWorkbenchBridge }).morde;
@@ -165,6 +173,19 @@ function nativeWorkbenchBridge(): NativeWorkbenchBridge | undefined {
 type AssistantDisplayMessage = Omit<ConversationMessage, 'delivery_status'> & { delivery_status?: ConversationDeliveryStatus } & {
   snapshotStatus?: 'streaming' | 'completed' | 'interrupted';
 } & Pick<VersionableMessage, 'variant_group_id' | 'variant_version' | 'variant_action'>;
+type ConversationForkTarget = {
+  conversationID: string;
+  projectID?: string;
+  messageID: string;
+  variantGroupID: string;
+  variantVersion: number;
+  actorID: string;
+  serviceInstanceID: string;
+};
+type ConversationForkReceipt = {
+  conversationID: string;
+  contextTruncated: boolean;
+};
 type RoutingFailureMessage = Pick<ConversationMessage,
   'id' | 'role' | 'routing_status' | 'routing_failure_reason' | 'task_id' | 'related_task_id' | 'duplicate_of_message_id'> & {
   actor_id?: unknown;
@@ -178,6 +199,91 @@ function conversationTitleFromMessages(messages: readonly Pick<ConversationMessa
 
 function isPlaceholderConversationTitle(title?: string): boolean {
   return !title?.trim() || ['新对话', '新旁聊', '对话'].includes(title.trim());
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+async function throwConversationForkError(response: Response): Promise<never> {
+  let payload: unknown;
+  try { payload = await response.json(); } catch { payload = undefined; }
+  const outer = isPlainRecord(payload) && isPlainRecord(payload.error) ? payload.error : {};
+  const retryAfter = Number(response.headers.get('Retry-After'));
+  throw new ApiError({
+    message: typeof outer.message === 'string' ? outer.message : '创建会话分支失败，请核对当前消息后重试。',
+    code: typeof outer.code === 'string' ? outer.code : 'internal',
+    status: response.status,
+    retryAfter: Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
+    details: isPlainRecord(outer.details) ? outer.details : {},
+  });
+}
+
+async function requestConversationFork(input: {
+  target: ConversationForkTarget;
+  actorID: string;
+  serviceInstanceID: string;
+  idempotencyKey: string;
+}): Promise<ConversationForkReceipt> {
+  const { target } = input;
+  const prefix = target.projectID
+    ? `/api/projects/${encodeURIComponent(target.projectID)}/conversations/${encodeURIComponent(target.conversationID)}/forks`
+    : `/api/conversations/${encodeURIComponent(target.conversationID)}/forks`;
+  const response = await requestFetch(prefix, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': input.idempotencyKey,
+      'X-Morde-Service-Instance-ID': input.serviceInstanceID,
+      'X-Morde-Actor-ID': input.actorID,
+    },
+    body: JSON.stringify({
+      anchor_message_id: target.messageID,
+      anchor_variant_group_id: target.variantGroupID,
+      anchor_variant_version: target.variantVersion,
+    } satisfies components['schemas']['CreateConversationForkRequest']),
+  });
+  if (!response.ok) return throwConversationForkError(response);
+  let value: unknown;
+  try { value = await response.json(); } catch { throw new Error('会话分支响应格式无效。'); }
+  if (!isPlainRecord(value) || !isPlainRecord(value.conversation) || typeof value.conversation.id !== 'string' ||
+    !value.conversation.id || !isPlainRecord(value.source) || value.source.conversation_id !== target.conversationID ||
+    value.source.message_id !== target.messageID || value.source.variant_group_id !== target.variantGroupID ||
+    value.source.variant_version !== target.variantVersion || typeof value.context_truncated !== 'boolean') {
+    throw new Error('会话分支响应与所选消息版本不一致。');
+  }
+  return { conversationID: value.conversation.id, contextTruncated: value.context_truncated };
+}
+
+function conversationForkStorageKey(input: {
+  actorID: string;
+  serviceInstanceID: string;
+  target: ConversationForkTarget;
+}): string {
+  return `morde.assistant.conversation-fork.v1:${encodeURIComponent(JSON.stringify([
+    input.actorID, input.serviceInstanceID, input.target.projectID ?? '', input.target.conversationID,
+    input.target.messageID, input.target.variantGroupID, input.target.variantVersion,
+  ]))}`;
+}
+
+function conversationForkActionScope(target: ConversationForkTarget): string {
+  return `conversation-fork:${target.projectID ?? 'personal'}:${target.conversationID}:${target.messageID}:${target.variantGroupID}:${target.variantVersion}`;
+}
+
+function readConversationForkIdempotencyKey(storageKey: string): string | null {
+  try {
+    const value = window.localStorage.getItem(storageKey);
+    return value && /^[A-Za-z0-9._~-]{8,128}$/.test(value) ? value : null;
+  } catch { return null; }
+}
+
+function writeConversationForkIdempotencyKey(storageKey: string, value: string): void {
+  try { window.localStorage.setItem(storageKey, value); } catch { /* the operation remains retryable during this page session */ }
+}
+
+function removeConversationForkIdempotencyKey(storageKey: string): void {
+  try { window.localStorage.removeItem(storageKey); } catch { /* no persistent retry record was available */ }
 }
 
 function clarificationDraftKey(taskID: string, clarificationID: string, version: number): string {
@@ -237,6 +343,8 @@ function retryEligibilityReasonText(reason: string): string {
     case 'result_review_not_retryable': return '这条结果复核不支持从原消息重试。';
     case 'result_review_outcome_unknown': return '结果复核调用状态仍未知；核对完成前不会重试。';
     case 'retry_limit_reached': return '这条消息已达到重试次数上限。';
+    case 'partial_reply_interrupted': return '回复已中断，请新建空白会话并重新描述你的请求。';
+    case 'privacy_context_reset_required': return '当前会话无法继续，请新建空白会话并重新描述你的请求。';
     default: return '服务端暂时无法确认这条消息是否可以重试；原消息仍已保留。';
   }
 }
@@ -253,6 +361,7 @@ function routingFailureNextStep(message: RoutingFailureMessage, actorMatches: bo
     data?: { retry_eligible: boolean; retry_reason: string; retry_warning?: string };
   }): string {
   if (message.routing_failure_reason === 'message_too_long') return '原文已保留；请缩短后重新发送，不能重试这条原文。';
+  if (message.routing_failure_reason === 'partial_reply_interrupted' || message.routing_failure_reason === 'privacy_context_reset_required') return '';
   if (!actorMatches) return '只有发送这条消息的账号可以重新处理。';
   if (capability === 'unknown') return '服务身份或消息处理能力尚未确认；请检查服务状态后再试。';
   if (capability === 'unsupported') return '当前服务未开放安全重试；消息已保留，请稍后检查服务功能。';
@@ -406,6 +515,18 @@ function taskAttentionPresentation(task: AssistantTaskStatusInput, actorID?: str
     if (sequenceMatches) {
       switch (attention.kind) {
         case 'needs_user_action':
+          if (attention.action === null && ['queued', 'running', 'waiting_user', 'paused'].includes(task.status) &&
+              Number.isSafeInteger(task.current_revision) && task.current_revision === task.desired_revision) {
+            if (attention.reason === 'step_wait_source_changed') {
+              return { kind: attention.kind, label: '等待来源需要处理', detail: '等待来源的权限或配置发生变化，请在对话中确认是否重新授权或更换来源。', action: null };
+            }
+            if (attention.reason === 'step_wait_authorization_changed') {
+              return { kind: attention.kind, label: '任务授权需要处理', detail: '任务原有授权已不可用，请在对话中重新确认后续处理方式。', action: null };
+            }
+            if (attention.reason === 'step_wait_deadline_reached') {
+              return { kind: attention.kind, label: '等待期限已到', detail: '步骤等待已到约定期限，请在对话中确认下一步。', action: null };
+            }
+          }
           if (attention.action && taskAttentionActionIsAvailableForCurrentUser(task, attention.action, actorID)) {
             return { kind: attention.kind, label: attention.action === 'approve' ? '请确认操作' : '请补充信息', detail: attention.action === 'approve'
               ? '你确认后，我再继续这项操作。' : '回答对话里的问题后，我会继续。', action: attention.action };
@@ -909,6 +1030,10 @@ function isTaskStartPlanMessage(message: { role: string; message_kind?: string }
   return message.message_kind === 'task_start_plan';
 }
 
+function isTaskProgressMessage(message: { role: string; message_kind?: string }): boolean {
+  return message.role === 'assistant' && message.message_kind === 'task_progress';
+}
+
 function isAppliedTaskReplyMessage(
   message: TaskReplyCandidate,
   taskID: string,
@@ -918,11 +1043,15 @@ function isAppliedTaskReplyMessage(
   formalOutcome?: Task['outcome'],
 ): boolean {
   if (message.role !== 'assistant' || message.delivery_status !== 'applied' || isTaskStartPlanMessage(message) ||
-      message.sequence <= afterSequence) return false;
+      isTaskProgressMessage(message) || message.sequence <= afterSequence) return false;
   // The server also marks persisted stream fragments as applied. They are
   // history, not the terminal delivery, even when the revision matches.
   if (message.output_status === 'streaming' || message.output_status === 'interrupted') return false;
-  const relatedToTask = message.task_id === taskID || message.sources?.some((source) => source.task_id === taskID) === true;
+  const formalOutcomeBindsMessage = formalOutcome?.version === 1 && formalOutcome.state === 'published' &&
+    (formalOutcome.kind === 'stage' || formalOutcome.kind === 'final') && Number.isSafeInteger(currentRevision) &&
+    formalOutcome.task_revision === currentRevision && formalOutcome.message_id === message.id;
+  const relatedToTask = message.task_id === taskID || message.sources?.some((source) => source.task_id === taskID) === true ||
+    formalOutcomeBindsMessage;
   if (!relatedToTask) return false;
   const sources = message.sources?.filter((source) => source.task_id === taskID) ?? [];
   const directRevision = message.task_id === taskID ? message.output_task_revision : undefined;
@@ -931,9 +1060,7 @@ function isAppliedTaskReplyMessage(
   const snapshotIsCurrent = !Number.isSafeInteger(currentRevision) || snapshotRevision === currentRevision;
   const revision = Number.isSafeInteger(currentRevision) ? currentRevision : snapshotRevision;
   if (formalOutcome) {
-    return formalOutcome.version === 1 && formalOutcome.state === 'published' &&
-      (formalOutcome.kind === 'stage' || formalOutcome.kind === 'final') && Number.isSafeInteger(currentRevision) &&
-      formalOutcome.task_revision === currentRevision && formalOutcome.message_id === message.id;
+    return formalOutcomeBindsMessage;
   }
   const resultEventSequence = snapshotIsCurrent ? assistantMessage?.result_event_sequence : undefined;
   if (Number.isSafeInteger(revision)) {
@@ -955,8 +1082,8 @@ function isAppliedTaskReplyMessage(
 type ConversationFileItem =
   | { kind: 'attachment'; key: string; attachmentID: string; messageID: string; index: number; createdAt: string }
   | { kind: 'artifact'; key: string; taskID: string; taskTitle: string; revisionLabel: string; artifact: TaskArtifact };
-// shortcut: stream four tasks per tab; the rest use 1.5s snapshot polling until task events are multiplexed.
-const maxTaskEventStreams = 4;
+// Keep the live feed bounded while multiplexing active Task cursors onto one SSE connection.
+const maxTaskEventStreams = 8;
 function resolveTaskSnapshotStatus(task: Task | undefined, status: AssistantDisplayMessage['snapshotStatus']): AssistantDisplayMessage['snapshotStatus'] {
   if (status === 'streaming' && task && terminalTaskStatuses.has(task.status)) {
     return task.status === 'completed' ? 'completed' : 'interrupted';
@@ -977,7 +1104,7 @@ function isResourceNoLongerAccessible(error: unknown): boolean {
 
 const taskEventTypes = [
   'task.status', 'task.step', 'task.operation', 'task.message', 'task.batch_item',
-  'task.artifact', 'task.waiting_user', 'task.response', 'task.result', 'task.plan', 'task.priority', 'task.snapshot_required',
+  'task.artifact', 'task.waiting_user', 'task.wait', 'task.response', 'task.result', 'task.plan', 'task.priority', 'task.snapshot_required',
 ] as const;
 
 function stepTitle(step: Task['steps'][number]): string {
@@ -1277,7 +1404,7 @@ type TaskAgentActivityItem = { kind: 'step'; step: TaskStep }
 
 const taskActivityHistoryPageLimit = 32;
 const taskActivityAfterPageLimit = 16;
-const taskActivityPollIntervalMs = 2_500;
+const taskActivityPollIntervalMs = 10_000;
 
 function activityPageWatermarkDoesNotRegress(previous: TaskActivityPage, next: TaskActivityPage): boolean {
   const previousWatermarks = new Map(previous.watermarks.map((item) => [item.source, item.sequence]));
@@ -1436,6 +1563,7 @@ type TaskActivityContext = {
   actorID: string;
   serviceInstanceID: string;
   conversationID: string;
+  eventConnected: boolean;
 };
 type TaskActivityGroupProps = TaskActivityContext & {
   group: TaskAgentActivityGroup;
@@ -1443,7 +1571,7 @@ type TaskActivityGroupProps = TaskActivityContext & {
   renderStep: (step: TaskStep) => ReactNode;
 };
 
-function useTaskActivitySource({ task, actorID, serviceInstanceID, conversationID }: TaskActivityContext, agentID: string | null) {
+function useTaskActivitySource({ task, actorID, serviceInstanceID, conversationID, eventConnected }: TaskActivityContext, agentID: string | null) {
   const queryClient = useQueryClient();
   const canQuery = Boolean(actorID && serviceInstanceID && conversationID);
   const queryScope: TaskActivityScope = agentID ? { agentID } : { scope: 'unassigned' };
@@ -1507,8 +1635,8 @@ function useTaskActivitySource({ task, actorID, serviceInstanceID, conversationI
     staleTime: 0,
     gcTime: 5 * 60_000,
     retry: false,
-    refetchOnWindowFocus: true,
-    refetchInterval: taskActivityIsExecuting(task.status) ? taskActivityPollIntervalMs : false,
+    refetchOnWindowFocus: !eventConnected,
+    refetchInterval: !eventConnected && taskActivityIsExecuting(task.status) ? taskActivityPollIntervalMs : false,
     refetchIntervalInBackground: false,
     structuralSharing: (previous: unknown, incoming: unknown) => {
       const previousData = previous as TaskActivityIncrement | undefined;
@@ -1712,7 +1840,8 @@ function taskAgentCurrentActivity(agent: TaskAgent): string | null {
 function latestTaskSnapshot(previous: unknown, next: unknown): unknown {
   const oldTask = previous as Task | undefined;
   const newTask = next as Task;
-  return oldTask && oldTask.id === newTask.id && oldTask.event_sequence > newTask.event_sequence ? oldTask : newTask;
+  return oldTask && oldTask.id === newTask.id && (oldTask.event_sequence > newTask.event_sequence ||
+    (taskConversationPrivacyBlocked(oldTask) && !taskConversationPrivacyBlocked(newTask))) ? oldTask : newTask;
 }
 
 // These summaries indicate fields withheld by the service. They contain no tool input or result.
@@ -1737,8 +1866,8 @@ function TaskToolField({ label, value }: { label: string; value: string }) {
   </div>;
 }
 
-function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceID }: {
-  task: Task; step: TaskStep; conversationID: string; actorID: string; serviceInstanceID: string;
+function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceID, eventConnected }: {
+  task: Task; step: TaskStep; conversationID: string; actorID: string; serviceInstanceID: string; eventConnected: boolean;
 }) {
   const client = useQueryClient();
   const { notify, dismiss } = useToast();
@@ -1771,6 +1900,7 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
     },
     enabled: Boolean(actorID && serviceInstanceID && conversationID) && !accessRevoked,
     retry: false,
+    refetchOnWindowFocus: !eventConnected,
     gcTime: 0,
     structuralSharing: (previous: unknown, next: unknown) => {
       const oldDetail = previous as TaskStepDetailWithExecution | undefined;
@@ -1779,8 +1909,8 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
       return oldDetail && oldDetail.task_id === newDetail.task_id && oldDetail.step_id === newDetail.step_id &&
         oldDetail.event_sequence > newDetail.event_sequence ? oldDetail : newDetail;
     },
-    refetchInterval: (query) => !terminalTaskStatuses.has(task.status) ||
-      (query.state.data && query.state.data.event_sequence < task.event_sequence) ? 1500 : false,
+    refetchInterval: (query) => !eventConnected && (!terminalTaskStatuses.has(task.status) ||
+      (query.state.data && query.state.data.event_sequence < task.event_sequence)) ? 5_000 : false,
   });
   useEffect(() => () => {
     void client.cancelQueries({ queryKey, exact: true });
@@ -2039,6 +2169,60 @@ function TaskResultSources({ task }: { task: Task }) {
   </section>;
 }
 
+function TaskExperienceCandidateActions({ task, actorID }: { task: Task; actorID: string }) {
+  const [savingClaimID, setSavingClaimID] = useState<string | null>(null);
+  const [createdCandidateID, setCreatedCandidateID] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const evidence = task.validation_detail;
+  const eligible = Boolean(actorID && task.owner_id === actorID && task.initiator_id === actorID && task.conversation_target?.kind === 'personal' &&
+    task.status === 'completed' && task.validation?.state === 'PASS' && task.result_message_published && task.result &&
+    Number.isSafeInteger(task.current_revision) && task.current_revision === task.desired_revision &&
+    evidence && evidence.task_revision === task.current_revision && Number.isSafeInteger(evidence.event_sequence) &&
+    evidence.event_sequence > 0 && task.outcome?.state === 'published' && task.outcome.version === 1 &&
+    task.outcome.task_revision === task.current_revision);
+  if (!eligible || !evidence?.claims.length || !task.result) return null;
+  const claims = evidence.claims.map((claim) => ({ claim, text: taskValidationClaimText(task.result, claim) }))
+    .filter((value): value is { claim: TaskValidationClaim; text: string } => Boolean(value.text?.trim()) &&
+      value.claim.source_location_state === 'mapped' && (value.claim.source_location_ids?.length ?? 0) > 0 &&
+      value.claim.evidence_refs.length > 0);
+  if (!claims.length) return null;
+
+  const create = async (claimID: string) => {
+    if (savingClaimID) return;
+    setSavingClaimID(claimID);
+    setError(null);
+    setCreatedCandidateID(null);
+    try {
+      const result = await portalApi.createTaskExperienceSkillCandidate(task.id, claimID, newIdempotencyKey());
+      const body = result.object.body as components['schemas']['PersonalSkillCandidate'];
+      if (result.object.object_type !== 'skill_candidate' || body.status !== 'candidate' || !body.source) {
+        throw new Error('服务端返回的候选状态无效。');
+      }
+      setCreatedCandidateID(result.object.object_id);
+    } catch {
+      setError('暂时无法生成候选。任务来源已变化或当前结果不可用时，请先查看最新任务结果。');
+    } finally {
+      setSavingClaimID(null);
+    }
+  };
+
+  return <section className="task-activity-k2 task-experience-candidate" aria-label="保存可复用方法">
+    <h3>保存可复用方法</h3>
+    <p>选择一条已核验结论，生成个人技能草稿。草稿需要你审阅后才会启用。</p>
+    <ul>{claims.map(({ claim, text }) => <li key={claim.claim_id}>
+      <p>{safeTaskActivityText(text, 1_000).value}</p>
+      {createdCandidateID && savingClaimID === null
+        ? <Link className="button button-small button-secondary" to="/personal?section=skills">去审阅候选</Link>
+        : <button type="button" className="button button-small button-secondary" disabled={savingClaimID !== null}
+          onClick={() => void create(claim.claim_id)}>
+          {savingClaimID === claim.claim_id ? '正在生成…' : '生成技能候选'}
+        </button>}
+    </li>)}</ul>
+    {error && <p role="alert">{error}</p>}
+    {createdCandidateID && <p role="status">候选已保存，尚未启用。</p>}
+  </section>;
+}
+
 function TaskReplySources({ task, message, afterSequence }: {
   task: Task;
   message: AssistantDisplayMessage;
@@ -2046,7 +2230,7 @@ function TaskReplySources({ task, message, afterSequence }: {
 }) {
   const outcome = task.outcome;
   const evidence = task.validation_detail;
-  if (!outcome || task.conversation_id !== message.conversation_id || taskHasPendingRevision(task) ||
+  if (taskConversationPrivacyBlocked(task) || !outcome || task.conversation_id !== message.conversation_id || taskHasPendingRevision(task) ||
       task.current_revision !== task.desired_revision || outcome.version !== 1 || outcome.state !== 'published' ||
       outcome.task_revision !== task.current_revision || outcome.message_id !== message.id ||
       (message.snapshotStatus !== undefined && message.snapshotStatus !== 'completed') ||
@@ -2059,6 +2243,47 @@ function TaskReplySources({ task, message, afterSequence }: {
     <summary>查看来源</summary>
     <TaskResultSources task={task} />
   </details>;
+}
+
+function taskReplyHasCurrentOutcome(task: Task, message: AssistantDisplayMessage, afterSequence: number, ownerID?: string): boolean {
+  const revision = task.current_revision;
+  const sources = message.sources ?? [];
+  return Boolean(
+    !taskConversationPrivacyBlocked(task) && ownerID && task.owner_id === ownerID && task.conversation_id === message.conversation_id &&
+    Number.isSafeInteger(revision) && (revision ?? -1) >= 0 && revision === task.desired_revision &&
+    task.outcome?.version === 1 && task.outcome.state === 'published' &&
+    task.outcome.task_revision === revision && task.outcome.message_id === message.id &&
+    (!sources.length || sources.some((source) => source.task_id === task.id && source.task_revision === revision)) &&
+    isAppliedTaskReplyMessage(message, task.id, afterSequence, task.assistant_message, task.current_revision, task.outcome),
+  );
+}
+
+function isPublishedFinalTaskResultMessage(task: Task | undefined, message: AssistantDisplayMessage,
+  conversationID: string | null | undefined, actorID: string | undefined): task is Task {
+  const outcome = task?.outcome;
+  const revision = task?.current_revision;
+  return Boolean(task && !taskConversationPrivacyBlocked(task) && actorID && conversationID && task.initiator_id === actorID &&
+    task.conversation_id === conversationID && message.conversation_id === conversationID &&
+    message.role === 'assistant' && message.delivery_status === 'applied' &&
+    message.snapshotStatus !== 'streaming' && message.snapshotStatus !== 'interrupted' &&
+    message.output_status !== 'streaming' && message.output_status !== 'interrupted' &&
+    Number.isSafeInteger(revision) && revision === task.desired_revision &&
+    task.result_message_pending !== true && task.result_message_published === true &&
+    outcome?.version === 1 && outcome.state === 'published' && outcome.kind === 'final' &&
+    outcome.task_revision === revision && outcome.message_id === message.id);
+}
+
+function uniqueTaskForFormalOutcomeMessage(
+  message: AssistantDisplayMessage,
+  candidates: readonly Task[],
+  ownerID: string | undefined,
+  latestUserMessageSequenceByTaskID: ReadonlyMap<string, number>,
+): Task | undefined {
+  if (message.role !== 'assistant' || !ownerID) return undefined;
+  const matches = candidates.filter((task) => taskReplyHasCurrentOutcome(
+    task, message, latestUserMessageSequenceByTaskID.get(task.id) ?? -1, ownerID,
+  ));
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: string }) {
@@ -2285,6 +2510,7 @@ function completedTaskPresentation(task: AssistantTaskStatusInput): { label: str
 }
 
 function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): string {
+  if (taskConversationPrivacyBlocked(task)) return '对话交付已中断';
   if (unfixedCandidateAttention(task)) {
     if (task.result_review?.state === 'failed') return '未能回复；交付版本未固定';
     if (task.validation?.state === 'FAIL') return '检查未通过；交付版本未固定';
@@ -2292,7 +2518,7 @@ function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): strin
   const attention = taskAttentionPresentation(task, actorID);
   if (attention) return attention.label;
   switch (task.status) {
-    case 'queued': return '排队中';
+    case 'queued': return task.waiting_reason === 'plan_step_waits' ? '等待步骤条件' : '排队中';
     case 'running': return task.current_revision_started === false ? '启动中' : '执行中';
     case 'waiting_user': return '已中断';
     case 'pausing': return '正在暂停';
@@ -2467,6 +2693,119 @@ function safeTaskActivityText(value: string, maximumCharacters = 2_000): { value
   return { value: `${characters.slice(0, maximumCharacters - 1).join('')}…`, truncated: true };
 }
 
+function MainAgentTurnClarificationCard({ conversationID, messageID, actorID, gate }: {
+  conversationID: string;
+  messageID: string;
+  actorID: string;
+  gate: ConversationTurnGate;
+}) {
+  const client = useQueryClient();
+  const [answer, setAnswer] = useState('');
+  const [interaction, setInteraction] = useState<'pending' | 'submitted' | 'expired' | 'conflict' | 'failed'>('pending');
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [expiredByTime, setExpiredByTime] = useState(false);
+  const attempt = useRef<{ answer: string; key: string } | null>(null);
+  const gateQueryKey = ['conversation-turn-gates', actorID, conversationID, messageID] as const;
+  const visibleState = interaction === 'pending' && expiredByTime ? 'expired' : interaction;
+  useEffect(() => {
+    const expiresAt = gate.expires_at;
+    if (!expiresAt) return undefined;
+    let timeout = 0;
+    const updateExpiry = () => {
+      const remaining = Date.parse(expiresAt) - Date.now();
+      if (remaining <= 0) setExpiredByTime(true);
+      else timeout = window.setTimeout(updateExpiry, Math.min(remaining, 2_147_000_000));
+    };
+    timeout = window.setTimeout(updateExpiry, 0);
+    return () => window.clearTimeout(timeout);
+  }, [gate.expires_at]);
+  const response = useMutation({
+    mutationFn: ({ value, idempotencyKey }: { value: string; idempotencyKey: string }) =>
+      portalApi.respondToConversationTurnGate(conversationID, messageID, gate.gate_id, gate.version, value, idempotencyKey),
+    onSuccess: async () => {
+      setInteraction('submitted');
+      setFeedback('补充信息已提交，主 Agent 正在恢复处理。');
+      await Promise.all([
+        client.invalidateQueries({ queryKey: gateQueryKey, exact: true }),
+        client.invalidateQueries({ queryKey: ['conversation-messages', conversationID], exact: true }),
+      ]);
+    },
+    onError: (error) => {
+      const apiError = error instanceof ApiError ? error : null;
+      if (apiError?.status === 409) {
+        setInteraction('conflict');
+        setFeedback('补充请求已变化，请重新读取最新状态。');
+      } else if (apiError?.status === 404) {
+        setInteraction('conflict');
+        setFeedback('这条补充请求已不可用，请重新读取当前状态。');
+      } else {
+        setInteraction('failed');
+        setFeedback('提交结果暂时无法确认。可以使用相同回答重试。');
+      }
+    },
+  });
+  const refresh = async () => {
+    setFeedback(null);
+    await Promise.all([
+      client.refetchQueries({ queryKey: gateQueryKey, exact: true }),
+      client.refetchQueries({ queryKey: ['conversation-messages', conversationID], exact: true }),
+    ]);
+    if (interaction === 'conflict' || interaction === 'expired') setInteraction('pending');
+  };
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (visibleState !== 'pending' || !answer.trim() || response.isPending) return;
+    const currentAttempt = attempt.current?.answer === answer ? attempt.current : { answer, key: newIdempotencyKey() };
+    attempt.current = currentAttempt;
+    setFeedback(null);
+    response.mutate({ value: answer, idempotencyKey: currentAttempt.key });
+  };
+  const stateLabel = visibleState === 'submitted' ? '已提交'
+    : visibleState === 'expired' ? '已过期'
+      : visibleState === 'conflict' ? '状态已变化'
+        : visibleState === 'failed' ? '提交待确认' : response.isPending ? '正在提交' : '等待补充';
+  const question = safeTaskActivityText(gate.question ?? '', 4_096).value;
+  return <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="Morde 的补充问题">
+    <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
+    <div className="chat-message-body">
+      <section id={`turn-gate-${encodeURIComponent(messageID)}-${encodeURIComponent(gate.gate_id)}-${gate.version}`}
+        className="chat-approval task-approval-card conversation-clarification-card" role="region" aria-label="需要补充信息">
+        <header className="task-approval-card-heading">
+          <h3>需要补充信息</h3>
+          <span>{stateLabel}</span>
+        </header>
+        <p>{question}</p>
+        {feedback && <p role={visibleState === 'conflict' || visibleState === 'expired' ? 'alert' : 'status'}>{feedback}</p>}
+        {(visibleState === 'pending' || visibleState === 'failed') && <form aria-label="提交补充信息" onSubmit={submit}>
+          <label className="sr-only" htmlFor={`turn-gate-answer-${encodeURIComponent(messageID)}-${encodeURIComponent(gate.gate_id)}`}>补充信息答复</label>
+          <textarea id={`turn-gate-answer-${encodeURIComponent(messageID)}-${encodeURIComponent(gate.gate_id)}`}
+            aria-label="补充信息答复" value={answer} maxLength={16_384}
+            placeholder="在这里补充信息…" disabled={response.isPending}
+            onChange={(event) => {
+              setAnswer(event.target.value);
+              if (attempt.current?.answer !== event.target.value) attempt.current = null;
+              if (interaction === 'failed') setInteraction('pending');
+            }} />
+          <div className="chat-approval-actions">
+            {interaction === 'failed' && <button type="button" className="button button-secondary" disabled={response.isPending}
+              onClick={() => {
+                const currentAttempt = attempt.current;
+                if (currentAttempt && currentAttempt.answer === answer && answer.trim()) {
+                  response.mutate({ value: currentAttempt.answer, idempotencyKey: currentAttempt.key });
+                }
+              }}>使用相同回答重试</button>}
+            <button type="submit" className="button button-primary" disabled={!answer.trim() || response.isPending}>
+              {response.isPending ? '正在提交…' : '提交并继续'}
+            </button>
+          </div>
+        </form>}
+        {(visibleState === 'conflict' || visibleState === 'expired') && <button type="button" className="button button-secondary"
+          disabled={response.isPending} onClick={() => void refresh()}>重新检查</button>}
+      </section>
+    </div>
+  </div>;
+}
+
 function taskAgentActivityGroups(task: Task): TaskAgentActivityGroup[] {
   const steps = task.steps.filter(isTaskWorkItem)
     .sort((left, right) => left.sequence - right.sequence);
@@ -2544,97 +2883,171 @@ function taskAgentActivityItems(steps: TaskStep[], records: TaskActivityRecord[]
 }
 
 type TaskFeedState = 'connected' | 'disconnected' | 'resyncing';
+type NetworkAvailability = 'checking' | 'online' | 'offline';
+class OfflineMessageError extends Error {
+  constructor() { super('网络已断开，消息保留在本机；恢复连接后再发送。'); this.name = 'OfflineMessageError'; }
+}
 
-function TaskStream({ task, conversationID, onState }: {
-  task: Task; conversationID: string; onState: (id: string, state: TaskFeedState) => void;
+function TaskEventStream({ tasks, onState, conversationID, conversationChangesEnabled }: {
+  tasks: Task[]; onState: (id: string, state: TaskFeedState | null) => void;
+  conversationID: string | null; conversationChangesEnabled: boolean;
 }) {
   const client = useQueryClient();
-  const cursor = useRef(task.event_sequence);
+  const cursors = useRef(new Map<string, number>());
+  const reconnectAttempts = useRef({ signature: '', count: 0 });
   const [generation, setGeneration] = useState(0);
-  const terminal = terminalTaskStatuses.has(task.status);
-  useEffect(() => { cursor.current = Math.max(cursor.current, task.event_sequence); }, [task.event_sequence]);
+  const watchedTasks = tasks.filter((task) => !terminalTaskStatuses.has(task.status)).slice(0, maxTaskEventStreams);
+  const taskIDs = watchedTasks.map((task) => task.id);
+  const taskSignature = taskIDs.join(',');
+  const watchedConversationID = conversationChangesEnabled ? conversationID : null;
+  const tasksByID = new Map(watchedTasks.map((task) => [task.id, task]));
+  const tasksByIDRef = useRef(tasksByID);
+  useLayoutEffect(() => { tasksByIDRef.current = tasksByID; });
   useEffect(() => {
-    if (terminal) return;
+    const ids = taskSignature ? taskSignature.split(',') : [];
+    if (!ids.length && !watchedConversationID) return;
+    const signature = `${taskSignature}:${watchedConversationID ?? ''}`;
+    if (reconnectAttempts.current.signature !== signature) reconnectAttempts.current = { signature, count: 0 };
+    for (const id of ids) {
+      const task = tasksByIDRef.current.get(id);
+      if (task) cursors.current.set(id, Math.max(cursors.current.get(id) ?? 0, task.event_sequence));
+    }
     const controller = new AbortController();
     let disposed = false;
     let resyncing = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
-    let snapshotRefresh: ReturnType<typeof setTimeout> | undefined;
-    const resync = (reconnectDelay = 0) => {
+    const snapshotRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
+    const workDetailRefreshes = new Set<string>();
+    const messageRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
+    const messageCatchUpRefreshes = new Set<string>();
+    const nextReconnectDelay = () => {
+      const delays = [3_000, 5_000, 10_000, 30_000, 60_000];
+      const attempt = reconnectAttempts.current.count++;
+      return delays[Math.min(attempt, delays.length - 1)];
+    };
+    const queueConversationMessageRefresh = (id: string, delay = 750, catchUpAfterInFlight = false) => {
+      if (catchUpAfterInFlight) messageCatchUpRefreshes.add(id);
+      if (messageRefreshes.has(id)) return;
+      messageRefreshes.set(id, setTimeout(() => {
+        messageRefreshes.delete(id);
+        const needsCatchUp = messageCatchUpRefreshes.delete(id);
+        if (disposed) return;
+        const queryKey = ['conversation-messages', id];
+        const alreadyFetching = client.getQueryState(queryKey)?.fetchStatus === 'fetching';
+        if (needsCatchUp && alreadyFetching) {
+          // The in-flight response may have been captured before the change.
+          void client.invalidateQueries({ queryKey }, { cancelRefetch: false }).then(() => {
+            if (!disposed) void client.invalidateQueries({ queryKey });
+          });
+        } else void client.invalidateQueries({ queryKey });
+      }, delay));
+    };
+    const resync = (snapshotIDs = ids, reconnectDelay = 0) => {
       if (disposed || resyncing) return;
       resyncing = true;
-      if (snapshotRefresh !== undefined) { clearTimeout(snapshotRefresh); snapshotRefresh = undefined; }
+      for (const timer of snapshotRefreshes.values()) clearTimeout(timer);
+      snapshotRefreshes.clear();
+      workDetailRefreshes.clear();
       controller.abort();
-      onState(task.id, 'resyncing');
-      void client.fetchQuery({ queryKey: ['task', task.id], queryFn: () => portalApi.task(task.id), staleTime: 0,
-        structuralSharing: latestTaskSnapshot }).then((snapshot) => {
+      for (const id of ids) onState(id, 'resyncing');
+      void Promise.all(snapshotIDs.map(async (id) => ({ id,
+        snapshot: await client.fetchQuery({ queryKey: ['task', id], queryFn: () => portalApi.task(id), staleTime: 0,
+          structuralSharing: latestTaskSnapshot }),
+      }))).then((snapshots) => {
         if (!disposed) {
-          if (snapshot.event_sequence < cursor.current) {
-            retry = setTimeout(() => { resyncing = false; resync(); }, 1000);
-            return;
+          for (const { id, snapshot } of snapshots) {
+            const previous = cursors.current.get(id) ?? 0;
+            if (snapshot.event_sequence < previous) {
+              retry = setTimeout(() => { resyncing = false; resync(snapshotIDs, 1000); }, 1000);
+              return;
+            }
+            cursors.current.set(id, snapshot.event_sequence);
+            const conversation = tasksByIDRef.current.get(id)?.conversation_id;
+            if (conversation) void client.invalidateQueries({ queryKey: ['conversation-messages', conversation] });
+            void client.invalidateQueries({ queryKey: ['task-step-detail'], predicate: (query) => query.queryKey[4] === id });
+            void client.invalidateQueries({ queryKey: ['task-activity-after'], predicate: (query) => query.queryKey[4] === id });
           }
-          cursor.current = snapshot.event_sequence;
-          void client.invalidateQueries({ queryKey: ['conversation-messages', conversationID] });
-          void client.invalidateQueries({ queryKey: ['task-step-detail'], predicate: (query) => query.queryKey[4] === task.id });
           const reconnect = () => setGeneration((value) => value + 1);
           if (reconnectDelay) retry = setTimeout(reconnect, reconnectDelay);
           else reconnect();
         }
       }).catch((error: unknown) => {
         if (!disposed) {
-          onState(task.id, 'disconnected');
+          for (const id of ids) onState(id, 'disconnected');
           if (!isResourceNoLongerAccessible(error)) retry = setTimeout(() => setGeneration((value) => value + 1), 3000);
         }
       });
     };
-    const queueSnapshotRefresh = () => {
-      if (snapshotRefresh !== undefined) return;
-      snapshotRefresh = setTimeout(() => {
-        snapshotRefresh = undefined;
+    const queueSnapshotRefresh = (id: string, refreshWorkDetails = true) => {
+      if (refreshWorkDetails) workDetailRefreshes.add(id);
+      if (snapshotRefreshes.has(id)) return;
+      snapshotRefreshes.set(id, setTimeout(() => {
+        snapshotRefreshes.delete(id);
         if (disposed || resyncing) return;
-        const queryKey = ['task', task.id];
+        const refreshDetails = workDetailRefreshes.delete(id);
+        const queryKey = ['task', id];
         const alreadyFetching = client.getQueryState(queryKey)?.fetchStatus === 'fetching';
         void client.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false }).then(() => {
+          if (refreshDetails) {
+            void client.invalidateQueries({ queryKey: ['task-step-detail'], predicate: (query) => query.queryKey[4] === id });
+            void client.invalidateQueries({ queryKey: ['task-activity-after'], predicate: (query) => query.queryKey[4] === id });
+          }
           if (!disposed && !resyncing && alreadyFetching &&
-              (client.getQueryData<Task>(queryKey)?.event_sequence ?? -1) < cursor.current) queueSnapshotRefresh();
+              (client.getQueryData<Task>(queryKey)?.event_sequence ?? -1) < (cursors.current.get(id) ?? -1)) queueSnapshotRefresh(id);
         });
-      }, 180);
+      }, 500));
     };
     const consumeEvent = (type: string, eventData: string) => {
         if (disposed || resyncing) return;
+        reconnectAttempts.current.count = 0;
         let value: unknown;
         try { value = JSON.parse(eventData); } catch { return; }
         if (type === 'task.snapshot_required') {
-          resync();
+          if (value && typeof value === 'object' && 'task_id' in value && typeof value.task_id === 'string' && ids.includes(value.task_id)) {
+            resync([value.task_id]);
+          } else resync();
           return;
         }
         if (!value || typeof value !== 'object' || !('task_id' in value) || !('sequence' in value) ||
-          value.task_id !== task.id || typeof value.sequence !== 'number' || !Number.isSafeInteger(value.sequence) || value.sequence <= cursor.current) return;
-        if (value.sequence > cursor.current + 1) {
-          resync();
+          typeof value.task_id !== 'string' || !ids.includes(value.task_id) || typeof value.sequence !== 'number' || !Number.isSafeInteger(value.sequence)) return;
+        const id = value.task_id;
+        const previous = cursors.current.get(id) ?? 0;
+        if (value.sequence <= previous) return;
+        if (value.sequence > previous + 1) {
+          resync([id]);
           return;
         }
-        cursor.current = value.sequence;
-        onState(task.id, 'connected');
+        cursors.current.set(id, value.sequence);
+        onState(id, 'connected');
         // Coalesce consecutive task events; don't cancel a snapshot already in flight.
-        queueSnapshotRefresh();
-        void client.invalidateQueries({ queryKey: ['task-step-detail'], predicate: (query) => query.queryKey[4] === task.id });
-        if (type === 'task.status' || type === 'task.waiting_user') {
+        queueSnapshotRefresh(id, type !== 'task.message');
+        const conversationID = tasksByIDRef.current.get(id)?.conversation_id;
+        if (type === 'task.status' || type === 'task.waiting_user' || type === 'task.wait') {
           void client.invalidateQueries({ queryKey: ['assistant-account-tasks'] });
-          void client.invalidateQueries({ queryKey: ['conversation-tasks', conversationID] });
+          if (conversationID) void client.invalidateQueries({ queryKey: ['conversation-tasks', conversationID] });
+          if (type === 'task.status' && conversationID) queueConversationMessageRefresh(conversationID, 150, true);
         }
         const revisionStarted = type === 'task.step' && 'payload' in value && value.payload !== null &&
           typeof value.payload === 'object' && 'phase' in value.payload && value.payload.phase === 'started';
         if (revisionStarted || type === 'task.message' || type === 'task.result' || type === 'task.response') {
-          void client.invalidateQueries({ queryKey: ['conversation-messages', conversationID] });
+          if (conversationID) queueConversationMessageRefresh(conversationID);
         }
     };
     const connect = async () => {
+      let connectedAt = 0;
       try {
-        const response = await requestFetch(`/api/tasks/${encodeURIComponent(task.id)}/events?after=${cursor.current}`, {
+        const params = new URLSearchParams({ ids: ids.join(','), after: JSON.stringify(Object.fromEntries(ids.map((id) => [id, cursors.current.get(id) ?? 0]))) });
+        if (watchedConversationID) params.set('conversation_id', watchedConversationID);
+        const response = await requestFetch(`/api/tasks/events/stream?${params.toString()}`, {
           headers: { accept: 'text/event-stream' }, signal: controller.signal,
         });
         if (!response.ok) {
+          if (response.status === 410) { resync(ids, nextReconnectDelay()); return; }
+          if ([401, 403, 404, 405, 501].includes(response.status)) {
+            if (!disposed) for (const id of ids) onState(id, 'disconnected');
+            if ([404, 405, 501].includes(response.status)) retry = setTimeout(() => setGeneration((value) => value + 1), 5 * 60_000);
+            return;
+          }
           const traceID = response.headers.get('x-trace-id');
           const reference = traceID && /^[0-9a-f]{32}$/.test(traceID) ? `; trace ID ${traceID}` : '';
           throw new ApiError({ message: `Task event stream failed (HTTP ${response.status})${reference}`,
@@ -2642,23 +3055,43 @@ function TaskStream({ task, conversationID, onState }: {
             details: { request_id: response.headers.get('x-request-id'), trace_id: traceID } });
         }
         if (!response.body) throw new ApiError({ message: 'Task event stream response has no body', code: 'unavailable', status: response.status });
-        if (!disposed && !resyncing) onState(task.id, 'connected');
+        connectedAt = Date.now();
+        if (!disposed && !resyncing) for (const id of ids) onState(id, 'connected');
         await consumeServerSentEvents(response, (event) => {
+          if (event.event === 'conversation.changed' && watchedConversationID) {
+            void client.invalidateQueries({
+              queryKey: ['conversation-message-retry-eligibility'],
+              predicate: (query) => query.queryKey[1] === watchedConversationID,
+            });
+            queueConversationMessageRefresh(watchedConversationID, 150, true);
+            return;
+          }
           if (taskEventTypes.includes(event.event as (typeof taskEventTypes)[number])) consumeEvent(event.event, event.data);
         }, controller.signal);
-        if (!disposed && !resyncing && !controller.signal.aborted) resync(1500);
+        if (!disposed && !resyncing && !controller.signal.aborted) {
+          if (Date.now() - connectedAt >= 10_000) reconnectAttempts.current.count = 0;
+          resync(ids, nextReconnectDelay());
+        }
       } catch {
-        if (!disposed && !resyncing && !controller.signal.aborted) resync(1500);
+        if (!disposed && !resyncing && !controller.signal.aborted) {
+          for (const id of ids) onState(id, 'disconnected');
+          if (connectedAt) resync(ids, nextReconnectDelay());
+          else retry = setTimeout(() => setGeneration((value) => value + 1), nextReconnectDelay());
+        }
       }
     };
     void connect();
     return () => {
       disposed = true;
       if (retry !== undefined) clearTimeout(retry);
-      if (snapshotRefresh !== undefined) clearTimeout(snapshotRefresh);
+      for (const timer of snapshotRefreshes.values()) clearTimeout(timer);
+      for (const timer of messageRefreshes.values()) clearTimeout(timer);
+      messageCatchUpRefreshes.clear();
+      workDetailRefreshes.clear();
       controller.abort();
+      for (const id of ids) onState(id, null);
     };
-  }, [client, conversationID, generation, onState, task.id, terminal]);
+  }, [client, generation, onState, taskSignature, watchedConversationID]);
   return null;
 }
 
@@ -2727,6 +3160,126 @@ function PCDeliveryVisibilityObservation(props: { taskID: string; messageID: str
   return null;
 }
 
+function PCResultReadVisibilityObservation(props: {
+  conversationID: string; taskID: string; taskRevision: number; messageID: string;
+}) {
+  const { conversationID, taskID, taskRevision, messageID } = props;
+  useEffect(() => {
+    const target = document.getElementById(`conversation-message-${encodeURIComponent(messageID)}`);
+    if (!target || typeof IntersectionObserver === 'undefined') return;
+
+    let visible = false;
+    let recorded = false;
+    let inFlight = false;
+    let attempts = 0;
+    let retryDelay = 0;
+    let timer: number | undefined;
+    const schedule = () => {
+      if (!visible || document.visibilityState !== 'visible' || recorded || inFlight || attempts >= 3 || timer !== undefined) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        attempts += 1;
+        inFlight = true;
+        void portalApi.recordConversationResultReadReceipt({
+          conversation_id: conversationID, task_id: taskID, task_revision: taskRevision, message_id: messageID,
+        }).then(() => { recorded = true; }).catch((error: unknown) => {
+          const retryable = !(error instanceof ApiError) || error.status === 408 || error.status === 425 ||
+            error.status === 429 || error.status >= 500;
+          if (retryable && attempts < 3 && visible && document.visibilityState === 'visible') retryDelay = attempts * 1000;
+        }).finally(() => {
+          inFlight = false;
+          if (retryDelay > 0) {
+            const delay = retryDelay;
+            retryDelay = 0;
+            timer = window.setTimeout(() => { timer = undefined; schedule(); }, delay);
+          }
+        });
+      }, 700);
+    };
+    const observer = new IntersectionObserver((entries) => {
+      const entry = entries.find((item) => item.target === target);
+      visible = Boolean(entry?.isIntersecting && entry.intersectionRect.height >= Math.min(32, entry.boundingClientRect.height) &&
+        entry.intersectionRect.width >= Math.min(48, entry.boundingClientRect.width) &&
+        entry.intersectionRect.height > 0 && entry.intersectionRect.width > 0);
+      if (!visible && timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      } else {
+        schedule();
+      }
+    }, { threshold: [0] });
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') {
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          timer = undefined;
+        }
+      } else {
+        schedule();
+      }
+    };
+    const onOnline = () => schedule();
+    observer.observe(target);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('online', onOnline);
+    return () => {
+      observer.disconnect();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('online', onOnline);
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [conversationID, messageID, taskID, taskRevision]);
+  return null;
+}
+
+function TaskResultConfirmationActions({ tasks }: { tasks: Task[] }) {
+  const queryClient = useQueryClient();
+  const [pendingTaskID, setPendingTaskID] = useState<string | null>(null);
+  const [confirmedTaskKeys, setConfirmedTaskKeys] = useState<Set<string>>(() => new Set());
+  const [error, setError] = useState<string | null>(null);
+  if (!tasks.length) return null;
+
+  const confirm = async (task: Task) => {
+    const revision = task.current_revision;
+    const messageID = task.outcome?.message_id;
+    if (!Number.isSafeInteger(revision) || revision === undefined || !messageID || pendingTaskID) return;
+    setPendingTaskID(task.id);
+    setError(null);
+    try {
+      await portalApi.confirmConversationResult({
+        conversation_id: task.conversation_id, task_id: task.id, task_revision: revision, message_id: messageID,
+      });
+      setConfirmedTaskKeys((previous) => new Set(previous).add(task.id + ':' + revision));
+      await queryClient.invalidateQueries({ queryKey: ['task', task.id] });
+    } catch {
+      setError('暂时无法记录确认，请重试。');
+    } finally {
+      setPendingTaskID(null);
+    }
+  };
+
+  return <section className="task-activity-k2 task-result-confirmation" aria-label="任务结果确认">
+    <p>确认只表示你已收到结果，不代表结果已通过验收。</p>
+    {tasks.map((task) => {
+      const revision = task.current_revision;
+      const confirmed = task.outcome?.confirmation?.state === 'confirmed' ||
+        (Number.isSafeInteger(revision) && confirmedTaskKeys.has(task.id + ':' + revision));
+      const title = task.display_title || task.objective || '任务';
+      return <div key={task.id + ':' + (revision ?? 'unknown')}>
+        <span>{tasks.length > 1 ? title : '任务结果'}</span>
+        {confirmed
+          ? <p role="status">已确认收到</p>
+          : <button type="button" className="button button-small button-secondary"
+            disabled={pendingTaskID !== null}
+            onClick={() => void confirm(task)}>
+            {pendingTaskID === task.id ? '正在记录…' : '确认收到结果'}
+          </button>}
+      </div>;
+    })}
+    {error && <p role="alert">{error}</p>}
+  </section>;
+}
+
 export function Assistant() {
   const outletContext = useOutletContext<AssistantOutletContext | null>();
   const client = useQueryClient();
@@ -2775,6 +3328,10 @@ export function Assistant() {
   const workRowOrigin = useRef<{ id: string; top: number } | null>(null);
   const [visibleTaskPanelCount, setVisibleTaskPanelCount] = useState(5);
   const [pendingTaskActions, setPendingTaskActions] = useState<Map<string, { fingerprint: string; key: string }>>(() => new Map());
+  const [conversationForkConfirmation, setConversationForkConfirmation] = useState<ConversationForkTarget | null>(null);
+  const [conversationForkError, setConversationForkError] = useState<string | null>(null);
+  const [conversationForkInFlightScope, setConversationForkInFlightScope] = useState<string | null>(null);
+  const conversationForksInFlight = useRef(new Set<string>());
   const [modelRecoveryRetryingTaskIDs, setModelRecoveryRetryingTaskIDs] = useState<ReadonlySet<string>>(() => new Set());
   const modelRecoveryRetriesInFlight = useRef(new Set<string>());
   const [clarificationAnswers, setClarificationAnswers] = useState<Record<string, string>>({});
@@ -2783,9 +3340,18 @@ export function Assistant() {
   const [clarificationInteractions, setClarificationInteractions] = useState<Record<string, ClarificationInteraction>>({});
   const clarificationSubmissionsInFlight = useRef(new Set<string>());
   const [taskEventFeeds, setTaskEventFeeds] = useState<Record<string, TaskFeedState>>({});
-  const setTaskEventFeed = useCallback((id: string, state: TaskFeedState) => {
-    setTaskEventFeeds((current) => current[id] === state ? current : { ...current, [id]: state });
+  const setTaskEventFeed = useCallback((id: string, state: TaskFeedState | null) => {
+    setTaskEventFeeds((current) => {
+      if (state === null) {
+        if (!(id in current)) return current;
+        const next = { ...current };
+        delete next[id];
+        return next;
+      }
+      return current[id] === state ? current : { ...current, [id]: state };
+    });
   }, []);
+  const taskEventsConnected = Object.values(taskEventFeeds).some((state) => state === 'connected');
   const handledNavigationTaskID = useRef<string | null>(null);
   const [enableExecutionConfirmationOpen, setEnableExecutionConfirmationOpen] = useState(false);
   const enableExecutionAttempt = useRef<{ userID: string; epoch: number; key: string } | null>(null);
@@ -2898,9 +3464,7 @@ export function Assistant() {
   const ensureMainErrorToastID = useRef<number | null>(null);
   const conversationView = useRef<HTMLDivElement>(null);
   const olderMessagesAnchor = useRef<{ conversationID: string; height: number; top: number } | null>(null);
-  const conversationScrollPositions = useRef(new Map<string, number>());
   const previousScrollPositionKey = useRef<string | null>(null);
-  const pendingScrollRestoreKey = useRef<string | null>(null);
   const historyLoadsInFlight = useRef(new Set<string>());
   const variantScrollAnchor = useRef<number | null>(null);
   const sendingVariantOperationKeys = useRef(new Set<string>());
@@ -2918,6 +3482,56 @@ export function Assistant() {
     pdfPreparationControllers.current.clear();
   }, []);
   const [visibleSideConversationCount, setVisibleSideConversationCount] = useState(5);
+  const [networkAvailability, setNetworkAvailability] = useState<NetworkAvailability>(() =>
+    typeof navigator !== 'undefined' && navigator.onLine ? 'checking' : 'offline');
+  const networkAvailabilityRef = useRef(networkAvailability);
+  const [desktopSessionConnected, setDesktopSessionConnected] = useState(() => !desktopSessionBridge()?.portalSessionState);
+  const desktopSessionConnectedRef = useRef(desktopSessionConnected);
+  const updateNetworkAvailability = useCallback((next: NetworkAvailability) => {
+    const current = typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : next;
+    networkAvailabilityRef.current = current;
+    setNetworkAvailability((previous) => previous === current ? previous : current);
+  }, []);
+  useEffect(() => {
+    const onOffline = () => updateNetworkAvailability('offline');
+    const onOnline = () => updateNetworkAvailability('checking');
+    const onNetworkError = () => updateNetworkAvailability('offline');
+    const onNetworkRecovered = () => updateNetworkAvailability('online');
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('morde:api-network-error', onNetworkError);
+    window.addEventListener('morde:api-network-recovered', onNetworkRecovered);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('morde:api-network-error', onNetworkError);
+      window.removeEventListener('morde:api-network-recovered', onNetworkRecovered);
+    };
+  }, [updateNetworkAvailability]);
+  useEffect(() => {
+    const bridge = desktopSessionBridge();
+    if (!bridge?.portalSessionState) return undefined;
+    let active = true;
+    let updates = 0;
+    let sawOffline = false;
+    const apply = (value: unknown) => {
+      if (!active || !value || typeof value !== 'object' || !('connected' in value) || typeof value.connected !== 'boolean') return;
+      desktopSessionConnectedRef.current = value.connected;
+      setDesktopSessionConnected(value.connected);
+      if (!value.connected) {
+        sawOffline = true;
+        updateNetworkAvailability('offline');
+      } else if (sawOffline) {
+        sawOffline = false;
+        updateNetworkAvailability('checking');
+        void client.refetchQueries({ type: 'active' });
+      }
+    };
+    const unsubscribe = bridge.onPortalSessionState?.((value) => { updates++; apply(value); });
+    void bridge.portalSessionState().then((value) => { if (updates === 0) apply(value); })
+      .catch(() => { if (updates === 0) apply({ connected: false }); });
+    return () => { active = false; unsubscribe?.(); };
+  }, [client, updateNetworkAvailability]);
   const capabilities = useQuery({ queryKey: ['service-capabilities'], queryFn: portalApi.capabilities });
   const taskActivityIdentity = useRef<{ actorID: string; serviceInstanceID: string } | null>(null);
   useEffect(() => {
@@ -3002,6 +3616,20 @@ export function Assistant() {
   });
   const execution = useQuery({ queryKey: ['execution-control'], queryFn: portalApi.execution, refetchInterval: 15000,
     enabled: capabilities.data?.supported_features.includes('cloud_tasks') === true });
+  const lastExecutionControlFence = useRef<string | null>(null);
+  const executionOwnerID = execution.data?.owner_id;
+  const executionEpoch = execution.data?.epoch;
+  const executionState = execution.data?.state;
+  useEffect(() => {
+    if (!executionOwnerID || executionEpoch === undefined || !executionState) return;
+    const fence = `${executionOwnerID}:${executionEpoch}:${executionState}`;
+    const previousFence = lastExecutionControlFence.current;
+    lastExecutionControlFence.current = fence;
+    if (previousFence === fence || (previousFence === null && executionState === 'enabled')) return;
+    void client.invalidateQueries({ queryKey: ['task'] });
+    void client.invalidateQueries({ queryKey: ['conversation-tasks'] });
+    void client.invalidateQueries({ queryKey: ['assistant-account-tasks'] });
+  }, [client, executionEpoch, executionOwnerID, executionState]);
   const enableExecution = useMutation({
     mutationFn: async ({ ownerID, epoch, key }: { ownerID: string; epoch: number; key: string }) => {
       const state = await portalApi.enableExecution(epoch, key);
@@ -3345,11 +3973,53 @@ export function Assistant() {
     queryFn: ({ pageParam }) => portalApi.conversationMessages(conversationID!, pageParam),
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     enabled: Boolean(conversationID),
-    refetchInterval: (query) => !isResourceNoLongerAccessible(query.state.error) && query.state.data?.pages.some((page) => page.items.some((item) =>
-      item.routing_status === 'pending' || item.routing_status === 'processing' || item.routing_status === 'cancel_requested' || item.routing_status === 'waiting_adjustment' ||
-      ['queued', 'running', 'waiting_user'].includes(conversationToolActivity(item)?.status ?? ''))) ? 2000 : false,
+    refetchInterval: (query) => {
+      if (isResourceNoLongerAccessible(query.state.error)) return false;
+      if (query.state.error) return isTransientNetworkError(query.state.error) ? 30_000 : false;
+      const activeMessages = query.state.data?.pages.flatMap((page) => page.items).filter((item) =>
+        item.routing_status === 'pending' || item.routing_status === 'processing' || item.routing_status === 'cancel_requested' || item.routing_status === 'waiting_adjustment' ||
+        ['queued', 'running', 'waiting_user'].includes(conversationToolActivity(item)?.status ?? '')) ?? [];
+      if (!activeMessages.length) {
+        return query.state.data?.pages.some((page) => page.items.some((item) => item.role === 'assistant')) ? 5_000 : false;
+      }
+      const needsPolling = activeMessages.some((item) => {
+        const taskID = item.task_id ?? item.related_task_id;
+        return !taskID || taskEventFeeds[taskID] !== 'connected';
+      });
+      return needsPolling || !taskEventsConnected ? 15_000 : false;
+    },
   });
-  const conversationContentAccessRevoked = isResourceNoLongerAccessible(messages.error);
+  const messageReadScope = JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '', conversationID ?? '']);
+  const [lastMessageReadFailure, setLastMessageReadFailure] = useState<{ scope: string; error: unknown } | null>(null);
+  useEffect(() => {
+    if (!conversationID) return undefined;
+    let active = true;
+    const key = ['conversation-messages', conversationID] as const;
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.query.queryKey[0] !== key[0] || event.query.queryKey[1] !== key[1]) return;
+      if (event.action.type === 'error') setLastMessageReadFailure({ scope: messageReadScope, error: event.query.state.error });
+      else if (event.action.type === 'success' && !event.action.manual) setLastMessageReadFailure((previous) => previous?.scope === messageReadScope ? null : previous);
+    });
+    queueMicrotask(() => {
+      const state = active ? client.getQueryState(key) : undefined;
+      if (state?.status === 'error') setLastMessageReadFailure({ scope: messageReadScope, error: state.error });
+    });
+    return () => { active = false; unsubscribe(); };
+  }, [client, conversationID, messageReadScope]);
+  const messageReadError = messages.isError ? messages.error : lastMessageReadFailure?.scope === messageReadScope
+    ? lastMessageReadFailure.error : null;
+  const conversationContentAccessRevoked = isResourceNoLongerAccessible(messageReadError);
+  const messageReadOffline = messages.fetchStatus === 'paused' || networkAvailability === 'offline' || !desktopSessionConnected;
+  const showMessageReadProblem = !conversationContentAccessRevoked &&
+    (Boolean(messageReadError) && !messages.isFetchNextPageError || messages.isPending && messageReadOffline);
+  const conversationReadBlocksSending = Boolean(conversationID && (conversationContentAccessRevoked || showMessageReadProblem));
+  const canSendConversationMessage = desktopSessionConnected && networkAvailability === 'online' && typeof navigator !== 'undefined' && navigator.onLine
+    && !conversationReadBlocksSending;
+  const sendBlockMessage = !navigator.onLine || networkAvailability === 'offline' || !desktopSessionConnected
+    ? '网络已断开，恢复连接后才能发送消息。'
+    : conversationContentAccessRevoked ? '当前对话暂不可访问，恢复后才能发送。输入内容会保留。'
+      : conversationReadBlocksSending ? '消息暂时无法读取，恢复后才能发送。输入内容会保留。'
+        : '正在确认服务连接，确认后即可发送消息。';
   const conversationMessageItems = conversationContentAccessRevoked ? [] : flattenConversationPages(messages.data);
   const routingRetryCapabilityConfirmed = capabilities.isSuccess && !capabilities.isError && !capabilities.isFetching
     && Boolean(capabilities.data?.service_instance_id)
@@ -3358,7 +4028,9 @@ export function Assistant() {
     || capabilities.isFetching || !capabilities.data?.service_instance_id ? 'unknown'
       : routingRetryCapabilityConfirmed ? 'confirmed' : 'unsupported';
   const routingRetryCandidateMessages = conversationMessageItems.filter((item) =>
-    isUnlinkedRoutingFailure(item) && Boolean(user?.id) && conversationMessageActorID(item) === user?.id);
+    isUnlinkedRoutingFailure(item) && item.routing_failure_reason !== 'partial_reply_interrupted' &&
+      item.routing_failure_reason !== 'privacy_context_reset_required' &&
+      Boolean(user?.id) && conversationMessageActorID(item) === user?.id);
   const routingRetryEligibilityQueries = useQueries({ queries: routingRetryCandidateMessages.map((item) => {
     const actorID = user!.id;
     const serviceInstanceID = capabilities.data?.service_instance_id ?? '';
@@ -3370,18 +4042,18 @@ export function Assistant() {
       retry: false,
       refetchOnWindowFocus: false,
       refetchInterval: (query: { state: { data: Awaited<ReturnType<typeof portalApi.conversationMessageRetryEligibility>> | undefined } }) =>
-        retryEligibilityNeedsRefresh(query.state.data) ? 2000 : false,
+        retryEligibilityNeedsRefresh(query.state.data) ? 10_000 : false,
       refetchIntervalInBackground: true,
     };
   }) });
   const retrySnapshotNeedsRefresh = routingRetryEligibilityQueries.some((query) => retryEligibilityNeedsRefresh(query.data));
   useEffect(() => {
-    if (!conversationID || !retrySnapshotNeedsRefresh) return;
+    if (!conversationID || !retrySnapshotNeedsRefresh || messageReadError) return;
     const refreshMessages = () => void client.invalidateQueries({ queryKey: ['conversation-messages', conversationID] });
     refreshMessages();
-    const timer = window.setInterval(refreshMessages, 2000);
+    const timer = window.setInterval(refreshMessages, 10_000);
     return () => window.clearInterval(timer);
-  }, [client, conversationID, retrySnapshotNeedsRefresh]);
+  }, [client, conversationID, messageReadError, retrySnapshotNeedsRefresh]);
   const routingRetryEligibilityByMessageID = new Map(routingRetryCandidateMessages.map((item, index) =>
     [item.id, routingRetryEligibilityQueries[index]] as const));
   const [unknownRetryConfirmation, setUnknownRetryConfirmation] = useState<{ messageID: string; warning: string } | null>(null);
@@ -3393,6 +4065,7 @@ export function Assistant() {
       const actorID = user?.id;
       const serviceInstanceID = capabilities.data?.service_instance_id;
       if (!target || !isUnlinkedRoutingFailure(target) || target.routing_failure_reason === 'message_too_long'
+        || target.routing_failure_reason === 'partial_reply_interrupted' || target.routing_failure_reason === 'privacy_context_reset_required'
         || !actorID || conversationMessageActorID(target) !== actorID
         || !capabilities.isSuccess || capabilities.isError || capabilities.isFetching || !serviceInstanceID
         || !capabilities.data.supported_features.includes('conversation_auto_routing_v1')) {
@@ -3498,16 +4171,18 @@ export function Assistant() {
   const waitingAccountTasks = useQuery({
     queryKey: ['assistant-account-tasks', 'waiting_user'],
     queryFn: () => portalApi.tasks({ status: 'waiting_user' }),
-    enabled: Boolean(user?.id), refetchInterval: (query) => query.state.data?.items.length ? 5000 : 30000,
+    enabled: Boolean(user?.id), refetchInterval: (query) => query.state.data?.items.length ? 30_000 : 60_000,
   });
   const recentConversationTasks = useQuery({
     queryKey: ['conversation-tasks', conversationID, 'recent'],
     queryFn: () => portalApi.conversationTasks(conversationID!, { view: 'recent' }),
     enabled: Boolean(conversationID) && taskPanelOpen,
-    refetchInterval: 30000,
+    refetchInterval: 60_000,
   });
   const conversationTaskItems = conversationContentAccessRevoked ? [] : conversationTasks.data?.items ?? [];
   const recentConversationTaskItems = conversationContentAccessRevoked ? [] : recentConversationTasks.data?.items ?? [];
+  const taskPrivacyBlockedIDs = new Set([...(accountTasks.data?.items ?? []), ...(waitingAccountTasks.data?.items ?? []),
+    ...conversationTaskItems, ...recentConversationTaskItems].filter(taskConversationPrivacyBlocked).map((item) => item.id));
   const taskPanelItemsByID = new Map<string, TaskSummary>();
   for (const item of accountTasks.data?.items ?? []) taskPanelItemsByID.set(item.id, item);
   for (const item of waitingAccountTasks.data?.items ?? []) taskPanelItemsByID.set(item.id, item);
@@ -3523,7 +4198,9 @@ export function Assistant() {
   const taskIDs = [...new Set([
     ...conversationTaskItems.map((item) => item.id),
     ...filePanelRecentTaskIDs,
-    ...conversationMessageItems.flatMap((message) => [message.task_id, message.related_task_id].filter((id): id is string => Boolean(id))),
+    ...conversationMessageItems.flatMap((message) => [
+      message.task_id, message.related_task_id, ...(message.sources ?? []).map((source) => source.task_id),
+    ].filter((id): id is string => Boolean(id))),
     ...(waitingAccountTasks.data?.items.map((item) => item.id) ?? []),
     ...taskPanelPreviewTaskIDs,
     ...(taskDetailTaskID ? [taskDetailTaskID] : []),
@@ -3531,16 +4208,21 @@ export function Assistant() {
   const currentConversationTaskIDs = new Set([
     ...conversationTaskItems.map((item) => item.id),
     ...filePanelRecentTaskIDs,
-    ...conversationMessageItems.flatMap((message) => [message.task_id, message.related_task_id].filter((id): id is string => Boolean(id))),
+    ...conversationMessageItems.flatMap((message) => [
+      message.task_id, message.related_task_id, ...(message.sources ?? []).map((source) => source.task_id),
+    ].filter((id): id is string => Boolean(id))),
     ...(waitingAccountTasks.data?.items ?? []).filter((item) => item.conversation_id === conversationID).map((item) => item.id),
   ]);
   const taskQueries = useQueries({ queries: taskIDs.map((id) => ({
     queryKey: ['task', id], queryFn: () => portalApi.task(id),
     enabled: currentConversationTaskIDs.has(id) || taskPanelPreviewTaskIDs.has(id) || taskDetailTaskID === id,
     structuralSharing: latestTaskSnapshot,
-    refetchInterval: (query: { state: { data: Task | undefined; error: unknown } }) => assistantTaskDetailInterval(
-      query.state.data, isResourceNoLongerAccessible(query.state.error), taskEventFeeds[id] === 'connected',
-      conversationID, taskDetailTaskID === id),
+    refetchInterval: (query: { state: { data: Task | undefined; error: unknown } }) => {
+      if (query.state.data && terminalTaskStatuses.has(query.state.data.status) && currentConversationTaskIDs.has(id) &&
+          !isResourceNoLongerAccessible(query.state.error)) return 5_000;
+      return assistantTaskDetailInterval(query.state.data, isResourceNoLongerAccessible(query.state.error),
+        taskEventFeeds[id] === 'connected', conversationID, taskDetailTaskID === id);
+    },
   })) });
   const allTasks = taskQueries.flatMap((query) => query.data && !isResourceNoLongerAccessible(query.error) ? [query.data] : []);
   const tasks = allTasks.filter((task) => task.conversation_id === conversationID);
@@ -3552,10 +4234,11 @@ export function Assistant() {
   const startFeedbackActor = user?.id;
   const startFeedbackScope = capabilities.data?.service_instance_id && startFeedbackActor && conversationID
     ? JSON.stringify([capabilities.data.service_instance_id, startFeedbackActor, conversationID]) : '';
-  const visiblePlans = new Set(conversationMessageItems.filter(isTaskStartPlanMessage).map((message) => message.task_id));
+  const visibleStartFeedback = new Set(conversationMessageItems.filter((message) =>
+    isTaskStartPlanMessage(message) || isTaskProgressMessage(message)).map((message) => message.task_id));
   const startedWithoutVisibleFeedback = startFeedbackScope ? conversationMessageItems.flatMap((message) => {
     if (message.role !== 'user' || conversationMessageActorID(message) !== startFeedbackActor || message.routing_status !== 'routed' ||
-        message.duplicate_of_message_id || !message.task_id || message.agent_acknowledged || visiblePlans.has(message.task_id)) return [];
+        message.duplicate_of_message_id || !message.task_id || message.agent_acknowledged || visibleStartFeedback.has(message.task_id)) return [];
     const started = allTasksByID.get(message.task_id);
     return started?.conversation_id === conversationID && started.initiator_id === startFeedbackActor &&
       (started.status === 'running' || started.status === 'waiting_user') && started.current_revision_started === true &&
@@ -3595,7 +4278,43 @@ export function Assistant() {
       }
     }
   }, [capabilities.data?.service_instance_id, messages.data, user?.id]);
-  for (const item of allTasks) taskPanelItemsByID.set(item.id, item);
+  for (const item of allTasks) {
+    if (taskConversationPrivacyBlocked(item)) taskPrivacyBlockedIDs.add(item.id);
+    taskPanelItemsByID.set(item.id, item);
+  }
+  const [privacyTaskEvidence, setPrivacyTaskEvidence] = useState({ scope: '', ids: [] as string[] });
+  const retainedPrivacyIDs = privacyTaskEvidence.scope === messageReadScope ? privacyTaskEvidence.ids : [];
+  for (const id of retainedPrivacyIDs) taskPrivacyBlockedIDs.add(id);
+  const privacyTaskIDs = [...new Set([...retainedPrivacyIDs, ...[...taskPrivacyBlockedIDs].filter((id) =>
+    taskPanelItemsByID.get(id)?.conversation_id === conversationID)])].sort().join(',');
+  if (privacyTaskEvidence.scope !== messageReadScope || privacyTaskEvidence.ids.join(',') !== privacyTaskIDs) {
+    setPrivacyTaskEvidence({ scope: messageReadScope, ids: privacyTaskIDs ? privacyTaskIDs.split(',') : [] });
+  }
+  const privacyMessageGuardKey = privacyTaskIDs ? JSON.stringify([messageReadScope, privacyTaskIDs]) : '';
+  const [privacyMessageCheckedKey, setPrivacyMessageCheckedKey] = useState('');
+  const privacyMessageRefreshPending = Boolean(privacyMessageGuardKey && privacyMessageCheckedKey !== privacyMessageGuardKey);
+  const refetchPrivacyMessages = messages.refetch;
+  useEffect(() => {
+    if (!privacyMessageGuardKey || !conversationID) return;
+    let active = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const queryKey = ['conversation-messages', conversationID] as const;
+    const refresh = () => {
+      void client.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false })
+        .then(() => refetchPrivacyMessages({ cancelRefetch: true }))
+        .then((result) => {
+          if (!active) return;
+          if (result.isSuccess) setPrivacyMessageCheckedKey(privacyMessageGuardKey);
+          else retry = setTimeout(refresh, 5_000);
+        })
+        .catch(() => { if (active) retry = setTimeout(refresh, 5_000); });
+    };
+    refresh();
+    return () => { active = false; if (retry) clearTimeout(retry); };
+  }, [client, conversationID, refetchPrivacyMessages, privacyMessageGuardKey]);
+  const conversationRequiresPrivacyReset = conversationMessageItems.some((item) =>
+    item.routing_failure_reason === 'partial_reply_interrupted' || item.routing_failure_reason === 'privacy_context_reset_required') ||
+    [...taskPanelItemsByID.values()].some((item) => item.conversation_id === conversationID && taskPrivacyBlockedIDs.has(item.id));
   const taskPanelTasks = [...taskPanelItemsByID.values()].sort((left, right) => {
     const leftTask = allTasksByID.get(left.id);
     const rightTask = allTasksByID.get(right.id);
@@ -3623,12 +4342,13 @@ export function Assistant() {
       kind: 'attachment' as const, key: `attachment:${item.id}:${attachmentID}`, attachmentID,
       messageID: item.id, index: index + 1, createdAt: item.created_at,
     }))),
-    ...tasks.flatMap((item) => item.artifacts.filter(hasCompleteVerifiedArtifactProof).map((artifact) => ({ kind: 'artifact' as const,
+    ...tasks.filter((item) => !taskPrivacyBlockedIDs.has(item.id)).flatMap((item) => item.artifacts.filter(hasCompleteVerifiedArtifactProof).map((artifact) => ({ kind: 'artifact' as const,
       key: `artifact:${item.id}:${artifact.id}`, taskID: item.id, taskTitle: item.objective || '未命名任务',
       revisionLabel: taskArtifactRevisionLabel(item, artifact), artifact }))),
   ];
   const localFinalDeliveries: FinalConversationDelivery[] = [];
   const tasksAwaitingConversationReply = tasks.filter((task) => {
+    if (taskPrivacyBlockedIDs.has(task.id)) return false;
     // A newly requested revision owns the next result even while the previous
     // revision is still current on the worker. Its late reply stays in history.
     if (taskHasPendingRevision(task)) return true;
@@ -3675,6 +4395,7 @@ export function Assistant() {
       conversationReplyRefreshAttempts.current = null;
       return;
     }
+    if (messageReadError) return;
     if (conversationReplyRefreshAttempts.current?.key !== conversationReplyRefreshKey) {
       conversationReplyRefreshAttempts.current = { key: conversationReplyRefreshKey, count: 0 };
     }
@@ -3701,7 +4422,7 @@ export function Assistant() {
       active = false;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [client, conversationID, conversationReplyRefreshKey]);
+  }, [client, conversationID, conversationReplyRefreshKey, messageReadError]);
   const tasksByID = new Map(tasks.map((task) => [task.id, task]));
   const activePanelTasks = tasks.filter((task) => !terminalTaskStatuses.has(task.status));
   const selectedActiveTask = activePanelTasks.find((task) => task.id === taskDetailTaskID);
@@ -3721,7 +4442,6 @@ export function Assistant() {
     { failed: execution.isError, error: execution.error },
     { failed: Boolean(conversationID) && conversationDetail.isError, error: conversationDetail.error },
     { failed: Boolean(mainConversationID) && mainConversationDetail.isError, error: mainConversationDetail.error },
-    { failed: Boolean(conversationID) && messages.isError, error: messages.error },
     { failed: Boolean(conversationID) && conversationTasks.isError, error: conversationTasks.error },
     { failed: taskPanelOpen && taskPanelTab === 'tasks' && accountTasks.isError, error: accountTasks.error },
     { failed: Boolean(user?.id) && waitingAccountTasks.isError, error: waitingAccountTasks.error },
@@ -4002,6 +4722,26 @@ export function Assistant() {
   const selectedVariantMap = new Map(Object.entries(selectedMessageVariantVersions).map(([groupID, version]) => [groupID, version]));
   const variantTimeline = buildMessageVariantTimeline(mergedDisplayMessages, selectedVariantMap);
   const displayMessages = variantTimeline.items;
+  const tasklessClarificationMessages = displayMessages.filter((message) => Boolean(user?.id) && message.role === 'user' &&
+    message.conversation_id === conversationID && message.delivery_status === 'applied' && message.routing_status === 'waiting_user' &&
+    !message.task_id && !message.related_task_id && !message.duplicate_of_message_id);
+  const turnGateQueries = useQueries({ queries: tasklessClarificationMessages.map((message) => {
+    const actorID = user?.id ?? '';
+    return {
+      queryKey: ['conversation-turn-gates', actorID, message.conversation_id, message.id],
+      queryFn: () => portalApi.conversationTurnGates(message.conversation_id, message.id),
+      enabled: Boolean(actorID && !conversationContentAccessRevoked),
+      retry: false,
+      staleTime: 0,
+      refetchOnWindowFocus: true,
+      refetchInterval: (query: { state: { data: Awaited<ReturnType<typeof portalApi.conversationTurnGates>> | undefined } }) =>
+        query.state.data?.items.some((gate) => gate.kind === 'clarification' && gate.status === 'pending' &&
+          (!gate.expires_at || Date.parse(gate.expires_at) > Date.now())) ? 5_000 : false,
+      refetchIntervalInBackground: false,
+    };
+  }) });
+  const turnGatesByMessageID = new Map(tasklessClarificationMessages.map((message, index) =>
+    [message.id, turnGateQueries[index]] as const));
   const localDeliveryObserver = useMemo(() => newConversationDeliveryObserver((detail) => {
     window.dispatchEvent(new CustomEvent(conversationFinalAppliedEvent, { detail }));
   }), []);
@@ -4011,6 +4751,8 @@ export function Assistant() {
     capabilities.data?.supported_features.includes('conversation_delivery_receipts_v1'));
   const appliedDeliveryMessageIDs = new Set(displayMessages
     .filter((message) => !message.snapshotStatus || message.snapshotStatus === 'completed').map((message) => message.id));
+  const localFinalDeliveryKey = localFinalDeliveries.map((item) =>
+    `${item.conversationID}:${item.taskID}:${item.revision}:${item.messageID}`).join('|');
   useNativePCFinalDelivery(remoteReceiptReady ? localDeliveryScope : '', localFinalDeliveries
     .filter((item) => appliedDeliveryMessageIDs.has(item.messageID)));
   useEffect(() => {
@@ -4021,9 +4763,11 @@ export function Assistant() {
     observeVisibleConversation();
     document.addEventListener('visibilitychange', observeVisibleConversation);
     return () => document.removeEventListener('visibilitychange', observeVisibleConversation);
-  }, [localDeliveryScope, localDeliveryObserver, localFinalDeliveries, displayMessages]);
+    // The key is a stable projection of every field consumed above; query snapshots may recreate the array without changing any receipt.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localDeliveryScope, localDeliveryObserver, localFinalDeliveryKey, displayMessages]);
 
-  const messageVariantOperationGroups = [...variantTimeline.groups.values()].flatMap((group) => {
+  const messageVariantOperationGroups = (conversationRequiresPrivacyReset ? [] : [...variantTimeline.groups.values()]).flatMap((group) => {
     const groupMessages = [...group.versions.values()].flatMap((version) => version.messages);
     const interruptedMessages = groupMessages.filter((item) => item.role === 'assistant' && item.output_status === 'interrupted');
     const operations = variantOutbox.entries.filter((entry) => entry.operation.input.conversationID === conversationID &&
@@ -4245,6 +4989,10 @@ export function Assistant() {
   const startVariantOperation = async (groupID: string, messageID: string) => {
     const group = variantTimeline.groups.get(groupID);
     const serviceInstanceID = capabilities.data?.service_instance_id;
+    if (conversationRequiresPrivacyReset) {
+      notify('请新建空白会话并重新描述请求。', 'error');
+      return false;
+    }
     if (!group || !user?.id || !serviceInstanceID) {
       notify('账号、服务或消息版本尚未确认，无法执行此操作。', 'error');
       return false;
@@ -4262,12 +5010,20 @@ export function Assistant() {
   };
 
   const sendMessage = async (entry: MessageOutboxEntry, reconcile: boolean) => {
+    if (!desktopSessionConnectedRef.current || networkAvailabilityRef.current !== 'online' || !navigator.onLine) {
+      await outbox.change(entry.scope, entry.message.request.client_message_id, (current) => ({
+        ...current, status: current.status === 'accepted' ? 'accepted' : 'pending',
+        error: '网络已断开，消息保留在本机；恢复连接后再发送。',
+      })).catch(() => undefined);
+      return;
+    }
     let { scope, message } = entry;
     const id = message.request.client_message_id;
     if (sendingMessageIDs.current.has(id)) return;
     sendingMessageIDs.current.add(id);
     let accepted = message.status === 'accepted' && Boolean(message.messageID);
     const checkScope = () => {
+      if (!desktopSessionConnectedRef.current || networkAvailabilityRef.current !== 'online' || !navigator.onLine) throw new OfflineMessageError();
       if (!activeOutboxScope.current || scope !== activeOutboxScope.current || scope === outbox.unknownScope || !message.actorID
         || message.actorID !== user?.id || !message.serviceInstanceID || message.serviceInstanceID !== capabilities.data?.service_instance_id) {
         throw new Error('账号或服务尚未确认，消息保留在本机。');
@@ -4399,10 +5155,12 @@ export function Assistant() {
       void client.invalidateQueries({ queryKey: ['conversation-tasks', targetID] });
     } catch (error) {
       const uncertain = !(error instanceof ApiError) || error.status >= 500 || [408, 425, 429].includes(error.status);
+      const offline = error instanceof OfflineMessageError;
       const details = error instanceof ApiError && error.status === 409
-        ? '账号、服务或消息状态已变化，消息保留在本机，请核对后重试。' : errorDetails(error).message;
+        ? '账号、服务或消息状态已变化，消息保留在本机，请核对后重试。'
+        : offline ? error.message : errorDetails(error).message;
       await outbox.change(scope, id, (current) => ({ ...current,
-        status: accepted ? 'accepted' : uncertain ? 'unknown' : 'failed', error: details }))
+        status: accepted ? 'accepted' : offline ? 'pending' : uncertain ? 'unknown' : 'failed', error: details }))
         .catch(() => notify('无法更新本地消息状态，消息将保留等待核对。', 'error'));
     } finally {
       sendingMessageIDs.current.delete(id);
@@ -4791,6 +5549,7 @@ export function Assistant() {
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!canSendConversationMessage) return;
     if (savingMessageRef.current || preparingAttachmentCountRef.current > 0 || composerAttachments.some((item) => item.needsPreparation)) return;
     const text = content;
     if (!text.trim() && !composerAttachments.length) return;
@@ -4946,6 +5705,78 @@ export function Assistant() {
     if (recentConversationKey && !id.startsWith('local:')) {
       writeRecentConversation(recentConversationKey, id);
       client.setQueryData(['assistant-recent-conversation', recentConversationKey], id);
+    }
+  };
+
+  const openConversationForkConfirmation = (target: ConversationForkTarget) => {
+    setConversationForkError(null);
+    setConversationForkConfirmation(target);
+  };
+
+  const submitConversationFork = async () => {
+    const target = conversationForkConfirmation;
+    if (!target) return;
+    if (conversationRequiresPrivacyReset) {
+      setConversationForkError('请新建空白会话并重新描述请求。');
+      return;
+    }
+    const scope = conversationForkActionScope(target);
+    if (conversationForksInFlight.current.has(scope)) return;
+    if (user?.id !== target.actorID || capabilities.data?.service_instance_id !== target.serviceInstanceID) {
+      setConversationForkError('账号或服务身份已变化。请关闭此窗口，并从当前会话重新选择消息版本。');
+      return;
+    }
+    const storageKey = conversationForkStorageKey({ actorID: target.actorID, serviceInstanceID: target.serviceInstanceID, target });
+    const fingerprint = JSON.stringify({
+      project_id: target.projectID ?? null,
+      conversation_id: target.conversationID,
+      anchor_message_id: target.messageID,
+      anchor_variant_group_id: target.variantGroupID,
+      anchor_variant_version: target.variantVersion,
+    });
+    const idempotencyKey = readConversationForkIdempotencyKey(storageKey) ?? taskActionKey(scope, fingerprint);
+    writeConversationForkIdempotencyKey(storageKey, idempotencyKey);
+    conversationForksInFlight.current.add(scope);
+    setConversationForkInFlightScope(scope);
+    setConversationForkError(null);
+    try {
+      const result = await requestConversationFork({
+        target,
+        actorID: target.actorID,
+        serviceInstanceID: target.serviceInstanceID,
+        idempotencyKey,
+      });
+      removeConversationForkIdempotencyKey(storageKey);
+      clearTaskActionKey(scope, idempotencyKey);
+      void client.invalidateQueries({ queryKey: ['conversations'] });
+      void client.invalidateQueries({ queryKey: ['conversation-messages', target.conversationID] });
+      setConversationForkConfirmation(null);
+      setConversationForkError(null);
+      notify(result.contextTruncated
+        ? '已创建分支。较早的部分历史超出服务端保留范围；附件和未完成工作未复制。'
+        : '已创建分支。原会话保持不变；附件、审批、等待和正在执行的任务未复制。', 'success');
+      void selectConversationID(result.conversationID);
+    } catch (error) {
+      const details = errorDetails(error);
+      if (error instanceof ApiError && error.status === 409) {
+        removeConversationForkIdempotencyKey(storageKey);
+        clearTaskActionKey(scope, idempotencyKey);
+        void client.invalidateQueries({ queryKey: ['conversation-messages', target.conversationID] });
+        setConversationForkError('原会话权限或所选消息版本已变化。请关闭此窗口、刷新消息后重新选择。');
+      } else {
+        const uncertain = !(error instanceof ApiError) || error.status >= 500 || [408, 425, 429].includes(error.status);
+        if (uncertain) {
+          setConversationForkError('服务端尚未确认创建结果。再次点击“核对并重试”会复用同一请求编号。');
+          notify('会话分支创建结果待确认；再次重试会复用同一请求编号。', 'error');
+        } else {
+          removeConversationForkIdempotencyKey(storageKey);
+          clearTaskActionKey(scope, idempotencyKey);
+          setConversationForkError(details.message);
+        }
+      }
+    } finally {
+      conversationForksInFlight.current.delete(scope);
+      setConversationForkInFlightScope((current) => current === scope ? null : current);
     }
   };
 
@@ -5171,28 +6002,13 @@ export function Assistant() {
       previousScrollPositionKey.current = conversationScrollPositionKey;
       olderMessagesAnchor.current = null;
       variantScrollAnchor.current = null;
-      pendingScrollRestoreKey.current = conversationScrollPositionKey && conversationScrollPositions.current.has(conversationScrollPositionKey)
-        ? conversationScrollPositionKey : null;
-      if (!pendingScrollRestoreKey.current) followConversation.current = true;
-    }
-    const scrollRestoreKey = pendingScrollRestoreKey.current;
-    if (view && scrollRestoreKey && scrollRestoreKey === conversationScrollPositionKey) {
-      if (!messages.data) return;
-      const savedPosition = conversationScrollPositions.current.get(scrollRestoreKey);
-      view.scrollTop = Math.min(savedPosition ?? 0, Math.max(0, view.scrollHeight - view.clientHeight));
-      pendingScrollRestoreKey.current = null;
-      const atLatest = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
-      followConversation.current = atLatest;
-      conversationScrollPositions.current.set(scrollRestoreKey, view.scrollTop);
-      setShowJumpToLatest(!atLatest);
-      return;
+      followConversation.current = true;
     }
     const anchor = olderMessagesAnchor.current;
     if (view && anchor?.conversationID === conversationID) {
       view.scrollTop = anchor.top + view.scrollHeight - anchor.height;
       olderMessagesAnchor.current = null;
       followConversation.current = false;
-      if (conversationScrollPositionKey) conversationScrollPositions.current.set(conversationScrollPositionKey, view.scrollTop);
       setShowJumpToLatest(true);
       return;
     }
@@ -5202,17 +6018,27 @@ export function Assistant() {
       variantScrollAnchor.current = null;
       const atLatest = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
       followConversation.current = atLatest;
-      if (conversationScrollPositionKey) conversationScrollPositions.current.set(conversationScrollPositionKey, view.scrollTop);
       setShowJumpToLatest(!atLatest);
       return;
     }
     if (view && followConversation.current) {
       view.scrollTop = view.scrollHeight;
-      if (conversationScrollPositionKey) conversationScrollPositions.current.set(conversationScrollPositionKey, view.scrollTop);
       setShowJumpToLatest(false);
     }
   }, [conversationID, conversationScrollPositionKey, messages.data, displayMessages.length, latestDisplayMessageContent,
     outbox.entries.length, historyPageLoadVersion, variantSelectionSignature, liveClarificationKey]);
+
+  useLayoutEffect(() => {
+    const view = conversationView.current;
+    const list = view?.querySelector('.message-list');
+    if (!view || !list || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (followConversation.current) view.scrollTop = view.scrollHeight;
+    });
+    observer.observe(view);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [conversationID, messages.data, displayMessages.length, conversationContentAccessRevoked, showMessageReadProblem]);
 
   useEffect(() => {
     if (conversationID && finishedTaskIDs) {
@@ -5258,9 +6084,8 @@ export function Assistant() {
     const view = conversationView.current;
     if (view && followConversation.current) {
       view.scrollTop = view.scrollHeight;
-      if (conversationScrollPositionKey) conversationScrollPositions.current.set(conversationScrollPositionKey, view.scrollTop);
     }
-  }, [conversationScrollPositionKey]);
+  }, []);
   useLayoutEffect(resizeComposer, [resizeComposer, visibleComposerContent]);
   useEffect(() => {
     const textarea = composerTextarea.current;
@@ -5487,6 +6312,7 @@ export function Assistant() {
   };
 
   const taskPanelTitle = (task: TaskSummary) => {
+    if (taskConversationPrivacyBlocked(task)) return '任务结果未投递';
     const title = taskActivityTitle(task.objective, task.display_title);
     if (!['后台任务', '未命名任务'].includes(title)) return title;
     const request = conversationMessageItems.find(message => message.conversation_id === task.conversation_id &&
@@ -5495,6 +6321,9 @@ export function Assistant() {
   };
   const renderTaskWork = (summary: TaskSummary) => {
     const task = allTasksByID.get(summary.id);
+    if (taskPrivacyBlockedIDs.has(summary.id)) {
+      return <p role="status">{taskConversationPrivacyBlockedText}</p>;
+    }
     const taskQuery = taskQueries[taskIDs.indexOf(summary.id)];
     if (!task) return isResourceNoLongerAccessible(taskQuery?.error)
       ? <p className="muted" role="status">任务不可访问或已删除。</p>
@@ -5525,7 +6354,7 @@ export function Assistant() {
           ? <TaskStepDetails key={JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '', task.conversation_id,
             task.id, step.id, task.current_revision ?? null, step.task_revision ?? null])}
             task={task} step={step} conversationID={task.conversation_id} actorID={user?.id ?? ''}
-            serviceInstanceID={capabilities.data?.service_instance_id ?? ''} />
+            serviceInstanceID={capabilities.data?.service_instance_id ?? ''} eventConnected={taskEventFeeds[task.id] === 'connected'} />
           : <div className="task-step-detail" aria-label="步骤结果"><p>{safeTaskActivityText(scopeStep ? scopeAttention.detail :
             candidateStep ? candidateAttention.detail : unboundCandidateSummary ? '该记录与当前交付版本的对应关系尚未确认。' : taskActivityStepSummary(step)).value}</p></div>}
       </div>;
@@ -5573,6 +6402,7 @@ export function Assistant() {
         {headingStatus !== '已回复' && <span className="task-activity-status">{headingStatus}</span>}
         <time dateTime={task.updated_at}>{formatDate(task.updated_at)}</time>
       </TaskItemHeading>
+      <TaskExperienceCandidateActions task={task} actorID={user?.id ?? ''} />
       {(scopeAttention || candidateAttention) && <p className="task-step-detail-message" role="status">{(scopeAttention || candidateAttention)!.detail}</p>}
       {['disconnected', 'resyncing'].includes(taskEventFeeds[task.id] ?? '') && !showConsolidatedNetworkError &&
         <p role="status">连接中断，正在重连…</p>}
@@ -5582,9 +6412,11 @@ export function Assistant() {
           return <Group key={JSON.stringify([task.id, group.agentID, user?.id, capabilities.data?.service_instance_id])}
             task={task} group={group} actorID={user?.id ?? ''}
             serviceInstanceID={capabilities.data?.service_instance_id ?? ''} conversationID={task.conversation_id}
+            eventConnected={taskEventFeeds[task.id] === 'connected'}
             onOpenRecord={openActivityRecord} renderStep={renderActivityStep} />;
         })}
-        <p className="muted task-work-empty" role="status">{task.status === 'queued' ? '任务已收到，等待开始处理。'
+        <p className="muted task-work-empty" role="status">{task.status === 'queued' ? task.waiting_reason === 'plan_step_waits'
+          ? '任务中的步骤正在等待条件。' : '任务已收到，等待开始处理。'
           : taskActivityIsExecuting(task.status) ? task.current_revision_started === false ? '正在启动，暂时还没有工作记录。'
             : '暂时还没有工作记录，任务状态会在这里更新。' : '暂时没有可展示的工作记录。'}</p>
       </section>
@@ -5593,20 +6425,23 @@ export function Assistant() {
 
   const renderTaskSummary = (summary: TaskSummary) => {
     const task = allTasksByID.get(summary.id);
-    const title = taskPanelTitle(task ?? summary);
+    const blocked = taskPrivacyBlockedIDs.has(summary.id);
+    const title = blocked ? '任务结果未投递' : taskPanelTitle(task ?? summary);
     const current = task ?? summary;
-    const statusText = taskStatusText(current, user?.id);
+    const statusText = blocked ? '对话交付已中断' : taskStatusText(current, user?.id);
     const updatedAt = current.updated_at;
     return <article className="task-activity-card" data-task-id={summary.id} key={summary.id}>
       <button ref={(button) => { if (button) taskCardButtons.current.set(summary.id, button); else taskCardButtons.current.delete(summary.id); }}
         type="button" className="task-activity-card-button"
         aria-label={`查看任务：${title}，${statusText}`}
         onClick={() => {
+          void client.invalidateQueries({ queryKey: ['task', summary.id], exact: true });
           setTaskDetailStepID(null);
           setTaskDetailActivityRecord(null);
           setTaskDetailTaskID(summary.id);
         }}>
-        <TaskRunIndicator status={current.status} hint={statusText} />
+        {blocked ? <span className="task-run-indicator is-stopped" role="img" aria-label={statusText}><MordeIcon name="info" /></span>
+          : <TaskRunIndicator status={current.status} hint={statusText} />}
         <span className="task-activity-card-copy"><strong>{title}</strong>
           <time dateTime={updatedAt}>{formatDate(updatedAt)}</time></span>
         <span className="task-work-arrow"><MordeIcon name="chevronRight" /></span>
@@ -5661,6 +6496,16 @@ export function Assistant() {
       ?? (conversationID ? '对话' : selectedLocalDraftKey ? '新旁聊' : mainConversationNeedsSelection ? '选择主会话'
         : mainConversation.isError && !isTransientNetworkError(mainConversation.error) ? '主会话暂不可用' : '主会话');
   const showConversationWelcome = Boolean(conversationID && messages.isSuccess && displayMessages.length === 0 && pendingMessages.length === 0);
+  const messageReadNotice = <div className="conversation-read-notice" role="alert" aria-label="消息读取失败">
+    <span className="conversation-read-notice-icon"><MordeIcon name="info" /></span>
+    <div className="conversation-read-notice-content"><strong>暂时无法读取消息</strong>
+      <p>{messageReadOffline || isTransientNetworkError(messageReadError)
+        ? '请检查网络连接，恢复后可以重试。' : '服务暂时无法读取这段对话，请稍后重试。'}</p>
+      {messages.data && <p>当前显示最近一次读取的消息。</p>}
+      <button type="button" className="button button-secondary conversation-read-notice-retry" disabled={messages.isFetching}
+        onClick={() => void messages.refetch()}><MordeIcon name="refresh" />{messages.isFetching ? '正在重试…' : '重试读取消息'}</button>
+    </div>
+  </div>;
   const conversationWelcome = <div className="assistant-welcome"><span className="assistant-mark assistant-logo" aria-hidden="true" />
     {mainConversationNeedsSelection ? <><h2>选择一条旧对话</h2><p>检测到多条旧个人对话。请从左侧旁聊中选择一条设为主会话；其他记录不会被合并或删除。</p></>
       : selectedLocalDraftKey || mainConversation.data?.status === 'ready' ? <><h2>今天想聊些什么？</h2><p>告诉我你想完成的事情。</p></>
@@ -5770,6 +6615,14 @@ export function Assistant() {
   const computerViewportConnectionError = Boolean(computerEmbedFailed || computerSession &&
     computerSession.activeTarget === 'browser' && ['disconnected', 'failed'].includes(computerSession.remoteDesktop));
   const computerWorkbenchReady = Boolean(computerSession?.status === 'ready');
+  const forkDialogScope = conversationForkConfirmation ? conversationForkActionScope(conversationForkConfirmation) : null;
+  const forkDialogStorageKey = conversationForkConfirmation ? conversationForkStorageKey({
+    actorID: conversationForkConfirmation.actorID,
+    serviceInstanceID: conversationForkConfirmation.serviceInstanceID,
+    target: conversationForkConfirmation,
+  }) : null;
+  const forkDialogIsRetry = Boolean((forkDialogScope && pendingTaskActions.has(forkDialogScope)) ||
+    (forkDialogStorageKey && readConversationForkIdempotencyKey(forkDialogStorageKey)));
 
   return <section className="assistant-page">
     <div ref={assistantLayoutRef} style={{ '--pc-context-sidebar-width': `${contextSidebarWidth}px`,
@@ -5882,12 +6735,12 @@ export function Assistant() {
           <h2>{conversationID && conversationID === mainConversationID ? '主会话' : selectedConversationTitle}</h2>
           <p>{conversationID && conversationID === mainConversationID ? '与 Morde 对话' : selectedLocalDraftKey || conversationID ? '旁聊' : '与 Morde 对话'}</p>
         </header>
-        {streamedTasks.map((task) => <TaskStream key={task.id} task={task} conversationID={task.conversation_id} onState={setTaskEventFeed} />)}
+        <TaskEventStream tasks={streamedTasks} onState={setTaskEventFeed} conversationID={conversationID}
+          conversationChangesEnabled={capabilities.data?.supported_features.includes('conversation_change_stream_v1') === true} />
         <div className={`conversation-view${!conversationID || showConversationWelcome ? ' conversation-view-welcome' : ''}`} aria-live="polite" ref={conversationView} onScroll={(event) => {
           const view = event.currentTarget;
           const atLatest = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
           followConversation.current = atLatest;
-          if (conversationScrollPositionKey) conversationScrollPositions.current.set(conversationScrollPositionKey, view.scrollTop);
           setShowJumpToLatest(!atLatest);
           if (view.scrollTop <= 12 && !messages.isFetchNextPageError) void loadOlderMessages();
         }}>
@@ -5895,19 +6748,24 @@ export function Assistant() {
           {conversationContentAccessRevoked ? <div className="empty-card" role="alert">
             <strong>当前对话内容暂不可访问。</strong><p className="muted">可以重试，或从左侧切换其他会话。</p>
             <button type="button" className="button button-secondary" onClick={() => void messages.refetch()}>重试读取对话</button>
-          </div> : messages.isPending && displayMessages.length === 0 ? <div className="loading-card" role="status">正在加载消息…</div>
-            : messages.isError && displayMessages.length === 0 ? isTransientNetworkError(messages.error) ? <div className="loading-card" role="status">正在加载消息…</div>
-              : <FloatingError className="error-card" role="alert">{errorDetails(messages.error).message}<button type="button" className="button button-secondary" onClick={() => void messages.refetch()}>重试</button></FloatingError>
+          </div> : showMessageReadProblem && displayMessages.length === 0 ? messageReadNotice
+            : messages.isPending && displayMessages.length === 0 ? <div className="loading-card" role="status">正在加载消息…</div>
               : <div className="message-list">
                 {showConversationWelcome && conversationWelcome}
-                {messages.isError && !isTransientNetworkError(messages.error) && <FloatingError className="error-inline" role="alert">{errorDetails(messages.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void messages.refetch()}>重试</button></FloatingError>}
+                {showMessageReadProblem && messageReadNotice}
                 {messages.hasNextPage && <div className="conversation-history-load">
                   {messages.isFetchNextPageError && !isTransientNetworkError(messages.error) && <FloatingError className="error-inline" role="alert">更早的消息暂不可用：{errorDetails(messages.error).message}</FloatingError>}
                   <button type="button" className="button button-small button-secondary" disabled={messages.isFetchingNextPage}
                     onClick={() => void loadOlderMessages()}>{messages.isFetchingNextPage ? '正在加载更早消息…' : messages.isFetchNextPageError ? '重试加载更早消息' : '加载更早消息'}</button>
                 </div>}
                 {displayMessages.map((message, index) => {
-                  const messageTaskID = message.task_id ?? message.related_task_id ?? '';
+                  const linkedMessageTaskID = message.task_id ?? message.related_task_id ?? '';
+                  const directlyLinkedTask = linkedMessageTaskID ? tasksByID.get(linkedMessageTaskID) : undefined;
+                  const outcomeMatchedTask = !linkedMessageTaskID
+                    ? uniqueTaskForFormalOutcomeMessage(message, tasks, user?.id, latestUserMessageSequenceByTaskID)
+                    : undefined;
+                  const messageTask = directlyLinkedTask ?? outcomeMatchedTask;
+                  const messageTaskID = messageTask?.id ?? linkedMessageTaskID;
                   const messageResponseMode = conversationResponseMode(message);
                   const messageRoutingStatus = message.routing_status as string | undefined;
                   const longReplyIsPending = message.role === 'user' && messageResponseMode === 'long_form' && messageRoutingStatus === 'pending';
@@ -5916,8 +6774,10 @@ export function Assistant() {
                   const longReplyIsPartial = message.role === 'user' && messageResponseMode === 'long_form' && messageRoutingStatus === 'partial';
                   const longReplyIsCancelled = message.role === 'user' && messageResponseMode === 'long_form' && messageRoutingStatus === 'cancelled';
                   const cancellingThisLongReply = cancelLongReply.isPending && cancelLongReply.variables?.messageID === message.id;
-                  const messageTask = tasksByID.get(messageTaskID);
                   const messageTaskAttentionSource = messageTask ?? taskPanelItemsByID.get(messageTaskID) ?? null;
+                  const blockedTask = taskPrivacyBlockedIDs.has(messageTaskID);
+                  const blockedTaskMessage = message.role === 'assistant' && (privacyMessageRefreshPending || taskPrivacyBlockedIDs.has(messageTaskID) ||
+                    (message.sources ?? []).some((source) => taskPrivacyBlockedIDs.has(source.task_id)));
                   const messageTaskSourceSequence = messageTaskID ? latestUserMessageSequenceByTaskID.get(messageTaskID) ?? -1 : -1;
                   const messageActorID = conversationMessageActorID(message);
                   const acknowledgedByServer = message.role === 'user' && message.agent_acknowledged === true &&
@@ -5925,16 +6785,16 @@ export function Assistant() {
                     Boolean(messageTaskID) && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&
                     acknowledgedUserMessageByTaskID.get(messageTaskID) === message.id &&
                     (!messageTask || messageTask.initiator_id === messageActorID);
-                  const taskAttention = messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
+                  const taskAttention = !blockedTask && messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
                     ? taskAttentionPresentation(messageTaskAttentionSource, user?.id) : null;
-                  const taskExternalWait = messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
+                  const taskExternalWait = !blockedTask && messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
                     ? taskExternalWaitPresentation(messageTaskAttentionSource) : null;
                   const taskHasTerminalReply = Boolean(messageTaskID && !taskHasPendingRevision(messageTask) && displayMessages.some((item) =>
                     isAppliedTaskReplyMessage(item, messageTaskID, message.sequence, messageTask?.assistant_message,
                       messageTask?.current_revision, messageTask?.outcome)));
                   const showTaskAttention = Boolean(message.role === 'user' && messageTaskAttentionSource && taskAttention &&
                     !taskExternalWait &&
-                    taskAttention.kind !== 'needs_user_action' && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&
+                    (taskAttention.kind !== 'needs_user_action' || taskAttention.action === null) && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&
                     (!taskHasTerminalReply || unfixedCandidateAttention(messageTaskAttentionSource) !== null) &&
                     (acknowledgedUserMessageByTaskID.get(messageTaskID) ?? latestUserMessageByTaskID.get(messageTaskID)) === message.id);
                   const showTaskExternalWait = Boolean(message.role === 'user' && messageTaskAttentionSource && taskExternalWait &&
@@ -5950,7 +6810,7 @@ export function Assistant() {
                     messageTask && messageTask.conversation_id === conversationID && messageTask.initiator_id === user.id &&
                     messageTask.current_revision === 0 && messageTask.desired_revision === 0 && messageTask.current_revision_started === false &&
                     !messageTask.waiting_reason && !messageTaskQuery?.isError && !messageTaskQuery?.isRefetchError &&
-                    !message.agent_acknowledged && !visiblePlans.has(message.task_id) && !taskHasTerminalReply && !taskAttention);
+                    !message.agent_acknowledged && !visibleStartFeedback.has(message.task_id) && !taskHasTerminalReply && !taskAttention);
                   const taskStartupText = waitingForTaskStart ? messageTask?.status === 'queued' ? '已收到，等待后台任务启动'
                     : messageTask?.status === 'running' ? '已收到，正在尝试启动后台任务' : null : null;
                   const visibleRoutingStatus = message.role === 'user' && messageResponseMode !== 'long_form'
@@ -5970,6 +6830,32 @@ export function Assistant() {
                     && retryConversationMessageProcessing.variables?.messageID === message.id;
                   const routingFailureNextStepText = routingFailureNextStep(message, routingRetryActorMatches,
                     routingRetryCapabilityState, retryEligibilityQuery);
+                  const forkGroupID = variantTimeline.groupByMessageID.get(message.id);
+                  const forkGroup = forkGroupID ? variantTimeline.groups.get(forkGroupID) : undefined;
+                  const requestedForkVersion = forkGroupID
+                    ? selectedMessageVariantVersions[forkGroupID] ?? forkGroup?.latestVersion : undefined;
+                  const forkVersion = forkGroup?.versions.get(requestedForkVersion ?? -1) ?? forkGroup?.versions.get(1) ??
+                    (forkGroup ? [...forkGroup.versions.values()].sort((left, right) => left.version - right.version)[0] : undefined);
+                  const forkableMessage = Boolean(!blockedTaskMessage && !conversationRequiresPrivacyReset && conversationID && user?.id && capabilities.data?.service_instance_id &&
+                    message.conversation_id === conversationID && message.delivery_status === 'applied' &&
+                    !isTaskProgressMessage(message) && message.snapshotStatus !== 'streaming' && message.snapshotStatus !== 'interrupted' &&
+                    message.output_status !== 'streaming' && message.output_status !== 'interrupted' && forkGroupID &&
+                    /^m[a-z0-9]{7}$/u.test(forkGroupID) && Number.isSafeInteger(forkVersion?.version) && (forkVersion?.version ?? 0) > 0);
+                  const forkTarget: ConversationForkTarget | null = forkableMessage && conversationID && user?.id &&
+                    capabilities.data?.service_instance_id && forkGroupID && forkVersion ? {
+                      conversationID,
+                      messageID: message.id,
+                      variantGroupID: forkGroupID,
+                      variantVersion: forkVersion.version,
+                      actorID: user.id,
+                      serviceInstanceID: capabilities.data.service_instance_id,
+                    } : null;
+                  const forkScope = forkTarget ? conversationForkActionScope(forkTarget) : null;
+                  const forkStorageKey = forkTarget ? conversationForkStorageKey({
+                    actorID: forkTarget.actorID, serviceInstanceID: forkTarget.serviceInstanceID, target: forkTarget,
+                  }) : null;
+                  const hasPendingForkRequest = Boolean(forkScope && (
+                    pendingTaskActions.has(forkScope) || (forkStorageKey && readConversationForkIdempotencyKey(forkStorageKey))));
                   const previous = displayMessages[index - 1];
                   const messageDate = formatDate(message.created_at).split(' ')[0];
                   const showDate = !previous || formatDate(previous.created_at).split(' ')[0] !== messageDate;
@@ -5978,20 +6864,29 @@ export function Assistant() {
                     <div className={`chat-message-row chat-message-row-${message.role}`}>
                     {message.role === 'assistant' && <span className="assistant-logo assistant-logo-message" aria-hidden="true" />}
                     <div className="chat-message-body">
-                    <article id={`conversation-message-${encodeURIComponent(message.id)}`} className={`chat-message chat-message-${message.role}`}
-                      aria-label={message.role === 'assistant' ? 'Morde 的回复' : '你的消息'} tabIndex={0}>
-                      {message.role === 'assistant' ? <ChatMarkdown content={message.content} />
+                    <article id={`conversation-message-${encodeURIComponent(message.id)}`} className={`chat-message chat-message-${message.role}${isTaskProgressMessage(message) ? ' chat-message-progress' : ''}`}
+                      aria-label={message.role === 'assistant' ? isTaskProgressMessage(message) ? 'Morde 的任务进展' : 'Morde 的回复' : '你的消息'} tabIndex={0}>
+                      {message.role === 'assistant' ? <>
+                        {isTaskProgressMessage(message) && <span className="chat-message-kind-label">进展</span>}
+                        {blockedTaskMessage ? <p role="status">{taskConversationPrivacyBlockedText}</p> : <ChatMarkdown content={message.content} />}
+                      </>
                         : <><UserMessageContent content={message.content} attachmentIDs={message.attachment_ids ?? []} />
                           {acknowledgedByServer && <span className="chat-message-agent-acknowledged" role="img" aria-label="已接下后台任务" title="已接下后台任务">👌🏻</span>}
                         </>}
                     </article>
-                    {message.role === 'assistant' && messageTask && <TaskReplySources task={messageTask} message={message}
+                    {message.role === 'assistant' && !blockedTaskMessage && !isTaskProgressMessage(message) && messageTask && <TaskReplySources task={messageTask} message={message}
                       afterSequence={messageTaskSourceSequence} />}
                     {visibleRoutingStatus && <p className="chat-message-status" role="status" aria-live="polite">{visibleRoutingStatus}</p>}
-                    {message.role === 'assistant' && message.task_id && message.delivery_status === 'applied'
+                    {message.role === 'assistant' && !blockedTaskMessage && message.task_id && message.delivery_status === 'applied'
                       && message.output_status === 'completed' && typeof message.output_task_revision === 'number'
                       && Number.isSafeInteger(message.output_task_revision) && typeof message.output_result_event_sequence === 'number'
                       && <PCDeliveryVisibilityObservation taskID={message.task_id} messageID={message.id} taskRevision={message.output_task_revision} />}
+                    {!blockedTaskMessage && isPublishedFinalTaskResultMessage(messageTask, message, conversationID, user?.id) &&
+                      <PCResultReadVisibilityObservation conversationID={conversationID!} taskID={messageTask.id}
+                        taskRevision={messageTask.current_revision!} messageID={message.id} />}
+                    {!blockedTaskMessage && capabilities.data?.supported_features.includes('conversation_result_confirmations_v1') &&
+                      <TaskResultConfirmationActions tasks={allTasks.filter((candidate) =>
+                        !taskPrivacyBlockedIDs.has(candidate.id) && isPublishedFinalTaskResultMessage(candidate, message, conversationID, user?.id))} />}
                     {showTaskExternalWait && taskExternalWait && <section className="chat-message-task-wait" role="status"
                       aria-label={`任务状态：${taskExternalWait.label}`}>
                       <strong>{taskExternalWait.label}</strong>
@@ -6007,10 +6902,14 @@ export function Assistant() {
                     <div className="chat-message-meta">
                       <time className="chat-message-time" dateTime={message.created_at}
                         aria-label={`${message.role === 'assistant' ? '回复' : '消息'}时间：${formatDate(message.created_at)}`}>{formatDate(message.created_at)}</time>
-                      <button type="button" className="chat-message-copy"
+                      {!blockedTaskMessage && <button type="button" className="chat-message-copy"
                         aria-label={message.role === 'assistant' ? '复制 Morde 回复' : '复制你的消息'}
                         title={message.role === 'assistant' ? '复制回复' : '复制消息'}
-                        onClick={() => void copyConversationMessage(message.content, message.role)}><MordeIcon name="copy" /></button>
+                        onClick={() => void copyConversationMessage(message.content, message.role)}><MordeIcon name="copy" /></button>}
+                      {forkTarget && <button type="button" className="chat-message-copy" aria-label="从此处创建分支"
+                        title={hasPendingForkRequest ? '上次创建结果待核对；将复用原请求编号。' : `基于消息版本 ${forkTarget.variantVersion} 创建分支；附件和未完成工作不会复制。`}
+                        aria-haspopup="dialog" disabled={Boolean(conversationForkInFlightScope)}
+                        onClick={() => openConversationForkConfirmation(forkTarget)}><MordeIcon name="link" /></button>}
                     </div>
                     {showTaskAttention && taskAttention && <section className={`chat-message-task-attention task-attention-${taskAttention.kind}`}
                       role="status" aria-label={`任务状态：${taskAttention.label}`}>
@@ -6020,6 +6919,7 @@ export function Assistant() {
                         <button type="button" className="button button-small button-secondary" aria-label="查看任务工作项"
                           onClick={() => {
                             if (!messageTaskAttentionSource) return;
+                            void client.invalidateQueries({ queryKey: ['task', messageTaskAttentionSource.id], exact: true });
                             setTaskDetailActivityRecord(null);
                             setTaskDetailStepID(null);
                             setTaskPanelTab('tasks');
@@ -6033,6 +6933,23 @@ export function Assistant() {
                     </section>}
                     </div>
                     </div>
+                    {message.role === 'user' && (() => {
+                      const gateQuery = turnGatesByMessageID.get(message.id);
+                      if (!gateQuery) return null;
+                      if (gateQuery.isError) return <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="补充问题状态">
+                        <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
+                        <div className="chat-message-body"><p className="chat-message-status" role="status">暂时无法读取这条消息的补充问题。
+                          <button type="button" className="button button-small button-secondary" onClick={() => void gateQuery.refetch()}>重新检查</button>
+                        </p></div>
+                      </div>;
+                      if (gateQuery.isPending && !gateQuery.data) return <div className="chat-message-row chat-message-row-assistant" role="status">
+                        <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
+                        <div className="chat-message-body"><p className="chat-message-status">正在读取补充问题…</p></div>
+                      </div>;
+                      return (gateQuery.data?.items ?? []).filter((gate) => gate.kind === 'clarification').map((gate) =>
+                        <MainAgentTurnClarificationCard key={`${gate.gate_id}:${gate.version}`} conversationID={message.conversation_id}
+                          messageID={message.id} actorID={user?.id ?? ''} gate={gate} />);
+                    })()}
                     {(longReplyIsPending || longReplyIsProcessing || longReplyIsCancelRequested || longReplyIsPartial || longReplyIsCancelled) && <div
                       className="chat-message-row chat-message-row-assistant" role="group"
                       aria-label={`回复状态：${longReplyIsPartial ? '部分完成' : longReplyIsCancelled ? '已取消' : longReplyIsCancelRequested ? '正在取消' : longReplyIsPending ? '等待处理' : '正在生成'}`}>
@@ -6057,10 +6974,13 @@ export function Assistant() {
                       <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
                       <div className="chat-message-body">
                         <div className="chat-message-processing-status" role="status" aria-live="polite">
-                          <strong className="chat-message-processing-title">刚才没能处理你的消息</strong>
+                          <strong className="chat-message-processing-title">{message.routing_failure_reason === 'partial_reply_interrupted'
+                            ? '回复已中断' : message.routing_failure_reason === 'privacy_context_reset_required' ? '需要新建会话' : '刚才没能处理你的消息'}</strong>
                           <p>{message.routing_failure_reason === 'message_too_long'
                             ? '消息内容或上下文超过当前处理上限，原消息已保留。'
-                            : `${routingFailureText(message.routing_failure_reason)}，原消息已保留。`}</p>
+                            : message.routing_failure_reason === 'partial_reply_interrupted' || message.routing_failure_reason === 'privacy_context_reset_required'
+                              ? routingFailureText(message.routing_failure_reason)
+                              : `${routingFailureText(message.routing_failure_reason)}，原消息已保留。`}</p>
                           {routingFailureNextStepText && <p className="chat-message-processing-hint">{routingFailureNextStepText}</p>}
                           {canRetryRoutingFailure && <button type="button" className="button button-secondary chat-message-processing-retry"
                             aria-label="重新处理这条消息" disabled={retryingRoutingFailure}
@@ -6069,7 +6989,8 @@ export function Assistant() {
                               retryConversationMessageProcessing.mutate({ messageID: message.id });
                             }}><MordeIcon name="refresh" />{retryingRoutingFailure ? '正在重试…' : retryEligibilityQuery?.data.retry_warning
                               ? '核对后重试' : '再试一次'}</button>}
-                          {routingRetryActorMatches && message.routing_failure_reason !== 'message_too_long'
+                          {routingRetryActorMatches && message.routing_failure_reason !== 'message_too_long' && message.routing_failure_reason !== 'partial_reply_interrupted'
+                            && message.routing_failure_reason !== 'privacy_context_reset_required'
                             && ((routingRetryCapabilityState === 'unknown' && !capabilities.isFetching)
                               || (routingRetryCapabilityConfirmed && retryEligibilityQuery?.isError && !retryEligibilityQuery.isFetching))
                             && <button type="button" className="button button-secondary chat-message-processing-retry"
@@ -6080,9 +7001,11 @@ export function Assistant() {
                         </div>
                       </div>
                     </div>}
-                    {message.role === 'user' && latestUserMessageByTaskID.get(messageTaskID) === message.id &&
+                    {message.role === 'user' && blockedTask && latestUserMessageByTaskID.get(messageTaskID) === message.id &&
+                      <div className="chat-message-processing-status" role="status">{taskConversationPrivacyBlockedText}</div>}
+                    {message.role === 'user' && !blockedTask && latestUserMessageByTaskID.get(messageTaskID) === message.id &&
                       renderRequirementChangeDecision(messageTask)}
-                    {message.role === 'user' && messageTaskID && latestUserMessageByTaskID.get(messageTaskID) === message.id &&
+                    {message.role === 'user' && !blockedTask && messageTaskID && latestUserMessageByTaskID.get(messageTaskID) === message.id &&
                       messageTask?.pending_request &&
                       (messageTask.pending_request.status !== 'pending' || canHandleApproval) &&
                       messageTask.conversation_id === conversationID &&
@@ -6098,8 +7021,8 @@ export function Assistant() {
                       </div>}
                   </Fragment>;
                 })}
-                {tasks.filter((task) => !latestUserMessageByTaskID.has(task.id)).map(renderRequirementChangeDecision)}
-                {[...liveClarifications].map(([taskID, task]) => <Fragment key={`clarification:${taskID}`}>
+                {tasks.filter((task) => !taskPrivacyBlockedIDs.has(task.id) && !latestUserMessageByTaskID.has(task.id)).map(renderRequirementChangeDecision)}
+                {[...liveClarifications].filter(([taskID]) => !taskPrivacyBlockedIDs.has(taskID)).map(([taskID, task]) => <Fragment key={`clarification:${taskID}`}>
                   {renderClarificationCard(taskID, task)}
                 </Fragment>)}
               </div>}
@@ -6220,7 +7143,7 @@ export function Assistant() {
               <div className="assistant-selectors">
                 <label className="assistant-selector assistant-model-selector"><span className="sr-only">AI 模型</span><select aria-label="选择 AI 模型"
                   value={composerDraftReady ? effectiveModelID : ''} onChange={(event) => { composerEditRevision.current += 1; updateComposerDraftSnapshot({ modelID: event.target.value }); setModelID(event.target.value); }} disabled={!composerDraftReady || models.isPending}>
-                  <option value="">自动选择模型</option>{effectiveModelID && !models.data?.items.some((item) => item.id === effectiveModelID) && <option value={effectiveModelID} disabled>已选择模型，状态待核对</option>}{readyModels.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.model_name}</option>)}
+                  <option value="">{readyModels.length > 1 && !chosenModelID ? '请选择模型' : '自动选择模型'}</option>{effectiveModelID && !models.data?.items.some((item) => item.id === effectiveModelID) && <option value={effectiveModelID} disabled>已选择模型，状态待核对</option>}{readyModels.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.model_name}</option>)}
                   {unavailableModels.map((item) => <option key={item.id} value={item.id} disabled>{item.name} · {item.checked_at ? '文字能力未验证或不可用' : '请先检查连接'}</option>)}
                 </select></label>
                 {unavailableModels.length > 0 && <Link to="/connections">查看模型连接</Link>}
@@ -6253,14 +7176,16 @@ export function Assistant() {
                   setContent(value);
                 }} />
                 {preparingAttachmentCount > 0 && <button type="button" className="button button-secondary" onClick={cancelComposerAttachmentPreparation}>取消读取</button>}
-                <button className="button button-primary assistant-send" type="submit" disabled={!composerDraftReady || savingMessage || preparingAttachmentCount > 0 || composerAttachments.some((item) => item.needsPreparation) || (!content.trim() && !composerAttachments.length)}>
+                <button className="button button-primary assistant-send" type="submit" disabled={!canSendConversationMessage || !composerDraftReady || savingMessage || preparingAttachmentCount > 0 || composerAttachments.some((item) => item.needsPreparation) || (!content.trim() && !composerAttachments.length)}>
                   {preparingAttachmentCount > 0 || composerAttachments.some((item) => item.needsPreparation) ? '读取附件…' : savingMessage ? '保存中…' : '发送'}
                   <svg className="assistant-send-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-5 5 5-5 5 5" /></svg>
                 </button>
               </div>
             </div>
           </form>
-          <p className="assistant-composer-hint">Enter 发送 · Shift + Enter 换行</p>
+          <p className="assistant-composer-hint" role={!canSendConversationMessage ? 'status' : undefined}>
+            {canSendConversationMessage ? 'Enter 发送 · Shift + Enter 换行' : sendBlockMessage}
+          </p>
         </section>
       </div>
       {taskPanelOpen && <aside id="assistant-task-panel" className="assistant-task-panel" aria-label="用户任务与文件侧边栏">
@@ -6420,5 +7345,17 @@ export function Assistant() {
           setUnknownRetryConfirmation(null);
           retryConversationMessageProcessing.mutate({ messageID: confirmation.messageID, confirmedWarning: confirmation.warning });
         }} />}
+    {conversationForkConfirmation && forkDialogScope && <ConfirmDialog title="从所选消息版本创建分支"
+      description="新分支会复制截至所选消息版本的稳定文字历史。附件、审批、等待和正在执行的任务不会复制；原会话及其任务保持不变。"
+      confirmLabel={forkDialogIsRetry ? '核对并重试' : '创建分支'}
+      busy={conversationForkInFlightScope === forkDialogScope}
+      onClose={() => {
+        if (conversationForkInFlightScope === forkDialogScope) return;
+        setConversationForkConfirmation(null);
+        setConversationForkError(null);
+      }}
+      onConfirm={() => void submitConversationFork()}>
+      {conversationForkError && <p role="alert">{conversationForkError}</p>}
+    </ConfirmDialog>}
   </section>;
 }

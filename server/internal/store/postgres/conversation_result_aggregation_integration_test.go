@@ -106,8 +106,19 @@ func (f resultAggregationFixture) complete(t *testing.T, value *resultAggregatio
 		if err := tx.QueryRow(ctx, `SELECT id FROM conversations WHERE id=$1 AND owner_id=$2 FOR UPDATE`, f.conversation.ID, f.ownerID).Scan(&locked); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `UPDATE tasks SET status='completed',result=$2,current_step=$3,event_seq=event_seq+1
-WHERE id=$1 RETURNING event_seq,current_revision`, value.ID, content, value.TurnID).Scan(&value.EventSequence, &value.TaskRevision); err != nil {
+		if err := tx.QueryRow(ctx, `UPDATE tasks SET status='completed',current_step=$2,event_seq=event_seq+1
+WHERE id=$1 RETURNING event_seq,current_revision`, value.ID, value.TurnID).Scan(&value.EventSequence, &value.TaskRevision); err != nil {
+			return err
+		}
+		identity := taskAssistantOutputIdentity(taskAssistantOutputKindResult, f.ownerID, value.ID, f.conversation.ID, "", value.TurnID, value.TaskRevision)
+		record, err := f.store.sealTaskAssistantOutput(identity, content)
+		if err != nil {
+			return err
+		}
+		if err := f.store.saveTaskAssistantOutput(ctx, tx, identity, record); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE tasks SET result=$2 WHERE id=$1`, value.ID, record.Projection); err != nil {
 			return err
 		}
 		digest := sha256.Sum256([]byte(content))
@@ -117,8 +128,7 @@ VALUES ($1,$2,'task.result','{"status":"completed"}'::jsonb,$3,$4)`,
 			return err
 		}
 		value.Content = content
-		var err error
-		handled, err = queueConversationResultInTx(ctx, tx, value.ID, value.TaskRevision, value.EventSequence, content, 2*time.Second)
+		handled, err = f.store.queueConversationResultInTx(ctx, tx, value.ID, value.TaskRevision, value.EventSequence, content, 2*time.Second)
 		return err
 	})
 	if err != nil {
@@ -135,7 +145,7 @@ func (f resultAggregationFixture) replay(t *testing.T, value resultAggregationTa
 		if err := tx.QueryRow(ctx, `SELECT id FROM conversations WHERE id=$1 AND owner_id=$2 FOR UPDATE`, f.conversation.ID, f.ownerID).Scan(&locked); err != nil {
 			return err
 		}
-		_, err := queueConversationResultInTx(ctx, tx, value.ID, 0, value.EventSequence, value.Content, 2*time.Second)
+		_, err := f.store.queueConversationResultInTx(ctx, tx, value.ID, 0, value.EventSequence, value.Content, 2*time.Second)
 		return err
 	})
 	if err != nil {
@@ -366,7 +376,7 @@ VALUES ($1,$2,$3,$3,$4,$5,0,'applied')`, oldRevisionMessageID, oldRevision.ID, f
 		t.Fatal(err)
 	}
 	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
-		queued, err := enqueueConversationResultReviewInTx(ctx, tx, pendingBatchID)
+		queued, err := f.store.enqueueConversationResultReviewInTx(ctx, tx, pendingBatchID)
 		if err != nil {
 			return err
 		}
@@ -639,6 +649,46 @@ JOIN conversation_message_routes route ON route.message_id=batch.trigger_message
 	}
 }
 
+func TestConversationResultSourceStoresOnlyProjectionAndAuthorizedReadRestoresExact(t *testing.T) {
+	f := newResultAggregationFixture(t)
+	ctx := context.Background()
+	value := f.createTask(t, f.ownerID, "inspect the synthetic credential fixture")
+	const secret = "api_key=synthetic-output-key-7d891c4f"
+	content := "The tool returned " + secret + "; use it only for this test."
+	if !f.complete(t, &value, content) {
+		t.Fatal("completed result was not queued")
+	}
+	var initialSource string
+	var initialProtected bool
+	if err := f.store.pool.QueryRow(ctx, `SELECT content,content_protected FROM conversation_result_sources WHERE task_id=$1`, value.ID).
+		Scan(&initialSource, &initialProtected); err != nil || !initialProtected || strings.Contains(initialSource, secret) {
+		t.Fatalf("new conversation result source retained exact content: protected=%t source=%q err=%v", initialProtected, initialSource, err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_result_sources SET content=$1,content_protected=false WHERE task_id=$2`, content, value.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.BackfillTaskAssistantOutputs(ctx); err != nil {
+		t.Fatalf("backfill legacy conversation result source: %v", err)
+	}
+	f.runNextReview(t)
+	var projection, taskResult, publishedID string
+	var protected bool
+	if err := f.store.pool.QueryRow(ctx, `SELECT source.content,task.result,batch.published_message_id,source.content_protected
+FROM conversation_result_sources source JOIN tasks task ON task.id=source.task_id
+JOIN conversation_result_batches batch ON batch.message_id=source.batch_message_id
+WHERE source.task_id=$1 AND source.state='published' AND batch.state='published'`, value.ID).
+		Scan(&projection, &taskResult, &publishedID, &protected); err != nil {
+		t.Fatal(err)
+	}
+	if !protected || strings.Contains(projection, secret) || strings.Contains(taskResult, secret) || projection != taskResult || publishedID == "" {
+		t.Fatalf("database retained exact conversation result source: protected=%t projection=%q task_result=%q", protected, projection, taskResult)
+	}
+	sources, err := f.store.ListConversationResultSources(ctx, f.ownerID, f.conversation.ID, []string{publishedID})
+	if err != nil || len(sources[publishedID]) != 1 || sources[publishedID][0].Content != content {
+		t.Fatalf("authorized result source read = %#v err=%v; exact source should be recoverable", sources[publishedID], err)
+	}
+}
+
 func TestConversationResultReviewUpgradesEarlierTaskOutcomeStage(t *testing.T) {
 	f := newResultAggregationFixture(t)
 	ctx := context.Background()
@@ -652,7 +702,7 @@ func TestConversationResultReviewUpgradesEarlierTaskOutcomeStage(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
-		queued, err := enqueueConversationResultReviewInTx(ctx, tx, batchID)
+		queued, err := f.store.enqueueConversationResultReviewInTx(ctx, tx, batchID)
 		if err != nil {
 			return err
 		}
@@ -725,7 +775,7 @@ func TestConversationResultReviewSupersedesAlreadyPublishedFinalSource(t *testin
 		t.Fatal(err)
 	}
 	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
-		queued, err := enqueueConversationResultReviewInTx(ctx, tx, batchID)
+		queued, err := f.store.enqueueConversationResultReviewInTx(ctx, tx, batchID)
 		if err != nil {
 			return err
 		}
@@ -766,16 +816,18 @@ func TestConversationResultReviewSupersedesAlreadyPublishedFinalSource(t *testin
 	if err != nil || !found || model.calls != 0 {
 		t.Fatalf("superseded result review route = found:%t model_calls:%d err:%v; want finish without model call", found, model.calls, err)
 	}
-	var batchState, sourceState, slotMessageID string
+	var batchState, sourceState, slotMessageID, triggerFailure string
 	if err := f.store.pool.QueryRow(ctx, `SELECT batch.state,source.state,slot.message_id
+ ,COALESCE(route.failure_reason,'')
 FROM conversation_result_batches batch JOIN conversation_result_sources source ON source.batch_message_id=batch.message_id
-JOIN task_outcome_publication_slots slot ON slot.task_id=source.task_id AND slot.task_revision=source.task_revision
-WHERE batch.message_id=$1`, batchID).Scan(&batchState, &sourceState, &slotMessageID); err != nil {
+ JOIN task_outcome_publication_slots slot ON slot.task_id=source.task_id AND slot.task_revision=source.task_revision
+LEFT JOIN conversation_message_routes route ON route.message_id=batch.trigger_message_id
+WHERE batch.message_id=$1`, batchID).Scan(&batchState, &sourceState, &slotMessageID, &triggerFailure); err != nil {
 		t.Fatal(err)
 	}
 	if batchState != "superseded" || sourceState != "superseded" || slotMessageID != existingID {
-		t.Fatalf("superseded review state = batch:%q source:%q outcome:%q; want superseded/superseded/%q",
-			batchState, sourceState, slotMessageID, existingID)
+		t.Fatalf("superseded review state = batch:%q source:%q outcome:%q route_failure:%q; want superseded/superseded/%q",
+			batchState, sourceState, slotMessageID, triggerFailure, existingID)
 	}
 	var assistantMessageCount int
 	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_messages WHERE conversation_id=$1 AND role='assistant'`,
@@ -1030,6 +1082,13 @@ func TestConversationResultAggregationDeadlineAndConcurrentQueue(t *testing.T) {
 SET created_at=t.now-interval '3 seconds',deadline=t.now-interval '1 second' FROM t WHERE state='pending'`); err != nil {
 		t.Fatal(err)
 	}
+	queueStore := New(f.store.pool)
+	if err := queueStore.SetOperationResultSealer(f.store.operationResultSealer.Load()); err != nil {
+		t.Fatal(err)
+	}
+	if err := queueStore.EnsureOperationResultSealerIdentity(ctx); err != nil {
+		t.Fatal(err)
+	}
 	const workers = 4
 	counts := make(chan int, workers)
 	errs := make(chan error, workers)
@@ -1038,7 +1097,7 @@ SET created_at=t.now-interval '3 seconds',deadline=t.now-interval '1 second' FRO
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			count, err := New(f.store.pool).QueueReadyConversationResultReviews(ctx, 100)
+			count, err := queueStore.QueueReadyConversationResultReviews(ctx, 100)
 			counts <- count
 			errs <- err
 		}()
@@ -1223,10 +1282,18 @@ func TestConversationResultAggregationRevisionRequiresAppliedMessage(t *testing.
 		if _, err := tx.Exec(ctx, `UPDATE tasks SET status='completed',result='revised answer',current_step=$2,event_seq=1 WHERE id=$1`, value.ID, value.TurnID); err != nil {
 			return err
 		}
+		identity := taskAssistantOutputIdentity(taskAssistantOutputKindResult, f.ownerID, value.ID, f.conversation.ID, "", value.TurnID, 1)
+		record, err := f.store.sealTaskAssistantOutput(identity, "revised answer")
+		if err != nil {
+			return err
+		}
+		if err := f.store.saveTaskAssistantOutput(ctx, tx, identity, record); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO task_events(task_id,sequence,event_type,payload) VALUES ($1,1,'task.result','{}'::jsonb)`, value.ID); err != nil {
 			return err
 		}
-		_, err := queueConversationResultInTx(ctx, tx, value.ID, 1, 1, "revised answer", 2*time.Second)
+		_, err = f.store.queueConversationResultInTx(ctx, tx, value.ID, 1, 1, "revised answer", 2*time.Second)
 		return err
 	})
 	if domain.CodeOf(err) != domain.CodeInvalidState {
@@ -1508,7 +1575,7 @@ func (f resultAggregationFixture) routeHistoryForActor(t *testing.T, actorID str
 	}
 	snapshot.Context.ModelID = "p1234567"
 	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
-		return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: claim, Context: snapshot.Context}, "p1234567")
+		return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: claim, Context: snapshot.Context}, "p1234567", f.store.operationResultSealer.Load())
 	}); err != nil {
 		t.Fatalf("route model rejected authorized combined history: %v", err)
 	}

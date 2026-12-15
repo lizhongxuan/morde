@@ -67,8 +67,49 @@ type TaskValidationReviewModel struct {
 	ThroughSequence   int64
 }
 
+type TaskValidationReviewMode string
+
+const (
+	TaskValidationReviewSameModel   TaskValidationReviewMode = "same_model"
+	TaskValidationReviewCrossFamily TaskValidationReviewMode = "cross_family"
+)
+
+type TaskValidationReviewModelSelection struct {
+	ConnectionID string
+	Mode         TaskValidationReviewMode
+}
+
+func ValidTaskValidationReviewModelSelection(value TaskValidationReviewModelSelection) bool {
+	if !domain.ValidModelConnectionID(value.ConnectionID) {
+		return false
+	}
+	return value.Mode == TaskValidationReviewSameModel || value.Mode == TaskValidationReviewCrossFamily
+}
+
+// TaskValidationReviewAcceptance is the bounded plan version shown to the
+// reviewer. It excludes the executor's proposed root cause and self-report.
+type TaskValidationReviewAcceptance struct {
+	PlanRevision           int64                                       `json:"plan_revision"`
+	RequirementManifestSHA string                                      `json:"requirement_manifest_sha256,omitempty"`
+	Goal                   string                                      `json:"goal"`
+	Scope                  string                                      `json:"scope"`
+	AcceptanceCriteria     []string                                    `json:"acceptance_criteria"`
+	VerificationMethod     string                                      `json:"verification_method"`
+	Requirements           []TaskValidationReviewAcceptanceRequirement `json:"requirements,omitempty"`
+}
+
+type TaskValidationReviewAcceptanceRequirement struct {
+	ID            string   `json:"id"`
+	Statement     string   `json:"statement"`
+	Kind          string   `json:"kind"`
+	ScopeMode     string   `json:"scope_mode"`
+	CoveragePaths []string `json:"coverage_paths"`
+	Selectors     []string `json:"selectors,omitempty"`
+}
+
 type TaskValidationReviewCompletion struct {
-	Claim TaskValidationReviewClaim
+	Claim      TaskValidationReviewClaim
+	ReviewMode TaskValidationReviewMode
 	// GatePlanRevision binds a fix-task review to its authenticated pre-review
 	// gate. Nil means the review began without a FixPlan gate.
 	GatePlanRevision            *int64
@@ -83,7 +124,8 @@ type TaskValidationReviewCompletion struct {
 
 type TaskValidationReviewInput struct {
 	Objective             string                                     `json:"objective"`
-	Result                string                                     `json:"result"`
+	Result                string                                     `json:"-"`
+	LockedAcceptance      *TaskValidationReviewAcceptance            `json:"locked_acceptance,omitempty"`
 	Evidence              *TaskValidationEvidenceRecord              `json:"evidence"`
 	EvidenceDetails       []TaskValidationReviewEvidenceDetail       `json:"evidence_details"`
 	ArtifactContentProofs []TaskValidationReviewArtifactContentProof `json:"-"`
@@ -237,9 +279,10 @@ func ValidateTaskValidationReviewCompletion(value TaskValidationReviewCompletion
 	if !ValidTaskValidationReviewClaim(value.Claim) || !dshModelIdentityPattern.MatchString(value.SessionID) ||
 		len(value.ResponseText) == 0 || len(value.ResponseText) > MaxTaskValidationReviewReportBytes ||
 		!validTaskValidationReviewModel(value.ExecutionModel) || !validTaskValidationReviewModel(value.ReviewerModel) ||
-		len(value.ExecutionModel.ResponseDigest) != 32 ||
-		value.ExecutionModel.Identity.Family == value.ReviewerModel.Identity.Family ||
-		value.ExecutionModel.Identity.CatalogVersion != value.ReviewerModel.Identity.CatalogVersion {
+		len(value.ExecutionModel.ResponseDigest) != 32 || value.SessionID != value.ReviewerModel.SessionID ||
+		value.ExecutionModel.SessionID == value.ReviewerModel.SessionID ||
+		value.ExecutionModel.Identity.CatalogVersion != value.ReviewerModel.Identity.CatalogVersion ||
+		!validTaskValidationReviewModelMode(value.ReviewMode, value.ExecutionModel, value.ReviewerModel) {
 		return domain.InvalidArgument("task_validation_review", "task validation review identity is invalid")
 	}
 	if ValidateTaskValidationReviewArtifactContentProofs(value.ArtifactContentProofs, evidence) != nil {
@@ -252,6 +295,19 @@ func ValidateTaskValidationReviewCompletion(value TaskValidationReviewCompletion
 		return domain.InvalidArgument("task_validation_review", "task validation review report does not match its model response")
 	}
 	return nil
+}
+
+func validTaskValidationReviewModelMode(mode TaskValidationReviewMode, execution, reviewer TaskValidationReviewModel) bool {
+	switch mode {
+	case TaskValidationReviewCrossFamily:
+		return execution.Identity.Family != reviewer.Identity.Family
+	case TaskValidationReviewSameModel:
+		return taskValidationModelIdentityRouteKey(execution.Endpoint) == taskValidationModelIdentityRouteKey(reviewer.Endpoint) &&
+			execution.ConfiguredModel == reviewer.ConfiguredModel && execution.ReportedModel == reviewer.ReportedModel &&
+			execution.Identity == reviewer.Identity
+	default:
+		return false
+	}
 }
 
 func validTaskValidationReviewModel(model TaskValidationReviewModel) bool {

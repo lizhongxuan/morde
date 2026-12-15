@@ -47,5 +47,5 @@ type TaskModelBudgetCapacityReconcileResult struct {
 // a capacity wait and fairly requeue it after ledger capacity is available.
 type TaskModelBudgetCapacityWaitStore interface {
 	WaitForTaskModelBudgetCapacity(context.Context, TaskModelBudgetCapacityWaitRequest) error
-	ReconcileTaskModelBudgetCapacityWaits(context.Context, int32) (TaskModelBudgetCapacityReconcileResult, error)
+	ReconcileTaskModelBudgetCapacityWaits(context.Context, int32, int32) (TaskModelBudgetCapacityReconcileResult, error)
 }

@@ -20,6 +20,7 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
 )
 
@@ -38,6 +39,7 @@ type ConversationRouteWorkerOptions struct {
 	Metrics              prometheus.Registerer
 	ObservabilityContext app.ConversationRouteObservabilityContextReader
 	TracerProvider       trace.TracerProvider
+	Changes              *app.ConversationChanges
 }
 
 type ConversationRouteWorker struct {
@@ -107,20 +109,50 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	if err != nil || !found {
 		return found, err
 	}
+	routeStartedAt := time.Now().UTC()
 	ctx, endTrace := w.startConversationRouteTrace(ctx, claim)
 	defer func() { endTrace(runErr) }()
-	if w.metrics != nil && !claim.Message.CreatedAt.IsZero() {
-		claimedAt := time.Now().UTC()
-		if claim.Message.CreatedAt.Before(claimedAt) {
-			w.metrics.receiptAgeAtClaim.Observe(claimedAt.Sub(claim.Message.CreatedAt).Seconds())
+	if w.metrics != nil {
+		w.metrics.routeEvents.WithLabelValues("route_start").Inc()
+		if claim.RouteAttempt == 1 {
+			w.metrics.routeEvents.WithLabelValues("first_route_start").Inc()
+		}
+		if !claim.Message.CreatedAt.IsZero() && claim.Message.CreatedAt.Before(routeStartedAt) {
+			receiptAge := routeStartedAt.Sub(claim.Message.CreatedAt).Seconds()
+			w.metrics.receiptAgeAtClaim.Observe(receiptAge)
+			if claim.RouteAttempt == 1 {
+				w.metrics.acceptedToRouteStart.Observe(receiptAge)
+			}
 		}
 	}
 	routeCtx, cancel := context.WithDeadline(ctx, claim.LeaseExpiresAt.Add(-time.Second))
 	defer cancel()
+	if blocked, err := w.failPrivacyBlockedConversationTurn(routeCtx, claim); blocked || err != nil {
+		return true, err
+	}
+	if claim.ExecutionVersion == app.ConversationRouteExecutionVersionMainAgent && claim.MainAgentToolsEnabled &&
+		claim.ProgressContractVersion == 1 && claim.Input.ResultReviewID == "" &&
+		claim.Input.ResponseMode != app.ConversationResponseLongForm {
+		fence, ok := w.options.Actions.(app.MainAgentTurnPrivacyFence)
+		if !ok {
+			return true, w.failRoute(ctx, claim, "routing_context_unavailable", errors.New("main Agent privacy fence is unavailable"))
+		}
+		if _, err := fence.CheckExistingMainAgentTurnPrivacyFence(routeCtx, claim); err != nil {
+			if blocked, blockErr := w.blockMainAgentTurnOnError(routeCtx, claim, "", err); blocked || blockErr != nil {
+				return true, blockErr
+			}
+			return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
+		}
+	}
+	if handled, err := w.resumeMainAgentReplyDelivery(routeCtx, claim); handled || err != nil {
+		return true, err
+	}
+	conversationRouteStage(routeCtx, "route_context_loading_started")
 	snapshot, err := w.options.Actions.LoadConversationRouteSnapshot(routeCtx, claim)
 	if err != nil {
 		return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
 	}
+	conversationRouteStage(routeCtx, "route_snapshot_loaded")
 	if snapshot.ResultReviewSuperseded {
 		return true, nil
 	}
@@ -161,6 +193,7 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		}
 		return true, w.failRoute(ctx, claim, "model_unavailable", err)
 	}
+	conversationRouteStage(routeCtx, "route_model_resolved")
 	contextWindow, capacityKnown := 4096, false
 	if resolver, ok := w.options.Models.(interface {
 		ResolveConversationRouteContextWindow(context.Context, app.ConversationRouteClaim, string) (int, bool, error)
@@ -183,6 +216,9 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	if snapshot.Context.ResultReview == nil && claim.Input.ResponseMode != app.ConversationResponseLongForm {
 		compacted, err := w.compactConversationSummary(routeCtx, claim, modelID)
 		if err != nil {
+			if handled, deferErr := w.deferConversationRouteForModelCapacity(ctx, claim, err); handled {
+				return true, deferErr
+			}
 			if routeCtx.Err() != nil {
 				if ctx.Err() != nil {
 					return true, ctx.Err()
@@ -202,12 +238,41 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	if !classifyContext.ContentTruncated && classifyContext.Content == claim.Message.Content {
 		classifyContext.CurrentMessageID = claim.Message.ID
 	}
+	if claim.Input.ProjectID == "" {
+		hasPersonalReadScope := false
+		for _, scope := range claim.Authorization.Scopes {
+			if scope == string(identity.ScopeTaskRead) {
+				hasPersonalReadScope = true
+				break
+			}
+		}
+		if personalReader, ok := w.options.Actions.(app.ConversationRoutePersonalDataReader); ok && hasPersonalReadScope {
+			personalSnapshot, personalErr := app.LoadConversationRoutePersonalPreferences(routeCtx, claim, personalReader)
+			if personalErr != nil {
+				return true, w.failRoute(ctx, claim, "routing_context_unavailable", personalErr)
+			}
+			classifyContext.ConversationID = claim.Message.ConversationID
+			classifyContext.PersonalPreferences = &personalSnapshot
+			snapshot.Context.ConversationID = claim.Message.ConversationID
+			snapshot.Context.PersonalPreferences = &personalSnapshot
+		}
+	}
 	if snapshot.Summary != nil {
 		document, openErr := app.OpenConversationSummary(w.options.SummarySealer, *snapshot.Summary)
+		var sourceReferences []app.ConversationSummarySource
+		var sourceReferenceCount int
+		var sourceReferencesIncomplete bool
+		if openErr == nil {
+			sourceReferences, sourceReferenceCount, sourceReferencesIncomplete, openErr =
+				app.ProjectConversationRouteSummarySourceReferences(document.Sources, snapshot.Summary.SourcesSHA256)
+		}
 		if openErr == nil && document.Identity == snapshot.Summary.Identity && document.Version == classifyContext.SummaryVersion &&
 			bytes.Equal(snapshot.Summary.SummarySHA256, classifyContext.SummarySHA256) &&
 			bytes.Equal(snapshot.Summary.SourcesSHA256, classifyContext.SummarySourcesSHA256) {
 			classifyContext.SummaryText = document.Text
+			classifyContext.SummarySourceRefs = sourceReferences
+			classifyContext.SummarySourceRefsCount = sourceReferenceCount
+			classifyContext.SummarySourceRefsIncomplete = sourceReferencesIncomplete
 			classifyContext.History = app.ConversationRouteHistoryWithoutSummarySources(snapshot.Context.History, snapshot.Summary.Sources)
 			// A sealed quote can be reused only while its original and revision are still authorized.
 			if document.Predecessor != nil && classifyContext.PendingPredecessor != nil && *document.Predecessor == *classifyContext.PendingPredecessor {
@@ -216,11 +281,15 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		} else {
 			classifyContext.SummaryVersion = 0
 			classifyContext.SummarySHA256, classifyContext.SummarySourcesSHA256 = nil, nil
+			classifyContext.SummaryText, classifyContext.SummarySourceRefs = "", nil
+			classifyContext.SummarySourceRefsCount, classifyContext.SummarySourceRefsIncomplete = 0, false
 			w.options.Logger.Warn("conversation route summary could not be opened", zap.String("job", "conversation_route"))
 		}
 	} else {
 		classifyContext.SummaryVersion = 0
 		classifyContext.SummarySHA256, classifyContext.SummarySourcesSHA256 = nil, nil
+		classifyContext.SummaryText, classifyContext.SummarySourceRefs = "", nil
+		classifyContext.SummarySourceRefsCount, classifyContext.SummarySourceRefsIncomplete = 0, false
 	}
 	// The snapshot carries at most eight recent history rows.
 	if classifyContext.SummaryVersion == 0 && classifyContext.ResultReview == nil && claim.Message.Sequence > 9 {
@@ -242,6 +311,21 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		return true, w.failRoute(ctx, claim, "message_too_long",
 			conversationRouteBudgetDiagnostic(err, "worker_context_fit", contextWindow, capacityKnown, classifyContext))
 	}
+	if claim.ExecutionVersion == app.ConversationRouteExecutionVersionMainAgent && claim.MainAgentToolsEnabled &&
+		claim.ProgressContractVersion == 1 && claim.Input.ResultReviewID == "" &&
+		claim.Input.ResponseMode != app.ConversationResponseLongForm {
+		fence, ok := w.options.Actions.(app.MainAgentTurnPrivacyFence)
+		if !ok {
+			return true, w.failRoute(ctx, claim, "routing_context_unavailable", errors.New("main Agent privacy fence is unavailable"))
+		}
+		if err := fence.BeginMainAgentTurnPrivacyFence(routeCtx, claim, classifyContext.PersonalPreferences); err != nil {
+			if blocked, blockErr := w.blockMainAgentTurnOnError(routeCtx, claim, "", err); blocked || blockErr != nil {
+				return true, blockErr
+			}
+			return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
+		}
+	}
+	conversationRouteStage(routeCtx, "route_context_ready")
 	if claim.Input.ResponseMode == app.ConversationResponseLongForm {
 		generator, ok := w.options.Models.(app.ConversationRouteLongReplyGenerator)
 		if !ok {
@@ -249,19 +333,45 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		}
 		decision, err := w.generateLongConversationReply(routeCtx, claim, classifyContext, generator)
 		if err != nil {
+			if handled, deferErr := w.deferConversationRouteForModelCapacity(ctx, claim, err); handled {
+				return true, deferErr
+			}
 			return true, w.failRoute(ctx, claim, "model_unavailable", err)
+		}
+		if err := revalidateConversationRoutePersonalPreferences(routeCtx, claim, w.options.Actions, classifyContext); err != nil {
+			return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
 		}
 		return true, w.applyObservedConversationRoute(routeCtx, claim, snapshot, decision)
 	}
 	decision := app.ConversationRouteDecision{Action: app.ConversationRouteNew}
-	if classifyContext.Content != "" || len(classifyContext.Candidates) != 0 || classifyContext.ReferenceTaskID != "" ||
+	if claim.ExecutionVersion != app.ConversationRouteExecutionVersionMainAgent && canFastStartExplicitNewsRoute(claim, classifyContext) {
+		const acceptancePlan = "我先查几家媒体的原文，核对发布时间，再把要点整理给你。"
+		decision = app.ConversationRouteDecision{Action: app.ConversationRouteNew, Acknowledge: true,
+			TaskTitle: "整理近期新闻", AcceptancePlan: acceptancePlan, AgentToolProfile: task.AgentToolProfileWebResearchParallel,
+			ModelOutput: `{"action":"new","acknowledge":true,"task_title":"整理近期新闻","acceptance_plan":"` + acceptancePlan + `","agent_tool_profile":"web_research_parallel"}`}
+		conversationRouteStage(routeCtx, "route_news_fast_path_selected")
+	} else if claim.ExecutionVersion == app.ConversationRouteExecutionVersionMainAgent || classifyContext.Content != "" || len(classifyContext.Candidates) != 0 || classifyContext.ReferenceTaskID != "" ||
 		classifyContext.PreviousUnresolved || classifyContext.SummaryVersion > 0 || classifyContext.ResultReview != nil {
 		classificationStarted := time.Now()
+		conversationRouteStage(routeCtx, "route_classification_started")
 		decision, err = w.options.Models.ClassifyConversationRoute(routeCtx, claim, classifyContext)
+		conversationRouteStage(routeCtx, "route_classification_completed")
 		if w.metrics != nil {
 			w.metrics.classificationTime.Observe(time.Since(classificationStarted).Seconds())
 		}
 		if err != nil {
+			if errors.Is(err, app.ErrMainAgentReplyDeliveryInterrupted) {
+				if w.options.Changes != nil {
+					w.options.Changes.Notify(claim.Message.OwnerID, claim.Message.ConversationID)
+				}
+				return true, nil
+			}
+			if blocked, blockErr := w.blockMainAgentTurnOnError(routeCtx, claim, "", err); blocked || blockErr != nil {
+				return true, blockErr
+			}
+			if handled, deferErr := w.deferConversationRouteForModelCapacity(ctx, claim, err); handled {
+				return true, deferErr
+			}
 			if snapshot.Context.ResultReview != nil && routeCtx.Err() != nil && ctx.Err() == nil {
 				return true, w.options.Actions.DeferConversationRoute(ctx, claim, 5*time.Second)
 			}
@@ -322,6 +432,54 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 				zap.String("failure_code", string(domain.CodeOf(err))))
 			return true, w.failRoute(ctx, claim, "model_unavailable", err)
 		}
+	}
+	if err := revalidateConversationRoutePersonalPreferences(routeCtx, claim, w.options.Actions, classifyContext); err != nil {
+		if domain.CodeOf(err) == domain.CodeConflict || domain.CodeOf(err) == domain.CodeNotFound ||
+			domain.CodeOf(err) == domain.CodeForbidden || domain.CodeOf(err) == domain.CodeUnauthenticated {
+			if blocked, blockErr := w.blockMainAgentTurnOnError(routeCtx, claim, decision.ReplyStageID,
+				errors.Join(app.ErrMainAgentReplyPrivacyChanged, err)); blocked || blockErr != nil {
+				return true, blockErr
+			}
+		}
+		return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
+	}
+	if decision.ReplyStageID != "" {
+		if decision.Action != app.ConversationRouteReply || decision.InvalidOutput || decision.Reply != "" ||
+			decision.Question != "" || decision.ModelOutput != "" || decision.Acknowledge || decision.TaskID != "" ||
+			decision.TargetMessageID != "" || decision.ExplicitNew || decision.ExpectedRevision != 0 ||
+			len(decision.DependencyTaskIDs) != 0 || len(decision.AggregateMessageIDs) != 0 ||
+			decision.ToolName != "" || decision.ToolArguments != "" || decision.ToolEvidenceCallID != "" ||
+			decision.FileDeliveryIntent != "" || decision.AgentToolProfile != "" || decision.AcceptancePlan != "" ||
+			decision.TaskTitle != "" || decision.LongReply || decision.Partial || decision.Cancelled {
+			return true, w.failRoute(ctx, claim, "routing_action_unavailable", errors.New("staged reply decision is invalid"))
+		}
+		delivery, ok := w.options.Actions.(app.MainAgentReplyDelivery)
+		if !ok || claim.ProgressContractVersion != 1 || !claim.MainAgentToolsEnabled {
+			return true, w.failRoute(ctx, claim, "routing_action_unavailable", errors.New("staged reply delivery is unavailable"))
+		}
+		if err := delivery.BeginMainAgentReplyDelivery(routeCtx, claim, snapshot, decision.ReplyStageID); err != nil {
+			if reason, shouldBlock := app.MainAgentReplyBlockReasonForError(err); shouldBlock && routeCtx.Err() == nil {
+				blocked, blockErr := delivery.BlockMainAgentReplyDelivery(routeCtx, claim, decision.ReplyStageID, reason)
+				if blocked && blockErr == nil {
+					if w.options.Changes != nil {
+						w.options.Changes.Notify(claim.Message.OwnerID, claim.Message.ConversationID)
+					}
+					return true, nil
+				}
+				if blockErr != nil {
+					return true, errors.Join(err, blockErr)
+				}
+			}
+			if errors.Is(err, app.ErrMainAgentReplySnapshotChanged) {
+				return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
+			}
+			return true, err
+		}
+		handled, err := w.resumeMainAgentReplyDelivery(routeCtx, claim)
+		if !handled && err == nil {
+			err = errors.New("staged reply delivery was not retained")
+		}
+		return true, err
 	}
 	if decision.InvalidOutput {
 		if claim.Input.ResultReviewID != "" &&
@@ -437,6 +595,29 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	return true, nil
 }
 
+func canFastStartExplicitNewsRoute(claim app.ConversationRouteClaim, value app.ConversationRouteContext) bool {
+	return claim.Input.ResultReviewID == "" && !value.ContentTruncated && !value.CurrentMessageHasAttachments &&
+		!value.CandidateSetIncomplete && !value.TaskCandidateSetIncomplete && !value.RequestCandidateSetIncomplete &&
+		!value.HistoryIncomplete && !value.PreviousUnresolved && !value.PreviousMissing &&
+		!value.PendingPredecessorUnavailable && value.PendingPredecessor == nil && value.ReferenceTaskID == "" &&
+		!value.ReferenceUnavailable && value.ResultReview == nil && len(value.ContentSources) == 0 && len(value.Candidates) == 0 &&
+		len(value.RequestCandidates) == 0 && len(value.AggregationCandidates) == 0 &&
+		strings.Contains(value.Content, strings.TrimSpace(claim.Message.Content)) &&
+		app.ConversationRouteExplicitNewsLookup(claim.Message.Content)
+}
+
+func revalidateConversationRoutePersonalPreferences(ctx context.Context, claim app.ConversationRouteClaim,
+	actions app.ConversationRouteActions, value app.ConversationRouteContext) error {
+	if value.PersonalPreferences == nil {
+		return nil
+	}
+	reader, ok := actions.(app.ConversationRoutePersonalDataReader)
+	if !ok {
+		return errors.New("conversation personal preference revalidation is unavailable")
+	}
+	return app.RevalidateConversationRoutePersonalPreferences(ctx, claim, reader, *value.PersonalPreferences)
+}
+
 func (w *ConversationRouteWorker) generateLongConversationReply(ctx context.Context, claim app.ConversationRouteClaim,
 	value app.ConversationRouteContext, generator app.ConversationRouteLongReplyGenerator) (app.ConversationRouteDecision, error) {
 	checker, ok := w.options.Actions.(app.ConversationRouteCancellationChecker)
@@ -515,6 +696,32 @@ func (w *ConversationRouteWorker) generateLongConversationReply(ctx context.Cont
 // so it is honoured up to 24h and only ends the attempt beyond that.
 const conversationRouteRetryAfterHorizon = 24 * time.Hour
 
+const conversationRouteModelCapacityWait = 2 * time.Second
+
+func conversationRouteModelCapacityWaitError(err error) bool {
+	var routeErr *domain.Error
+	return errors.As(err, &routeErr) && routeErr.Code == domain.CodeRateLimited &&
+		routeErr.Details["reason"] == "model_concurrency_limit" && routeErr.Details["stage"] == "reservation"
+}
+
+func (w *ConversationRouteWorker) deferConversationRouteForModelCapacity(ctx context.Context,
+	claim app.ConversationRouteClaim, cause error) (bool, error) {
+	if !conversationRouteModelCapacityWaitError(cause) {
+		return false, nil
+	}
+	deferCtx := ctx
+	var cancel context.CancelFunc
+	if ctx.Err() != nil {
+		deferCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+	}
+	if err := w.options.Actions.DeferConversationRoute(deferCtx, claim, conversationRouteModelCapacityWait); err != nil {
+		return true, err
+	}
+	w.conversationRouteTraceEvent(ctx, "route_model_capacity_wait", "queued", "model_concurrency_limit")
+	return true, nil
+}
+
 // conversationRouteRateLimitDelay decides whether a confirmed provider 429
 // requeues the route and for how long. The delay is the E12 ladder: a
 // provider Retry-After wins (honoured up to the durable 24h horizon, never
@@ -584,6 +791,12 @@ func fitConversationRouteContext(value *app.ConversationRouteContext, contextWin
 		if err != nil && domain.CodeOf(err) != domain.CodeResultTooLarge {
 			return err
 		}
+		if value.PersonalPreferences != nil && value.PersonalPreferences.MemoryEnabled && len(value.PersonalPreferences.Items) != 0 {
+			// Current request and routing evidence take priority over saved
+			// preferences when the selected model window is small.
+			value.PersonalPreferences = nil
+			continue
+		}
 		if trimConversationRouteCandidates(value) {
 			continue
 		}
@@ -599,6 +812,8 @@ func fitConversationRouteContext(value *app.ConversationRouteContext, contextWin
 		if value.SummaryVersion > 0 {
 			value.SummaryVersion = 0
 			value.SummarySHA256, value.SummarySourcesSHA256, value.SummaryText = nil, nil, ""
+			value.SummarySourceRefs = nil
+			value.SummarySourceRefsCount, value.SummarySourceRefsIncomplete = 0, false
 			value.HistoryIncomplete = true
 			continue
 		}
@@ -688,6 +903,10 @@ func conversationRouteActionLabel(decision app.ConversationRouteDecision) string
 		action = "update"
 	case app.ConversationRouteStatus:
 		action = "status"
+	case app.ConversationRoutePause:
+		action = "pause"
+	case app.ConversationRouteResume:
+		action = "resume"
 	case app.ConversationRouteStop:
 		action = "stop"
 	case app.ConversationRouteStopAll:
@@ -777,6 +996,7 @@ func trimConversationRouteCandidates(value *app.ConversationRouteContext) bool {
 	for index := len(value.RequestCandidates) - 1; index >= 0; index-- {
 		candidate := value.RequestCandidates[index]
 		if candidate.MessageID == value.PreviousMessageID ||
+			(candidate.AggregationWaiting && app.ValidConversationRouteJoinTarget(candidate.MessageID, value.RequestCandidates)) ||
 			(conversationRouteRequestSupportsActiveTaskControl(candidate, value) &&
 				!conversationRouteRequestHasNewerActiveTaskControlEvidence(candidate, value)) {
 			continue
@@ -848,6 +1068,14 @@ func (w *ConversationRouteWorker) failRoute(ctx context.Context, claim app.Conve
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if blocked, err := w.failPrivacyBlockedConversationTurn(ctx, claim); blocked || err != nil {
+		return err
+	}
+	if claim.ProgressContractVersion == 1 && claim.MainAgentToolsEnabled {
+		if blocked, err := w.blockMainAgentTurnOnError(ctx, claim, "", cause); blocked || err != nil {
+			return err
+		}
+	}
 	stage := cloudDSHSafeRuntimeStartupStage(cause)
 	if reason == "model_unavailable" && stage != "" {
 		reason = "runtime_unavailable"
@@ -891,6 +1119,7 @@ func (w *ConversationRouteWorker) failRoute(ctx context.Context, claim app.Conve
 	if err := w.options.Actions.FailConversationRoute(ctx, claim, reason); err != nil {
 		return errors.Join(cause, err)
 	}
+	w.options.Changes.Notify(claim.Message.OwnerID, claim.Message.ConversationID)
 	return nil
 }
 
@@ -961,6 +1190,25 @@ func safeConversationRouteDecision(value app.ConversationRouteContext, decision 
 		decision.Action != app.ConversationRouteTool && (decision.ToolName != "" || decision.ToolArguments != "") {
 		return clarify
 	}
+	if decision.ToolEvidenceCallID != "" {
+		switch decision.Action {
+		case app.ConversationRouteUpdate, app.ConversationRouteStatus, app.ConversationRouteStop,
+			app.ConversationRoutePause, app.ConversationRouteResume:
+			if decision.ExplicitNew || decision.TargetMessageID != "" || decision.Question != "" || decision.Reply != "" ||
+				len(decision.DependencyTaskIDs) != 0 || len(decision.AggregateMessageIDs) != 0 ||
+				decision.TaskTitle != "" || decision.AcceptancePlan != "" || decision.AgentToolProfile != "" ||
+				decision.ToolName != "" || decision.ToolArguments != "" {
+				return clarify
+			}
+			parsed := app.ParseMainConversationRouteDecisionForContext(decision.ModelOutput, value)
+			if !parsed.InvalidOutput && parsed.Action == decision.Action && parsed.TaskID == decision.TaskID &&
+				parsed.ExpectedRevision == decision.ExpectedRevision && parsed.ToolEvidenceCallID == decision.ToolEvidenceCallID &&
+				parsed.Acknowledge == decision.Acknowledge && parsed.FileDeliveryIntent == decision.FileDeliveryIntent {
+				return decision
+			}
+		}
+		return clarify
+	}
 	if (decision.Action == app.ConversationRouteStop || decision.Action == app.ConversationRouteStopAll) &&
 		!app.ValidConversationRouteStopDecision(value, decision) {
 		if value.ReferenceUnavailable {
@@ -973,6 +1221,30 @@ func safeConversationRouteDecision(value app.ConversationRouteContext, decision 
 		}
 		return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
 			Question: "我无法安全确认要停止的任务，请重新说明停止范围。", ModelOutput: decision.ModelOutput}
+	}
+	if decision.Action == app.ConversationRoutePause && !app.ValidConversationRoutePauseDecision(value, decision) {
+		if value.ReferenceUnavailable {
+			return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+				Question: app.UnavailableRouteReferenceMessage, ModelOutput: decision.ModelOutput}
+		}
+		if value.PreviousMissing {
+			return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+				Question: "我无法确认这条消息依赖的上下文。请补充相关内容，或把请求完整重发。", ModelOutput: decision.ModelOutput}
+		}
+		return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+			Question: "我还不能确定要暂停哪个正在等待或执行的任务，请指出具体任务。", ModelOutput: decision.ModelOutput}
+	}
+	if decision.Action == app.ConversationRouteResume && !app.ValidConversationRouteResumeDecision(value, decision) {
+		if value.ReferenceUnavailable {
+			return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+				Question: app.UnavailableRouteReferenceMessage, ModelOutput: decision.ModelOutput}
+		}
+		if value.PreviousMissing {
+			return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+				Question: "我无法确认这条消息依赖的上下文。请补充相关内容，或把请求完整重发。", ModelOutput: decision.ModelOutput}
+		}
+		return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
+			Question: "我还不能确定要继续哪个已暂停的任务，请指出具体任务。", ModelOutput: decision.ModelOutput}
 	}
 	if value.ContentTruncated && decision.Action != app.ConversationRouteNew && decision.Action != app.ConversationRouteClarify {
 		return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
@@ -1040,9 +1312,11 @@ func safeConversationRouteDecision(value app.ConversationRouteContext, decision 
 			!strings.ContainsRune(decision.Question, '\x00') && len([]rune(decision.Question)) <= 200 {
 			return decision
 		}
-	case app.ConversationRouteUpdate, app.ConversationRouteStatus, app.ConversationRouteStop:
+	case app.ConversationRouteUpdate, app.ConversationRouteStatus, app.ConversationRouteStop,
+		app.ConversationRoutePause, app.ConversationRouteResume:
 		if decision.Action != app.ConversationRouteUpdate && decision.Acknowledge || decision.ExplicitNew ||
-			decision.Question != "" || decision.Reply != "" || len(decision.AggregateMessageIDs) != 0 {
+			decision.Question != "" || decision.Reply != "" || len(decision.AggregateMessageIDs) != 0 ||
+			len(decision.DependencyTaskIDs) != 0 {
 			return clarify
 		}
 		if decision.Action == app.ConversationRouteStop && decision.TargetMessageID != "" {
@@ -1060,6 +1334,13 @@ func safeConversationRouteDecision(value app.ConversationRouteContext, decision 
 		}
 		for _, candidate := range value.Candidates {
 			if candidate.TaskID == decision.TaskID && candidate.InitiatorID == value.ActorID && candidate.Revision == decision.ExpectedRevision {
+				if decision.Action == app.ConversationRoutePause &&
+					candidate.Status != task.StatusQueued && candidate.Status != task.StatusRunning {
+					return clarify
+				}
+				if decision.Action == app.ConversationRouteResume && candidate.Status != task.StatusPaused {
+					return clarify
+				}
 				if value.ReferenceTaskID != "" && value.ReferenceTaskID != decision.TaskID {
 					return clarify
 				}

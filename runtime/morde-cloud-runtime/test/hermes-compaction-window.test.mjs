@@ -10,7 +10,9 @@ import { validStart } from '../src/engine.mjs'
 import { hermesCompactionBudget, hermesCompactionMadeProgress, originalToolResultsForRange, planHermesCompaction, selectHermesCompactionRange, taskBudgetHermesCompactionBudget } from '../src/hermes-compaction-window.mjs'
 
 test('Hermes trigger and lean-tail budgets use output-reserved capacity at both context scales', () => {
-  assert.deepEqual(hermesCompactionBudget(64_000, 8_000), { thresholdTokens: 47_600, tailTokens: 10_000 })
+  assert.deepEqual(hermesCompactionBudget(4_096, 512), { thresholdTokens: 2_688, tailTokens: 1_344 })
+  assert.deepEqual(hermesCompactionBudget(8_192, 512), { thresholdTokens: 5_760, tailTokens: 2_880 })
+  assert.deepEqual(hermesCompactionBudget(64_000, 8_000), { thresholdTokens: 42_000, tailTokens: 10_000 })
   assert.deepEqual(hermesCompactionBudget(1_000_000, 100_000), { thresholdTokens: 450_000, tailTokens: 25_000 })
   assert.throws(() => hermesCompactionBudget(4096, 4096), /output reservation/)
 })
@@ -71,6 +73,26 @@ test('Hermes windows keep the system/head, last user and assistant, and whole to
     ...rows.slice(2),
   ], { contextWindow: 4096, pinTask: true })
   assert.equal(withContext.start, 3, 'pin the actual task input after trusted context')
+})
+
+test('main conversation compaction can summarize the opening turns when the request window is exceeded', () => {
+  const rows = [
+    { role: 'system', tokens: 20, balancedBefore: true },
+    { role: 'user', tokens: 300, balancedBefore: true, isUserInput: true },
+    { role: 'assistant', tokens: 200, balancedBefore: true, hasText: true },
+    { role: 'user', tokens: 300, balancedBefore: true, isUserInput: true },
+    { role: 'assistant', tokens: 200, balancedBefore: true, hasText: true },
+    { role: 'user', tokens: 300, balancedBefore: true, isUserInput: true },
+  ]
+  const defaultSession = planHermesCompaction(rows, { contextWindow: 4096, outputTokens: 512 })
+  const mainConversation = planHermesCompaction(rows, {
+    contextWindow: 4096, outputTokens: 512, preserveOpening: false,
+  })
+  assert.ok(defaultSession)
+  assert.ok(mainConversation)
+  assert.ok(mainConversation.start < defaultSession.start,
+    `main conversation must be able to compact its opening turns: default=${JSON.stringify(defaultSession)} main=${JSON.stringify(mainConversation)}`)
+  assert.equal(rows[mainConversation.end].role, 'user', 'keep the latest user request outside the summary')
 })
 
 test('adaptive Task compaction keeps a bounded recent message tail', () => {

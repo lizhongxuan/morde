@@ -1,6 +1,7 @@
 package personal
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -121,6 +122,7 @@ func TestValidateObjectBodyAcceptsAllowlistedShapesAndBoundaries(t *testing.T) {
 		{ObjectTypeSkillCandidate, "sk_0123abcd", `{"scope":"personal","status":"candidate","name":"Weekly review","description":"Review goals and plans","content":"Read goals, list blockers, and draft next steps."}`},
 		{ObjectTypeSkillCandidate, "sk_abcdef01", `{"scope":"personal","status":"validated","name":"Weekly review","description":"Review goals and plans","content":"Read goals, list blockers, and draft next steps."}`},
 		{ObjectTypeSkillCandidate, "sk_abcdef02", `{"scope":"personal","status":"active","name":"Weekly review","description":"Review goals and plans","content":"Read goals, list blockers, and draft next steps."}`},
+		{ObjectTypeSkillCandidate, "sk_abcdef03", `{"scope":"personal","status":"candidate","name":"Task method","description":"Review the verified method","content":"Compare the event dates.","source":{"kind":"task_validation_result","task_id":"q1234567","conversation_id":"c1234567","task_revision":0,"result_sequence":12,"result_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","message_id":"m1234567","claim_id":"claim-1","shadow_version":1}}`},
 		{ObjectTypeConnectorSetting, "catalogue_calendar", `{"auth":"open","enabled":true}`},
 	}
 	for _, test := range valid {
@@ -136,6 +138,40 @@ func TestValidateObjectBodyAcceptsAllowlistedShapesAndBoundaries(t *testing.T) {
 	}
 	if err := ValidateObjectBody(ObjectTypeProfile, ProfileObjectID, []byte(`{"name":"Muse","avatar":"dragon"}`)); err != nil {
 		t.Fatalf("valid profile body rejected: %v", err)
+	}
+}
+
+func TestSkillCandidateSourceRequiresBoundedIdentity(t *testing.T) {
+	valid := SkillCandidateSource{Kind: SkillCandidateSourceTaskValidationResult, TaskID: "q1234567",
+		ConversationID: "c1234567", TaskRevision: 0, ResultSequence: 1,
+		ResultSHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		MessageID:    "m1234567", ClaimID: "claim-1", ShadowVersion: 1}
+	if !ValidSkillCandidateSource(valid) {
+		t.Fatal("revision zero source identity should be valid")
+	}
+	for name, mutate := range map[string]func(*SkillCandidateSource){
+		"kind":              func(value *SkillCandidateSource) { value.Kind = "free_form" },
+		"task":              func(value *SkillCandidateSource) { value.TaskID = "../../task" },
+		"conversation":      func(value *SkillCandidateSource) { value.ConversationID = "c" },
+		"negative revision": func(value *SkillCandidateSource) { value.TaskRevision = -1 },
+		"sequence":          func(value *SkillCandidateSource) { value.ResultSequence = 0 },
+		"digest":            func(value *SkillCandidateSource) { value.ResultSHA256 = strings.Repeat("A", 64) },
+		"message":           func(value *SkillCandidateSource) { value.MessageID = "m" },
+		"claim":             func(value *SkillCandidateSource) { value.ClaimID = "claim\nforged" },
+		"shadow version":    func(value *SkillCandidateSource) { value.ShadowVersion = 2 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			value := valid
+			mutate(&value)
+			if ValidSkillCandidateSource(value) {
+				t.Fatalf("invalid source accepted: %+v", value)
+			}
+		})
+	}
+	encoded, err := json.Marshal(SkillCandidateBody{Scope: "personal", Status: SkillCandidatePending,
+		Name: "Task method", Description: "Review the verified method", Content: "Compare the event dates.", Source: &valid})
+	if err != nil || ValidateObjectBody(ObjectTypeSkillCandidate, "sk_abcdef04", encoded) != nil {
+		t.Fatalf("valid source-bound candidate rejected: %s err=%v", encoded, err)
 	}
 }
 

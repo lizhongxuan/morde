@@ -24,37 +24,42 @@ type ScheduleRunPage struct {
 }
 
 type CreateScheduleCommand struct {
-	HostID             string
-	ModelID            string
-	Title              *string
-	Objective          string
-	FileDeliveryIntent task.FileDeliveryIntent
-	Timing             schedule.Timing
-	Budget             task.Budget
-	Observation        *schedule.ObservationSpec
-	MisfirePolicy      schedule.MisfirePolicy
-	NotificationEvents []schedule.NotificationEvent
-	PersonalRule       *schedule.PersonalRuleSelection
+	HostID              string
+	ModelID             string
+	Title               *string
+	Objective           string
+	FileDeliveryIntent  task.FileDeliveryIntent
+	Timing              schedule.Timing
+	Budget              task.Budget
+	Observation         *schedule.ObservationSpec
+	MisfirePolicy       schedule.MisfirePolicy
+	NotificationEvents  []schedule.NotificationEvent
+	PersonalRule        *schedule.PersonalRuleSelection
+	BudgetPolicyVersion schedule.BudgetPolicyVersion `json:"-"`
+	BudgetProtection    *schedule.BudgetProtection   `json:"-"`
 	// Only trusted callers with an explicit private-chat delivery request set this.
 	OriginConversationID string
 	executionPolicy      schedule.ExecutionPolicy
 }
 
 type UpdateScheduleCommand struct {
-	ExpectedVersion    int64
-	HostID             *string
-	ModelID            *string
-	Title              *string
-	Objective          *string
-	FileDeliveryIntent *task.FileDeliveryIntent
-	Timing             *schedule.Timing
-	Budget             *task.Budget
-	ObservationSet     bool
-	Observation        *schedule.ObservationSpec
-	MisfirePolicy      *schedule.MisfirePolicy
-	NotificationEvents *[]schedule.NotificationEvent
-	PersonalRuleSet    bool
-	PersonalRule       *schedule.PersonalRuleSelection
+	ExpectedVersion     int64
+	HostID              *string
+	ModelID             *string
+	Title               *string
+	Objective           *string
+	FileDeliveryIntent  *task.FileDeliveryIntent
+	Timing              *schedule.Timing
+	Budget              *task.Budget
+	ObservationSet      bool
+	Observation         *schedule.ObservationSpec
+	MisfirePolicy       *schedule.MisfirePolicy
+	NotificationEvents  *[]schedule.NotificationEvent
+	PersonalRuleSet     bool
+	PersonalRule        *schedule.PersonalRuleSelection
+	BudgetPolicyVersion *schedule.BudgetPolicyVersion `json:"-"`
+	BudgetProtectionSet bool                          `json:"-"`
+	BudgetProtection    *schedule.BudgetProtection    `json:"-"`
 }
 
 type ScheduleActionCommand struct {

@@ -20,6 +20,7 @@ type taskActivityRouteStub struct {
 	contentCursor string
 	pageCalls     int
 	contentCalls  int
+	record        app.TaskActivityRecord
 }
 
 func (s *taskActivityRouteStub) GetTaskActivityPage(_ context.Context, _ identity.Principal, taskID string, request app.TaskActivityRequest) (app.TaskActivityPage, error) {
@@ -29,7 +30,11 @@ func (s *taskActivityRouteStub) GetTaskActivityPage(_ context.Context, _ identit
 	if request.Scope == "unassigned" {
 		scope = "unassigned"
 	}
-	return app.TaskActivityPage{TaskID: taskID, Scope: scope, Items: []app.TaskActivityRecord{}, Watermarks: []app.TaskActivityWatermark{}}, nil
+	items := []app.TaskActivityRecord{}
+	if s.record.ID != "" {
+		items = append(items, s.record)
+	}
+	return app.TaskActivityPage{TaskID: taskID, Scope: scope, Items: items, Watermarks: []app.TaskActivityWatermark{}}, nil
 }
 
 func (s *taskActivityRouteStub) GetTaskActivityContentPage(_ context.Context, _ identity.Principal, taskID, recordID, cursor string) (app.TaskActivityContentPage, error) {
@@ -109,5 +114,18 @@ func TestTaskActivityRoutesAcceptClientCredentials(t *testing.T) {
 		if !clientCredentialRoute(http.MethodGet, path) {
 			t.Fatalf("client credentials cannot read %s", path)
 		}
+	}
+}
+
+func TestTaskActivityRoutePreservesEvidenceAvailability(t *testing.T) {
+	service := &taskActivityRouteStub{record: app.TaskActivityRecord{ID: "act1_tool", Type: "tool_operation",
+		Title: "Run a Workspace command", Status: "succeeded", ContentState: "available",
+		EvidenceState: "available", OutputCaptureState: "not_recorded"}}
+	response := httptest.NewRecorder()
+	taskActivityTestRouter(service).ServeHTTP(response, httptest.NewRequest(http.MethodGet,
+		"/api/tasks/q1234567/activity?agent_id=session-123", nil))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"evidence_state":"available"`) ||
+		!strings.Contains(response.Body.String(), `"output_capture_state":"not_recorded"`) {
+		t.Fatalf("activity route dropped evidence availability: status=%d body=%s", response.Code, response.Body.String())
 	}
 }

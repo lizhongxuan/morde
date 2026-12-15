@@ -44,7 +44,7 @@ function mockFetch(calls, notificationHandlers = {}) {
     const url = new URL(String(input));
     calls.push({ url: url.href, method: options.method ?? 'GET', body: options.body });
     if (url.pathname === '/api/capabilities') return json(capabilities);
-    if (url.pathname === '/api/auth/client-web-session') return json({ web_session_credential: 'local-web-session', web_session_expires_at: future });
+    if (url.pathname === '/api/auth/client-web-session') return notificationHandlers.webSession?.() ?? json({ web_session_credential: 'local-web-session', web_session_expires_at: future });
     if (url.pathname === '/api/auth/client-logout') return new Response(null, { status: 204 });
     if (url.pathname === '/api/me') return json({ id: 'u1234567' });
     if (url.pathname === '/api/notifications/incremental') return notificationHandlers.incremental?.(url) ?? json({ items: [], cursor: 'baseline-cursor', has_more: false });
@@ -57,7 +57,7 @@ function mockFetch(calls, notificationHandlers = {}) {
   };
 }
 
-function harness({ checkpoint, portalLoadError, voiceWaveformEnabled = false, packaged = false, notificationSupported = true } = {}) {
+function harness({ checkpoint, assistantCache, portalLoadError, voiceWaveformEnabled = false, packaged = false, notificationSupported = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'morde-p11-portal-'));
   const intervals = new Set();
   const intervalCallbacks = [];
@@ -71,6 +71,10 @@ function harness({ checkpoint, portalLoadError, voiceWaveformEnabled = false, pa
   const userData = join(root, 'Morde Client');
   mkdirSync(userData, { recursive: true });
   writeFileSync(join(userData, 'credentials.bin'), JSON.stringify({ version: 2, credentials: auth }));
+  if (assistantCache) {
+    const profile = createHash('sha256').update(`${auth.origin}\0${auth.serviceInstanceID}\0${auth.accountName}\0${auth.installationId}`).digest('hex');
+    writeFileSync(join(userData, `assistant-cache-${profile}.bin`), assistantCache);
+  }
   if (checkpoint) {
     const profile = createHash('sha256').update(`${auth.origin}\0${auth.serviceInstanceID}\0${auth.accountName}\0${auth.installationId}`).digest('hex');
     writeFileSync(join(userData, `sync-checkpoint-${profile}.json`), JSON.stringify(checkpoint));
@@ -241,6 +245,79 @@ function harness({ checkpoint, portalLoadError, voiceWaveformEnabled = false, pa
     fireIntervals() { for (const callback of intervalCallbacks) callback(); },
   };
 }
+
+test('local data cache works on user pages while excluding foreign and embedded frames', async () => {
+  const originalFetch = globalThis.fetch;
+  mockFetch([]);
+  const h = harness();
+  try {
+    await h.ready();
+    const portal = h.views[0].webContents;
+    const contents = JSON.stringify({ version: 1, savedAt: Date.now(), state: { mutations: [], queries: [] } });
+    for (const path of ['/assistant', '/personal?section=memory', '/projects', '/goals?view=goals']) {
+      portal.url = appURL(h, path);
+      assert.deepEqual(await h.invoke('morde:portal-assistant-cache-write', portal, [contents]), { saved: true });
+      assert.equal(await h.invoke('morde:portal-assistant-cache-read', portal), contents);
+    }
+    await assert.rejects(h.invoke('morde:portal-assistant-cache-read', portal, [], {}));
+    portal.url = 'https://untrusted.example/personal';
+    await assert.rejects(h.invoke('morde:portal-assistant-cache-read', portal));
+    portal.url = appURL(h, '/__ch/wb/');
+    await assert.rejects(h.invoke('morde:portal-assistant-cache-read', portal));
+  } finally {
+    globalThis.fetch = originalFetch;
+    h.cleanup();
+  }
+});
+
+test('an authorized PC can open existing local data when session renewal is temporarily offline', async () => {
+  const originalFetch = globalThis.fetch;
+  let online = false;
+  mockFetch([], { webSession: () => {
+    if (!online) throw new TypeError('network unavailable');
+    return json({ web_session_credential: 'local-web-session', web_session_expires_at: future });
+  } });
+  const cache = JSON.stringify({ version: 1, savedAt: Date.now(), state: { mutations: [], queries: [
+    { queryKey: ['auth', 'me'], state: { data: { id: 'u1234567' } } },
+  ] } });
+  const h = harness({ assistantCache: cache });
+  try {
+    await h.ready();
+    const portal = h.views[0].webContents;
+    assert.match(portal.url, /\/assistant$/);
+    assert.equal(await h.invoke('morde:portal-assistant-cache-read', portal), cache);
+    assert.deepEqual(await h.invoke('morde:portal-session-state', portal), { connected: false });
+    online = true;
+    assert.deepEqual(await h.invoke('morde:open-assistant', h.windows[0].webContents), { opened: true });
+    assert.deepEqual(await h.invoke('morde:portal-session-state', portal), { connected: true });
+    assert.ok(portal.messages.some(([channel, value]) => channel === 'morde:portal-session-state' && value.connected === true));
+    online = false;
+    assert.deepEqual(await h.invoke('morde:open-assistant', h.windows[0].webContents), { opened: true });
+    assert.deepEqual(await h.invoke('morde:portal-session-state', portal), { connected: false });
+    assert.ok(h.windows[0].contentView.attached.includes(h.views[0]));
+  } finally {
+    globalThis.fetch = originalFetch;
+    h.cleanup();
+  }
+});
+
+test('a rejected session does not open cached data', async () => {
+  const originalFetch = globalThis.fetch;
+  mockFetch([], { webSession: () => json({ error: { code: 'forbidden' } }, 403) });
+  const cache = JSON.stringify({ version: 1, savedAt: Date.now(), state: { mutations: [], queries: [
+    { queryKey: ['auth', 'me'], state: { data: { id: 'u1234567' } } },
+  ] } });
+  const h = harness({ assistantCache: cache });
+  try {
+    await flushMain();
+    const state = await h.invoke('morde:state', h.windows[0].webContents);
+    assert.equal(state.view, 'offline');
+    assert.equal(h.views.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    h.cleanup();
+  }
+});
 
 test('Portal text fields expose native editing commands in the context menu', async () => {
   const originalFetch = globalThis.fetch;

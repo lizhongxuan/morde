@@ -372,6 +372,60 @@ type projectTaskWorkspaceGuard interface {
 	WithProjectTaskWorkspaceAccess(context.Context, task.Task, bool, func(context.Context) error) error
 }
 
+// TaskWorkspaceCheckpointRefresher advances a running Task's
+// workspace_checkpoint_revision when an independent Task or ordinary Turn has
+// written a newer Workspace revision.
+type TaskWorkspaceCheckpointRefresher interface {
+	RefreshTaskWorkspaceCheckpoint(ctx context.Context, ownerID, taskID, leaseOwner string, leaseVersion int64) (int64, bool, error)
+}
+
+func cloudDSHWorkspaceReadRequestsLatestRevision(call ModelToolCall) bool {
+	switch call.Name {
+	case cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName,
+		cloudDSHWorkspaceReadRangeToolName, cloudDSHWorkspaceSearchToolName:
+	default:
+		return false
+	}
+	var selector struct {
+		ExpectedRevision *int64 `json:"expected_revision"`
+	}
+	if json.Unmarshal([]byte(call.Arguments), &selector) != nil || selector.ExpectedRevision == nil {
+		return false
+	}
+	return *selector.ExpectedRevision == cloudDSHWorkspaceLatestRevision
+}
+
+func (b *CloudDSHToolBroker) refreshWorkspaceCheckpointIfAdvanced(ctx context.Context, current *task.Task) bool {
+	if b == nil || current == nil || current.WorkspaceCheckpointRevision == nil ||
+		b.workspaceTools == nil || b.workspaceTools.workspaces == nil || b.workspaceTools.workspaces.store == nil {
+		return false
+	}
+	liveDirectory, err := b.workspaceTools.workspaces.UsesLiveDirectorySource(ctx, taskWorkspaceOwner(*current), current.WorkspaceID)
+	if err != nil || liveDirectory {
+		return false
+	}
+	workspaceValue, err := b.workspaceTools.workspaces.store.GetWorkspace(ctx, current.WorkspaceID)
+	if err != nil || workspaceValue.Revision <= *current.WorkspaceCheckpointRevision {
+		return false
+	}
+	var refresher TaskWorkspaceCheckpointRefresher
+	if candidate, ok := b.store.(TaskWorkspaceCheckpointRefresher); ok {
+		refresher = candidate
+	} else if candidate, ok := b.workspaceTools.workspaces.store.(TaskWorkspaceCheckpointRefresher); ok {
+		refresher = candidate
+	}
+	if refresher == nil {
+		return false
+	}
+	refreshedRevision, refreshed, refreshErr := refresher.RefreshTaskWorkspaceCheckpoint(ctx, current.OwnerID, current.ID, current.Lease.Owner, current.Lease.Version)
+	if refreshErr != nil || !refreshed {
+		return false
+	}
+	revisionCopy := refreshedRevision
+	current.WorkspaceCheckpointRevision = &revisionCopy
+	return true
+}
+
 func taskWorkspaceOwner(value task.Task) string {
 	if value.WorkspaceOwnerID != "" {
 		return value.WorkspaceOwnerID
@@ -1777,6 +1831,9 @@ func (b *CloudDSHToolBroker) executeWorkspaceTool(ctx context.Context, claimed t
 		}
 	}
 	current.Usage = usage
+	if !recovering && cloudDSHWorkspaceReadRequestsLatestRevision(call) {
+		b.refreshWorkspaceCheckpointIfAdvanced(ctx, &current)
+	}
 	var approvedWrite *task.PendingRequest
 	if call.Name == cloudDSHWorkspaceWriteToolName {
 		approval, handled, err := b.authorizeWorkspaceWrite(ctx, details, current, step, usage, call, checkpointOutput)
@@ -1788,6 +1845,9 @@ func (b *CloudDSHToolBroker) executeWorkspaceTool(ctx context.Context, claimed t
 	result, err := b.workspaceTools.execute(ctx, current, call, approvedWrite, recovering, checkpointOutput)
 	if err != nil {
 		return AgentToolResult{}, err
+	}
+	if !recovering && call.Name == cloudDSHWorkspaceWriteToolName && result.Status == AgentToolFailed {
+		b.refreshWorkspaceCheckpointIfAdvanced(ctx, &current)
 	}
 	if result.Status == AgentToolUnknown {
 		return b.pauseUnknown(ctx, current, step, usage, operationKey, "The Workspace publish receipt could not be confirmed safely.")
@@ -1893,6 +1953,9 @@ func (b *CloudDSHToolBroker) authorizeWorkspaceWrite(ctx context.Context, detail
 		}
 		candidate, candidateErr := b.workspaceTools.buildWorkspacePatchCandidate(ctx, current, arguments.ExpectedRevision, operations)
 		if candidateErr != nil {
+			if domain.CodeOf(candidateErr) == domain.CodeWorkspaceConflict {
+				b.refreshWorkspaceCheckpointIfAdvanced(ctx, &current)
+			}
 			return cloudDSHWorkspaceFailure(candidateErr), true, nil
 		}
 		approval, err = cloudDSHWorkspacePatchApproval(arguments, operations, candidate, current.WorkspaceID)

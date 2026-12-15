@@ -56,6 +56,23 @@ export type MainConversation = {
   version: number;
 };
 export type ConversationDeliveryStatus = components['schemas']['ConversationMessage']['delivery_status'];
+export type ConversationTurnGate = {
+  gate_id: string;
+  version: number;
+  kind: 'clarification' | 'approval';
+  status: 'pending';
+  question?: string;
+  expires_at?: string;
+  responded_at?: string;
+};
+export type ConversationTurnGatePage = { items: ConversationTurnGate[] };
+export type ConversationTurnGateResponse = {
+  gate_id: string;
+  version: number;
+  kind: 'clarification';
+  status: 'answered';
+  replayed: boolean;
+};
 export type TaskWorkbenchObservationTicket = components['schemas']['TaskWorkbenchObservationTicket'];
 export type TaskCandidateObservationResult = components['schemas']['TaskCandidateObservation']['observed_result'];
 export type TaskCandidateObservationEvidenceRef = components['schemas']['TaskCandidateObservationEvidenceRef'];
@@ -428,14 +445,81 @@ export const portalApi = {
     if (clientMessageID && (!serviceInstanceID || !actorID)) throw new Error('服务或账号身份尚未确认。');
     return unwrapApiResponse(await api.GET('/api/conversations/{id}/messages', {
       params: { path: { id }, query: { limit: 100, ...(cursor ? { cursor } : {}), ...(clientMessageID ? { client_message_id: clientMessageID } : {}) },
-        header: { 'X-Morde-Conversation-Message-Kinds': 'task_start_plan',
+        header: { 'X-Morde-Conversation-Message-Kinds': 'task_start_plan,task_progress',
           ...(serviceInstanceID ? { 'X-Morde-Service-Instance-ID': serviceInstanceID } : {}),
           ...(actorID ? { 'X-Morde-Actor-ID': actorID } : {}) } },
     }));
   },
+  conversationTurnGates: async (conversationID: string, messageID: string, projectID?: string): Promise<ConversationTurnGatePage> => {
+    const path = projectID
+      ? `/api/projects/${encodeURIComponent(projectID)}/conversations/${encodeURIComponent(conversationID)}/messages/${encodeURIComponent(messageID)}/turn-gates`
+      : `/api/conversations/${encodeURIComponent(conversationID)}/messages/${encodeURIComponent(messageID)}/turn-gates`;
+    const response = await requestFetch(path, { cache: 'no-store', headers: { Accept: 'application/json' } });
+    if (!response.ok) await throwResponseError(response);
+    const value: unknown = await response.json();
+    if (!isRecord(value) || !Array.isArray(value.items) || value.items.length > 128) {
+      throw new Error('对话补充请求格式无效。');
+    }
+    const items = value.items.map((item): ConversationTurnGate => {
+      if (!isRecord(item) || typeof item.gate_id !== 'string' || !/^r[a-z0-9]{7}$/u.test(item.gate_id) ||
+        !Number.isSafeInteger(item.version) || (item.version as number) < 1 ||
+        (item.kind !== 'clarification' && item.kind !== 'approval') || item.status !== 'pending' ||
+        (item.expires_at !== undefined && (typeof item.expires_at !== 'string' || !Number.isFinite(Date.parse(item.expires_at)))) ||
+        (item.responded_at !== undefined && (typeof item.responded_at !== 'string' || !Number.isFinite(Date.parse(item.responded_at)))) ||
+        (item.kind === 'clarification' && (typeof item.question !== 'string' || item.question.trim() === '' ||
+          Array.from(item.question).length > 4_096 || item.question.includes('\0'))) ||
+        (item.kind === 'approval' && item.question !== undefined)) {
+        throw new Error('对话补充请求与服务端响应契约不一致。');
+      }
+      return {
+        gate_id: item.gate_id,
+        version: item.version as number,
+        kind: item.kind,
+        status: 'pending',
+        ...(item.kind === 'clarification' ? { question: item.question as string } : {}),
+        ...(typeof item.expires_at === 'string' ? { expires_at: item.expires_at } : {}),
+        ...(typeof item.responded_at === 'string' ? { responded_at: item.responded_at } : {}),
+      };
+    });
+    return { items };
+  },
+  respondToConversationTurnGate: async (conversationID: string, messageID: string, gateID: string,
+    version: number, answer: string, idempotencyKey: string, projectID?: string): Promise<ConversationTurnGateResponse> => {
+    if (!Number.isSafeInteger(version) || version < 1 || !idempotencyKey) throw new Error('补充信息请求编号无效。');
+    const path = projectID
+      ? `/api/projects/${encodeURIComponent(projectID)}/conversations/${encodeURIComponent(conversationID)}/messages/${encodeURIComponent(messageID)}/turn-gates/${encodeURIComponent(gateID)}/responses`
+      : `/api/conversations/${encodeURIComponent(conversationID)}/messages/${encodeURIComponent(messageID)}/turn-gates/${encodeURIComponent(gateID)}/responses`;
+    const response = await requestFetch(path, {
+      method: 'POST', headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify({ version, answer }),
+    });
+    if (!response.ok) await throwResponseError(response);
+    const value: unknown = await response.json();
+    if (!isRecord(value) || value.gate_id !== gateID || value.version !== version || value.kind !== 'clarification' ||
+      value.status !== 'answered' || typeof value.replayed !== 'boolean') {
+      throw new Error('补充信息提交结果与请求不一致。');
+    }
+    return value as ConversationTurnGateResponse;
+  },
   observeTaskReplyInPC: async (taskID: string, messageID: string, taskRevision: number) => {
     const response = await requestFetch(`/api/tasks/${encodeURIComponent(taskID)}/pc-delivery-observations`, {
       method: 'POST', body: JSON.stringify({ message_id: messageID, task_revision: taskRevision }),
+    });
+    if (!response.ok) await throwResponseError(response);
+  },
+  recordConversationResultReadReceipt: async (receipt: {
+    conversation_id: string; task_id: string; task_revision: number; message_id: string;
+  }) => {
+    const response = await requestFetch('/api/conversation-result-read-receipts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(receipt),
+    });
+    if (!response.ok) await throwResponseError(response);
+  },
+  confirmConversationResult: async (confirmation: {
+    conversation_id: string; task_id: string; task_revision: number; message_id: string;
+  }) => {
+    const response = await requestFetch('/api/conversation-result-confirmations', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(confirmation),
     });
     if (!response.ok) await throwResponseError(response);
   },
@@ -447,7 +531,7 @@ export const portalApi = {
     }));
   },
   conversationPreview: async (id: string) => unwrapApiResponse(await api.GET('/api/conversations/{id}/messages', {
-    params: { path: { id }, query: { limit: 5 }, header: { 'X-Morde-Conversation-Message-Kinds': 'task_start_plan' } },
+    params: { path: { id }, query: { limit: 5 }, header: { 'X-Morde-Conversation-Message-Kinds': 'task_start_plan,task_progress' } },
   })),
   conversationTasks: async (id: string, options: { view?: 'active' | 'recent' } = {}): Promise<components['schemas']['ConversationActiveTaskPage']> => {
     const items: components['schemas']['ConversationActiveTask'][] = [];
@@ -482,6 +566,10 @@ export const portalApi = {
     throw new Error('任务页数超过读取上限');
   },
   task: async (id: string) => unwrapApiResponse(await api.GET('/api/tasks/{id}', { params: { path: { id } } })),
+  createTaskExperienceSkillCandidate: async (id: string, claimID: string, idempotencyKey = newIdempotencyKey()) =>
+    unwrapApiResponse(await api.POST('/api/tasks/{id}/skill-candidates', {
+      params: { path: { id }, header: { 'Idempotency-Key': idempotencyKey } }, body: { claim_id: claimID },
+    })),
   taskCandidateObservations: async (id: string, taskRevision: number, planRevision: number): Promise<TaskCandidateObservationList> => {
     const query = new URLSearchParams({ task_revision: String(taskRevision), plan_revision: String(planRevision) });
     const response = await requestFetch(`/api/tasks/${encodeURIComponent(id)}/candidate-observations?${query}`, {
@@ -715,6 +803,18 @@ export const portalApi = {
     }));
   },
   personalDataQuota: async () => unwrapApiResponse(await api.GET('/api/personal-data/quota')),
+  personalSkillShares: async (skillID: string) => unwrapApiResponse(await api.GET('/api/skills/{id}/shares', {
+    params: { path: { id: skillID } }, cache: 'no-store',
+  })),
+  sharePersonalSkill: async (skillID: string, body: components['schemas']['PersonalSkillShareCreateRequest'], idempotencyKey: string) =>
+    unwrapApiResponse(await api.POST('/api/skills/{id}/shares', {
+      params: { path: { id: skillID }, header: { 'Idempotency-Key': idempotencyKey } }, body,
+    })),
+  revokePersonalSkillShare: async (skillID: string, shareID: string, expectedRevision: number) =>
+    unwrapApiResponse(await api.DELETE('/api/skills/{id}/shares/{share_id}', {
+      params: { path: { id: skillID, share_id: shareID } },
+      body: { expected_revision: expectedRevision },
+    })),
   createPersonalAttachmentUpload: async (
     body: components['schemas']['PersonalAttachmentUploadRequest'], idempotencyKey = newIdempotencyKey(), serviceInstanceID?: string, actorID?: string,
   ) => unwrapApiResponse(await api.POST('/api/personal-data/uploads', {
@@ -789,6 +889,25 @@ export const portalApi = {
   })),
   scheduleRuns: async (id: string, query: NonNullable<operations['listScheduleRuns']['parameters']['query']> = {}) => unwrapApiResponse(await api.GET('/api/schedules/{id}/runs', {
     params: { path: { id }, query: { limit: 100, ...query } },
+  })),
+  eventTriggers: async () => unwrapApiResponse(await api.GET('/api/event-triggers')),
+  createEventTrigger: async (body: components['schemas']['CreateEventTriggerRequest'], idempotencyKey = newIdempotencyKey()) =>
+    unwrapApiResponse(await api.POST('/api/event-triggers', { params: { header: { 'Idempotency-Key': idempotencyKey } }, body })),
+  updateEventTrigger: async (id: string, body: components['schemas']['UpdateEventTriggerRequest']) =>
+    unwrapApiResponse(await api.PATCH('/api/event-triggers/{id}', { params: { path: { id } }, body })),
+  eventTriggerAction: async (id: string, body: components['schemas']['EventTriggerActionRequest']) =>
+    unwrapApiResponse(await api.POST('/api/event-triggers/{id}/actions', { params: { path: { id } }, body })),
+  eventTriggerDeliveries: async (id: string, limit = 50) => unwrapApiResponse(await api.GET('/api/event-triggers/{id}/deliveries', {
+    params: { path: { id }, query: { limit } },
+  })),
+  monitors: async (query: NonNullable<operations['listMonitors']['parameters']['query']> = {}) =>
+    unwrapApiResponse(await api.GET('/api/monitors', { params: { query: { limit: 100, ...query } } })),
+  createMonitor: async (body: components['schemas']['CreateMonitorRequest'], idempotencyKey = newIdempotencyKey()) =>
+    unwrapApiResponse(await api.POST('/api/monitors', { params: { header: { 'Idempotency-Key': idempotencyKey } }, body })),
+  monitorAction: async (id: string, body: components['schemas']['MonitorControlRequest'], idempotencyKey = newIdempotencyKey()) =>
+    unwrapApiResponse(await api.POST('/api/monitors/{id}/actions', { params: { path: { id }, header: { 'Idempotency-Key': idempotencyKey } }, body })),
+  monitorObservations: async (id: string, limit = 50) => unwrapApiResponse(await api.GET('/api/monitors/{id}/observations', {
+    params: { path: { id }, query: { limit } },
   })),
   modelConnections: async () => unwrapApiResponse(await api.GET('/api/model-connections')),
   createModelConnection: async (body: components['schemas']['CreateModelConnectionRequest']) => unwrapApiResponse(await api.POST('/api/model-connections', { body })),

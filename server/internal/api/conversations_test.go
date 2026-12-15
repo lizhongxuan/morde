@@ -461,12 +461,15 @@ func TestConversationCreateRejectsUnknownFields(t *testing.T) {
 func TestLegacyMessageClientsDoNotReceiveTaskStartPlans(t *testing.T) {
 	items := []conversation.Message{
 		{ID: "m1234567", Role: conversation.RoleAssistant, MessageKind: conversation.MessageKindTaskStartPlan},
-		{ID: "m2345678", Role: conversation.RoleAssistant},
+		{ID: "m2345678", Role: conversation.RoleAssistant, MessageKind: conversation.MessageKindTaskProgress},
+		{ID: "m3456789", Role: conversation.RoleAssistant},
 	}
-	if got := visibleConversationMessagesForClient(items, false); len(got) != 1 || got[0].ID != "m2345678" {
+	if got := visibleConversationMessagesForClient(items); len(got) != 1 || got[0].ID != "m3456789" {
 		t.Fatalf("legacy message projection = %+v", got)
 	}
-	if got := visibleConversationMessagesForClient(items, true); len(got) != 2 || got[0].MessageKind != conversation.MessageKindTaskStartPlan {
+	if got := visibleConversationMessagesForClient(items, conversation.MessageKindTaskStartPlan,
+		conversation.MessageKindTaskProgress); len(got) != 3 || got[0].MessageKind != conversation.MessageKindTaskStartPlan ||
+		got[1].MessageKind != conversation.MessageKindTaskProgress {
 		t.Fatalf("opted-in message projection = %+v", got)
 	}
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -477,5 +480,9 @@ func TestLegacyMessageClientsDoNotReceiveTaskStartPlans(t *testing.T) {
 	c.Request.Header.Set(conversationMessageKindsHeader, "task_start_plan")
 	if !supportsTaskStartPlanMessages(c) {
 		t.Fatal("client feature negotiation was not recognized")
+	}
+	c.Request.Header.Set(conversationMessageKindsHeader, "task_start_plan, task_progress")
+	if !supportsConversationMessageKind(c, conversation.MessageKindTaskProgress) {
+		t.Fatal("comma-separated task_progress negotiation was not recognized")
 	}
 }

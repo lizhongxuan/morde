@@ -225,6 +225,16 @@ func PendingTaskValidationReplayEvidence(plan *task.Plan) *TaskValidationReplayE
 	if plan == nil || plan.FixPlan == nil {
 		return nil
 	}
+	return PendingTaskPlanStepReplayEvidence(plan)
+}
+
+// PendingTaskPlanStepReplayEvidence prepares the same typed check facts for a
+// step-level DAG decision, including non-fix Tasks. It does not change the
+// final-review policy or establish that any check has passed.
+func PendingTaskPlanStepReplayEvidence(plan *task.Plan) *TaskValidationReplayEvidence {
+	if plan == nil {
+		return nil
+	}
 	evidence := &TaskValidationReplayEvidence{State: TaskValidationReplayPending, PlanRevision: plan.Revision, Checks: make([]TaskValidationReplayCheckEvidence, 0)}
 	for _, step := range plan.Steps {
 		if step.VerificationCheck == nil {

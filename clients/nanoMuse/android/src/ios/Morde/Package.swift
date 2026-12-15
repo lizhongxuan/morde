@@ -17,6 +17,7 @@ let package = Package(
                 "MordePortalNavigation.swift",
                 "MordeStandaloneApp.swift",
                 "MordeWorkspaceTransfer.swift",
+                "MordeTaskResultReceipts.swift",
                 "Tests",
             ],
             sources: ["MordeCredentialExpiry.swift", "MordeHostStatusProjection.swift", "MordeCodexSessionPolicy.swift", "MordeTraceContext.swift"]

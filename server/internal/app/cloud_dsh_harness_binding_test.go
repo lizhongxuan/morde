@@ -74,6 +74,51 @@ func TestResolveHarnessBindingIncludesOnlyCurrentPlanAndConfirmation(t *testing.
 	}
 }
 
+func TestResolveHarnessBindingEncodesEmptyManifestAsArray(t *testing.T) {
+	store, broker, current := newBriefPlanBroker(t)
+	current.ConversationID, current.Objective = "c1234567", "Continue a task without explicit checks"
+	store.details.Task.ConversationID, store.details.Task.Objective = current.ConversationID, current.Objective
+	plan := task.Plan{TaskRevision: 0, Revision: 1, Goal: "Continue the task", Scope: "Authorized scope",
+		VerificationMethod: "Review the result", CostEstimateState: "unknown",
+		Steps: []task.PlanStep{{ID: "work", Title: "Complete the work", Status: task.PlanStepPending}}}
+	plan.RequirementManifest = &task.PlanVerificationRequirementManifest{Version: 1, Obligations: []task.PlanVerificationObligation{}}
+	digest, err := plan.RequirementManifestDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.RequirementManifest.Digest = digest
+	if err := plan.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	store.details.Plan = &plan
+	binding, err := broker.ResolveHarnessBinding(t.Context(), current, []AgentToolDefinition{cloudDSHTaskPlanDefinition()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]json.RawMessage
+	if json.Unmarshal(encoded, &result) != nil || string(result["evidence_requirements"]) != "[]" {
+		t.Fatalf("empty current evidence requirements must be an array: %s", result["evidence_requirements"])
+	}
+	current.CurrentRevision, current.DesiredRevision = harnessBindingInt64(1), harnessBindingInt64(1)
+	store.details.Task = current
+	store.details.Plan, store.details.PreviousRevisionPlan = nil, &plan
+	binding, err = broker.ResolveHarnessBinding(t.Context(), current, []AgentToolDefinition{cloudDSHTaskPlanDefinition()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err = json.Marshal(binding.PriorRequirementSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if json.Unmarshal(encoded, &result) != nil || string(result["requirements"]) != "[]" {
+		t.Fatalf("empty prior requirements must be an array: %s", result["requirements"])
+	}
+}
+
 func TestResolveHarnessBindingProjectsPriorRequirementsAsHistoricalContext(t *testing.T) {
 	store, broker, current := newBriefPlanBroker(t)
 	current.CurrentRevision = harnessBindingInt64(2)

@@ -211,12 +211,65 @@ func concurrencyTaskGatewayFixture(t *testing.T, store *concurrencyLimitedModelG
 func TestTaskModelGatewayWaitsForTypedConcurrencyReservation(t *testing.T) {
 	store := &concurrencyLimitedModelGatewayStore{modelGatewayStoreTest: &modelGatewayStoreTest{}, remaining: 2}
 	service, client, call := concurrencyTaskGatewayFixture(t, store)
+	if err := service.SetInteractiveModelCallReserve(4); err != nil {
+		t.Fatal(err)
+	}
 	response, err := service.Complete(context.Background(), call)
 	attempts := store.reservationAttempts()
 	if err != nil || response.Text != "done" || len(attempts) != 3 || attempts[0] != call.CallID || attempts[1] != call.CallID ||
-		attempts[2] != call.CallID || store.dispatchN != 1 || client.calls != 1 || store.reserveN != 1 {
+		attempts[2] != call.CallID || store.reservation.InteractiveModelCallReserve != 4 || store.dispatchN != 1 || client.calls != 1 || store.reserveN != 1 {
 		t.Fatalf("task call did not wait for a reservation slot with stable identity: response=%+v attempts=%v dispatch=%d provider=%d reserved=%d err=%v",
 			response, attempts, store.dispatchN, client.calls, store.reserveN, err)
+	}
+}
+
+func TestEffectiveModelCallConcurrencyLimitReservesOnlyForBackgroundCalls(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		source   ModelCallSource
+		capacity int32
+		reserve  int32
+		want     int32
+	}{
+		{name: "task keeps one slot", source: ModelCallTask, capacity: 4, reserve: 1, want: 3},
+		{name: "compaction can use the shared reserved slots", source: ModelCallCompaction, capacity: 4, reserve: 1, want: 4},
+		{name: "review keeps one slot", source: ModelCallReview, capacity: 4, reserve: 1, want: 3},
+		{name: "terminal delivery can use the shared reserved slots", source: ModelCallTerminalDelivery, capacity: 4, reserve: 1, want: 4},
+		{name: "route can use the shared reserved slots", source: ModelCallRoute, capacity: 4, reserve: 1, want: 4},
+		{name: "client preserves route reserve", source: ModelCallClient, capacity: 4, reserve: 1, want: 3},
+		{name: "chat preserves route reserve", source: ModelCallChat, capacity: 4, reserve: 1, want: 3},
+		{name: "probe preserves route reserve", source: ModelCallProbe, capacity: 4, reserve: 1, want: 3},
+		{name: "zero reserve keeps all task capacity", source: ModelCallTask, capacity: 4, reserve: 0, want: 4},
+		{name: "capacity one has no fictitious reserve", source: ModelCallTask, capacity: 1, reserve: 1, want: 1},
+		{name: "capacity one route stays within account cap", source: ModelCallRoute, capacity: 1, reserve: 1, want: 1},
+		{name: "capacity one terminal delivery has no fictitious reserve", source: ModelCallTerminalDelivery, capacity: 1, reserve: 1, want: 1},
+		{name: "reserve cannot exceed task slots", source: ModelCallTask, capacity: 4, reserve: 99, want: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := EffectiveModelCallConcurrencyLimit(test.source, test.capacity, test.reserve); got != test.want {
+				t.Fatalf("effective concurrency limit = %d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
+func TestModelCallSourceReserveEligibilityMatchesBackgroundFIFO(t *testing.T) {
+	for _, test := range []struct {
+		source ModelCallSource
+		want   bool
+	}{
+		{source: ModelCallTask, want: true},
+		{source: ModelCallReview, want: true},
+		{source: ModelCallClient, want: true},
+		{source: ModelCallChat, want: true},
+		{source: ModelCallProbe, want: true},
+		{source: ModelCallRoute, want: false},
+		{source: ModelCallCompaction, want: false},
+		{source: ModelCallTerminalDelivery, want: false},
+	} {
+		if got := ModelCallSourceIsReserveLimited(test.source); got != test.want {
+			t.Errorf("ModelCallSourceIsReserveLimited(%q) = %t, want %t", test.source, got, test.want)
+		}
 	}
 }
 
@@ -453,8 +506,33 @@ func TestModelGatewayReservesSettlesAndReturnsToolCalls(t *testing.T) {
 		hex.EncodeToString(store.reservation.RequestDigest) != hex.EncodeToString(digest[:]) || !resolver.tools || resolver.image ||
 		store.settlement.Unknown || store.settlement.Usage.InputTokens != 3 || store.settlement.Usage.OutputTokens != 4 ||
 		client.request.Endpoint.APIKey != "platform-key" || client.calls != 1 ||
-		usageObservation != (ModelUsageObservation{Source: ModelCallClient, Known: true, InputTokens: 3, OutputTokens: 4}) {
+		usageObservation.Source != ModelCallClient || usageObservation.AgentRole != ModelUsageAgentRoleNotApplicable ||
+		usageObservation.Duration <= 0 || !usageObservation.Known || usageObservation.InputTokens != 3 || usageObservation.OutputTokens != 4 {
 		t.Fatalf("reservation/settlement/usage observation mismatch: %#v %#v observation=%#v", store.reservation, store.settlement, usageObservation)
+	}
+}
+
+func TestModelUsageAgentRoleUsesOnlyTaskFenceSessionRelationship(t *testing.T) {
+	root := ModelTaskFence{AgentSessionID: "root-session", AgentRootSessionID: "root-session"}
+	child := ModelTaskFence{AgentSessionID: "child-session", AgentRootSessionID: "root-session"}
+	unknown := ModelTaskFence{AgentSessionID: "child-session"}
+	tests := []struct {
+		name        string
+		source      ModelCallSource
+		reservation ModelCallReservation
+		want        ModelUsageAgentRole
+	}{
+		{name: "main agent", source: ModelCallTask, reservation: ModelCallReservation{Task: &root}, want: ModelUsageAgentRoleMain},
+		{name: "subagent", source: ModelCallTask, reservation: ModelCallReservation{Task: &child}, want: ModelUsageAgentRoleSubagent},
+		{name: "missing fence", source: ModelCallTask, reservation: ModelCallReservation{Task: &unknown}, want: ModelUsageAgentRoleUnknown},
+		{name: "non task", source: ModelCallRoute, reservation: ModelCallReservation{Task: &child}, want: ModelUsageAgentRoleNotApplicable},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := modelUsageAgentRole(test.source, test.reservation); got != test.want {
+				t.Fatalf("modelUsageAgentRole() = %q, want %q", got, test.want)
+			}
+		})
 	}
 }
 

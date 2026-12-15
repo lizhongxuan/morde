@@ -1,7 +1,7 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router';
-import { ApiError } from '../api/client';
+import { ApiError, requestFetch } from '../api/client';
 import { isTransientNetworkError } from '../api/errors';
 import type { components } from '../api/schema';
 import { errorDetails, newIdempotencyKey, portalApi } from '../app/api';
@@ -13,7 +13,7 @@ import type { MessageVariantOutboxEntry } from '../app/use-message-variant-outbo
 import { buildMessageVariantTimeline, createMessageVariant, maxMessageVariantScalars, messageVariantActionLabel, messageVariantContentTooLong } from '../app/message-variants';
 import type { MessageVariantAction, VersionableMessage } from '../app/message-variants';
 import { needsMessageUpload, uploadMessage } from '../app/message-upload';
-import { deliveryStatusText, routingFailureText, routingStatusText } from '../app/message-status';
+import { deliveryStatusText, routingFailureText, routingStatusText, taskConversationPrivacyBlocked, taskConversationPrivacyBlockedText } from '../app/message-status';
 import { clearProcessingRetryKey, processingRetryKey, retryEligibilityNeedsRefresh } from '../app/message-processing-retry';
 import type { MessageOutboxEntry } from '../app/use-message-outbox';
 import type { PendingConversationMessage } from '../app/message-outbox';
@@ -38,6 +38,16 @@ type LedgerEntry = components['schemas']['ProjectBudgetLedgerEntry'];
 type ResourceKind = components['schemas']['ProjectResourceKind'];
 type ProjectMessageReceipt = { projectID: string; conversationID: string };
 type ProjectVersionableMessage = ProjectConversationMessage & Pick<VersionableMessage, 'variant_group_id' | 'variant_version' | 'variant_action'>;
+type ProjectConversationForkTarget = {
+  projectID: string;
+  conversationID: string;
+  messageID: string;
+  variantGroupID: string;
+  variantVersion: number;
+  actorID: string;
+  serviceInstanceID: string;
+};
+type ProjectConversationForkReceipt = { conversation: ProjectConversation; contextTruncated: boolean };
 type ProjectDialog = 'project' | 'invitations' | 'conversation' | 'work' | 'resource' | 'invite' | 'transfer' | 'budget';
 type ProjectDraft = { content: string; modelID: string; hostID: string; workspaceID: string };
 
@@ -54,6 +64,79 @@ const projectTaskStatusLabels: Record<components['schemas']['TaskStatus'], strin
   queued: '排队中', running: '执行中', waiting_user: '等待确认', pausing: '正在暂停', paused: '已暂停',
   cancelling: '正在停止', completed: '执行已结束', failed: '执行失败', cancelled: '已取消',
 };
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function projectConversationForkStorageKey(target: ProjectConversationForkTarget): string {
+  return `morde.projects.conversation-fork.v1:${encodeURIComponent(JSON.stringify([
+    target.actorID, target.serviceInstanceID, target.projectID, target.conversationID,
+    target.messageID, target.variantGroupID, target.variantVersion,
+  ]))}`;
+}
+
+function projectConversationForkActionScope(target: ProjectConversationForkTarget): string {
+  return `project-conversation-fork:${target.actorID}:${target.serviceInstanceID}:${target.projectID}:${target.conversationID}:${target.messageID}:${target.variantGroupID}:${target.variantVersion}`;
+}
+
+function readProjectConversationForkIdempotencyKey(storageKey: string): string | null {
+  try {
+    const value = window.localStorage.getItem(storageKey);
+    return value && /^[A-Za-z0-9._~-]{8,128}$/u.test(value) ? value : null;
+  } catch { return null; }
+}
+
+function writeProjectConversationForkIdempotencyKey(storageKey: string, value: string): void {
+  try { window.localStorage.setItem(storageKey, value); } catch { /* retry remains available during this page session */ }
+}
+
+function removeProjectConversationForkIdempotencyKey(storageKey: string): void {
+  try { window.localStorage.removeItem(storageKey); } catch { /* no persistent retry record was available */ }
+}
+
+async function throwProjectConversationForkError(response: Response): Promise<never> {
+  let payload: unknown;
+  try { payload = await response.json(); } catch { payload = undefined; }
+  const outer = isPlainRecord(payload) && isPlainRecord(payload.error) ? payload.error : {};
+  const retryAfter = Number(response.headers.get('Retry-After'));
+  throw new ApiError({
+    message: typeof outer.message === 'string' ? outer.message : '创建项目对话分支失败，请核对当前消息后重试。',
+    code: typeof outer.code === 'string' ? outer.code : 'internal',
+    status: response.status,
+    retryAfter: Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
+    details: isPlainRecord(outer.details) ? outer.details : {},
+  });
+}
+
+async function requestProjectConversationFork(target: ProjectConversationForkTarget, idempotencyKey: string): Promise<ProjectConversationForkReceipt> {
+  const response = await requestFetch(`/api/projects/${encodeURIComponent(target.projectID)}/conversations/${encodeURIComponent(target.conversationID)}/forks`, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': idempotencyKey,
+      'X-Morde-Service-Instance-ID': target.serviceInstanceID,
+      'X-Morde-Actor-ID': target.actorID,
+    },
+    body: JSON.stringify({
+      anchor_message_id: target.messageID,
+      anchor_variant_group_id: target.variantGroupID,
+      anchor_variant_version: target.variantVersion,
+    } satisfies components['schemas']['CreateConversationForkRequest']),
+  });
+  if (!response.ok) return throwProjectConversationForkError(response);
+  let value: unknown;
+  try { value = await response.json(); } catch { throw new Error('项目分支响应格式无效。'); }
+  if (!isPlainRecord(value) || !isPlainRecord(value.conversation) || typeof value.conversation.id !== 'string' ||
+    !value.conversation.id || value.conversation.id === target.conversationID || value.conversation.project_id !== target.projectID ||
+    !isPlainRecord(value.source) || value.source.conversation_id !== target.conversationID || value.source.message_id !== target.messageID ||
+    value.source.variant_group_id !== target.variantGroupID || value.source.variant_version !== target.variantVersion ||
+    !Number.isSafeInteger(value.source.sequence) || typeof value.context_truncated !== 'boolean') {
+    throw new Error('项目分支响应与所选消息版本不一致。');
+  }
+  return { conversation: value.conversation as unknown as ProjectConversation, contextTruncated: value.context_truncated };
+}
 
 function definiteProjectMessageAcceptanceFailure(error: unknown) {
   if (!(error instanceof ApiError)) return false;
@@ -74,7 +157,8 @@ function showReadLoading(query: { isPending: boolean; isError: boolean; error: u
 
 function isUnlinkedProjectRetryFailure(message: ProjectConversationMessage): boolean {
   return message.role === 'user' && message.routing_status === 'failed' && !message.task_id
-    && !message.related_task_id && !message.duplicate_of_message_id;
+    && !message.related_task_id && !message.duplicate_of_message_id && message.routing_failure_reason !== 'partial_reply_interrupted'
+    && message.routing_failure_reason !== 'privacy_context_reset_required';
 }
 
 function retryEligibilityReasonText(reason: string): string {
@@ -247,8 +331,13 @@ function UserProjects() {
   const [notice, setNotice] = useState<ActionNotice | null>(null);
   const [retryAcceptedMessageIDs, setRetryAcceptedMessageIDs] = useState<Set<string>>(() => new Set());
   const [unknownProjectRetryConfirmation, setUnknownProjectRetryConfirmation] = useState<{ messageID: string; warning: string } | null>(null);
+  const [projectConversationForkConfirmation, setProjectConversationForkConfirmation] = useState<ProjectConversationForkTarget | null>(null);
+  const [projectConversationForkError, setProjectConversationForkError] = useState<string | null>(null);
+  const [projectConversationForkInFlightScope, setProjectConversationForkInFlightScope] = useState<string | null>(null);
+  const [projectConversationForkRetryScope, setProjectConversationForkRetryScope] = useState<string | null>(null);
   const requestKeys = useRef(new Map<string, RequestKeyRecord>());
   const projectRetryInFlight = useRef(new Set<string>());
+  const projectConversationForksInFlight = useRef(new Set<string>());
   const currentProjectRetryIdentity = useRef<{ actorID?: string; serviceInstanceID?: string }>({});
 
   const projectsQuery = useQuery({ queryKey: ['projects'], queryFn: projectApi.projects, retry: false });
@@ -334,7 +423,7 @@ function UserProjects() {
   const projectConversationTaskQueries = useQueries({ queries: projectConversationTaskIDs.map((id) => ({
     queryKey: ['project-conversation-task', id], queryFn: () => portalApi.task(id), enabled: Boolean(projectID && selectedProjectConversation), retry: false,
     refetchInterval: (query: { state: { data: Awaited<ReturnType<typeof portalApi.task>> | undefined } }) =>
-      query.state.data && !['completed', 'failed', 'cancelled'].includes(query.state.data.status) ? 1500 : false,
+      query.state.data ? ['completed', 'failed', 'cancelled'].includes(query.state.data.status) ? 5000 : 1500 : false,
   })) });
   const projectConversationTaskQueriesByID = new Map(projectConversationTaskIDs.map((id, index) => [id, projectConversationTaskQueries[index]]));
   useNetworkReadNotice([
@@ -361,6 +450,42 @@ function UserProjects() {
   }
   const projectConversationMessages = [...projectMessagesByID.values()].sort((left, right) =>
     left.sequence - right.sequence || left.created_at.localeCompare(right.created_at) || left.id.localeCompare(right.id));
+  const projectPrivacyScope = JSON.stringify([user?.id, projectTaskCapabilitiesQuery.data?.service_instance_id, projectID, selectedProjectConversation?.id]);
+  const [projectPrivacyEvidence, setProjectPrivacyEvidence] = useState({ scope: '', ids: [] as string[] });
+  const blockedProjectTaskIDs = new Set([
+    ...(projectPrivacyEvidence.scope === projectPrivacyScope ? projectPrivacyEvidence.ids : []),
+    ...[...tasks, ...projectConversationTaskQueries.flatMap((query) => query.data ? [query.data] : [])]
+      .filter((task) => task.conversation_id === selectedProjectConversation?.id && taskConversationPrivacyBlocked(task)).map((task) => task.id),
+  ]);
+  const blockedProjectTaskSignature = [...blockedProjectTaskIDs].sort().join(',');
+  if (projectPrivacyEvidence.scope !== projectPrivacyScope || projectPrivacyEvidence.ids.join(',') !== blockedProjectTaskSignature) {
+    setProjectPrivacyEvidence({ scope: projectPrivacyScope, ids: blockedProjectTaskSignature ? blockedProjectTaskSignature.split(',') : [] });
+  }
+  const projectPrivacyGuardKey = blockedProjectTaskSignature
+    ? JSON.stringify([user?.id, projectID, selectedProjectConversation?.id, blockedProjectTaskSignature]) : '';
+  const [projectPrivacyCheckedKey, setProjectPrivacyCheckedKey] = useState('');
+  const projectPrivacyRefreshPending = Boolean(projectPrivacyGuardKey && projectPrivacyCheckedKey !== projectPrivacyGuardKey);
+  const refetchProjectPrivacyMessages = projectConversationMessagesQuery.refetch;
+  useEffect(() => {
+    if (!projectPrivacyGuardKey || !selectedProjectConversation?.id) return;
+    let active = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const queryKey = ['project-conversation-messages', projectID, selectedProjectConversation.id] as const;
+    const refresh = () => {
+      void queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false })
+        .then(() => refetchProjectPrivacyMessages({ cancelRefetch: true }))
+        .then((result) => {
+          if (!active) return;
+          if (result.isSuccess) setProjectPrivacyCheckedKey(projectPrivacyGuardKey);
+          else retry = setTimeout(refresh, 5_000);
+        })
+        .catch(() => { if (active) retry = setTimeout(refresh, 5_000); });
+    };
+    refresh();
+    return () => { active = false; if (retry) clearTimeout(retry); };
+  }, [projectID, projectPrivacyGuardKey, queryClient, refetchProjectPrivacyMessages, selectedProjectConversation?.id]);
+  const projectRequiresPrivacyReset = blockedProjectTaskIDs.size > 0 || projectConversationMessages.some((message) =>
+    message.routing_failure_reason === 'partial_reply_interrupted' || message.routing_failure_reason === 'privacy_context_reset_required');
   const selectedVariantMap = new Map(Object.entries(selectedMessageVariantVersions).map(([groupID, version]) => [groupID, version]));
   const projectVariantTimeline = buildMessageVariantTimeline(projectConversationMessages as ProjectVersionableMessage[], selectedVariantMap);
   const visibleProjectConversationMessages = projectVariantTimeline.items;
@@ -373,12 +498,12 @@ function UserProjects() {
     ? projectConversationTaskQueries.flatMap((query): FinalConversationDelivery[] => {
       const task = query.isError ? null : query.data;
       const revision = task?.current_revision;
-      if (!task || task.initiator_id !== user?.id || task.conversation_id !== selectedProjectConversation.id ||
+      if (!task || blockedProjectTaskIDs.has(task.id) || task.initiator_id !== user?.id || task.conversation_id !== selectedProjectConversation.id ||
           typeof revision !== 'number' || (task.desired_revision != null && task.desired_revision !== revision) ||
           task.result_message_pending) return [];
       const message = visibleProjectConversationMessages.reduce<ProjectConversationMessage | undefined>((latest, row) => {
         if (row.role !== 'assistant' || row.conversation_id !== selectedProjectConversation.id ||
-            row.message_kind === 'task_start_plan' || row.delivery_status !== 'applied' ||
+            row.message_kind === 'task_start_plan' || row.message_kind === 'task_progress' || row.delivery_status !== 'applied' ||
             row.output_status === 'streaming' || row.output_status === 'interrupted' ||
             (row.task_id === task.id && row.output_task_revision != null && row.output_task_revision !== revision)) return latest;
         const publishedSource = task.result_message_published && row.sources?.some((source) =>
@@ -475,6 +600,9 @@ function UserProjects() {
     setWorkItemFilter('all');
     setWorkspaceFileView(null);
     setUnknownProjectRetryConfirmation(null);
+    setProjectConversationForkConfirmation(null);
+    setProjectConversationForkError(null);
+    setProjectConversationForkRetryScope(null);
     const heading = headingRef.current;
     heading?.focus({ preventScroll: true });
     const scrollPage = heading?.closest<HTMLElement>('.morde-page');
@@ -561,6 +689,101 @@ function UserProjects() {
     } finally {
       await invalidateProjectData();
       setPendingAction('');
+    }
+  };
+
+  const openProjectConversationForkConfirmation = (target: ProjectConversationForkTarget) => {
+    const scope = projectConversationForkActionScope(target);
+    const storageKey = projectConversationForkStorageKey(target);
+    setProjectConversationForkError(null);
+    setProjectConversationForkRetryScope(requestKeys.current.has(scope) || readProjectConversationForkIdempotencyKey(storageKey) ? scope : null);
+    setProjectConversationForkConfirmation(target);
+  };
+
+  const submitProjectConversationFork = async () => {
+    const target = projectConversationForkConfirmation;
+    if (!target) return;
+    if (projectRequiresPrivacyReset) {
+      setProjectConversationForkError('请新建空白会话并重新描述请求。');
+      return;
+    }
+    const scope = projectConversationForkActionScope(target);
+    if (projectConversationForksInFlight.current.has(scope)) return;
+    if (user?.id !== target.actorID || project?.id !== target.projectID ||
+      projectTaskCapabilitiesQuery.data?.service_instance_id !== target.serviceInstanceID ||
+      selectedProjectConversation?.id !== target.conversationID || !canOperateProjectConversation) {
+      setProjectConversationForkError('项目成员或服务身份已变化。请关闭此窗口，并从当前共享对话重新选择消息版本。');
+      return;
+    }
+    const anchor = visibleProjectConversationMessages.find((message) => message.id === target.messageID &&
+      message.conversation_id === target.conversationID && message.delivery_status === 'applied' &&
+      message.message_kind !== 'task_progress' && message.message_kind !== 'task_start_plan' &&
+      message.output_status !== 'streaming' && message.output_status !== 'interrupted');
+    const currentGroupID = projectVariantTimeline.groupByMessageID.get(target.messageID);
+    const group = currentGroupID ? projectVariantTimeline.groups.get(currentGroupID) : undefined;
+    const currentVersion = group ? selectedMessageVariantVersions[group.id] ?? group.latestVersion : 0;
+    const version = group?.versions.get(target.variantVersion);
+    if (!anchor || currentGroupID !== target.variantGroupID || currentVersion !== target.variantVersion ||
+      !version?.messages.some((message) => message.id === target.messageID) ||
+      !/^m[a-z0-9]{7}$/u.test(target.variantGroupID) || !Number.isSafeInteger(target.variantVersion) || target.variantVersion < 1) {
+      setProjectConversationForkError('所选消息版本已不在当前可见历史中。请关闭此窗口、刷新共享对话后重新选择。');
+      return;
+    }
+
+    const storageKey = projectConversationForkStorageKey(target);
+    const body = {
+      project_id: target.projectID,
+      conversation_id: target.conversationID,
+      anchor_message_id: target.messageID,
+      anchor_variant_group_id: target.variantGroupID,
+      anchor_variant_version: target.variantVersion,
+    };
+    const idempotencyKey = readProjectConversationForkIdempotencyKey(storageKey) ?? requestKeyFor(scope, body);
+    writeProjectConversationForkIdempotencyKey(storageKey, idempotencyKey);
+    projectConversationForksInFlight.current.add(scope);
+    setProjectConversationForkInFlightScope(scope);
+    setProjectConversationForkError(null);
+    setNotice(null);
+    try {
+      const receipt = await requestProjectConversationFork(target, idempotencyKey);
+      removeProjectConversationForkIdempotencyKey(storageKey);
+      requestKeys.current.delete(scope);
+      queryClient.setQueryData<ProjectConversation[]>(['project-conversations', target.projectID], (current) => [
+        receipt.conversation,
+        ...(current ?? []).filter((conversation) => conversation.id !== receipt.conversation.id),
+      ]);
+      selectProjectConversation(receipt.conversation.id);
+      setProjectConversationForkConfirmation(null);
+      setProjectConversationForkError(null);
+      setProjectConversationForkRetryScope(null);
+      setNotice({ kind: 'success', message: receipt.contextTruncated
+        ? '已创建项目分支。较早的部分历史超出服务端保留范围；附件、审批、等待和运行中任务未复制。'
+        : '已创建项目分支。原共享对话保持不变；附件、审批、等待和运行中任务未复制。' });
+      void queryClient.invalidateQueries({ queryKey: ['project-conversations', target.projectID] });
+      void queryClient.invalidateQueries({ queryKey: ['project-conversation-messages', target.projectID, target.conversationID] });
+      void queryClient.invalidateQueries({ queryKey: ['project-conversation-messages', target.projectID, receipt.conversation.id] });
+    } catch (error) {
+      const details = errorDetails(error);
+      const uncertain = !(error instanceof ApiError) || error.status >= 500 || [408, 425, 429].includes(error.status);
+      if (!uncertain) {
+        removeProjectConversationForkIdempotencyKey(storageKey);
+        requestKeys.current.delete(scope);
+        setProjectConversationForkRetryScope(null);
+      }
+      if (error instanceof ApiError && error.status === 409) {
+        setProjectConversationForkError('共享对话权限或所选消息版本已变化。已刷新来源对话；请关闭窗口并重新选择。');
+        void queryClient.invalidateQueries({ queryKey: ['project-conversation-messages', target.projectID, target.conversationID] });
+      } else if (uncertain) {
+        setProjectConversationForkRetryScope(scope);
+        setProjectConversationForkError('服务端尚未确认创建结果。再次点击“核对并重试”会复用同一请求编号。');
+        setNotice({ kind: 'unknown', message: '项目分支创建结果待确认；再次重试会复用同一请求编号。' });
+      } else {
+        setProjectConversationForkError(details.message);
+        setNotice({ kind: 'error', message: details.message });
+      }
+    } finally {
+      projectConversationForksInFlight.current.delete(scope);
+      setProjectConversationForkInFlightScope((current) => current === scope ? null : current);
     }
   };
 
@@ -721,6 +944,10 @@ function UserProjects() {
 
   const sendProjectVariantOperation = async (entry: MessageVariantOutboxEntry): Promise<boolean> => {
     const key = entry.operation.input.idempotencyKey;
+    if (projectRequiresPrivacyReset) {
+      setNotice({ kind: 'error', message: '请新建空白会话并重新描述请求。' });
+      return false;
+    }
     if (sendingVariantOperationKeys.current.has(key)) return false;
     sendingVariantOperationKeys.current.add(key);
     try {
@@ -774,6 +1001,10 @@ function UserProjects() {
   const startProjectVariantOperation = async (groupID: string, messageID: string, action: MessageVariantAction, contentValue?: string) => {
     const group = projectVariantTimeline.groups.get(groupID);
     const serviceInstanceID = projectTaskCapabilitiesQuery.data?.service_instance_id;
+    if (projectRequiresPrivacyReset) {
+      setNotice({ kind: 'error', message: '请新建空白会话并重新描述请求。' });
+      return false;
+    }
     if (!project || !selectedProjectConversation || !group || !user?.id || !serviceInstanceID || !currentMember || currentMember.role === 'viewer') {
       setNotice({ kind: 'error', message: '项目成员或服务身份尚未确认，无法执行此操作。' });
       return false;
@@ -1054,6 +1285,9 @@ function UserProjects() {
   const feedback = notice && <div className={`project-feedback project-feedback-${notice.kind}`} role={notice.kind === 'error' ? 'alert' : 'status'}>
     <p>{notice.message}</p><button type="button" className="icon-button" aria-label="关闭操作提示" onClick={() => setNotice(null)}>×</button>
   </div>;
+  const projectForkDialogScope = projectConversationForkConfirmation
+    ? projectConversationForkActionScope(projectConversationForkConfirmation) : null;
+  const projectForkDialogIsRetry = Boolean(projectForkDialogScope && projectConversationForkRetryScope === projectForkDialogScope);
 
   return <section className="projects-page">
     {!projectID ? <section className="project-index" aria-labelledby="project-select-title">
@@ -1271,9 +1505,25 @@ function UserProjects() {
                         const variantGroupID = projectVariantTimeline.groupByMessageID.get(message.id);
                         const variantGroup = variantGroupID ? projectVariantTimeline.groups.get(variantGroupID) : undefined;
                         const selectedVariantVersion = variantGroup ? selectedMessageVariantVersions[variantGroup.id] ?? variantGroup.latestVersion : 1;
+                        const selectedVariant = variantGroup?.versions.get(selectedVariantVersion);
+                        const projectForkTarget = !projectRequiresPrivacyReset && project && selectedProjectConversation && user?.id && projectTaskCapabilitiesQuery.data?.service_instance_id &&
+                          canOperateProjectConversation && message.conversation_id === selectedProjectConversation.id &&
+                          message.delivery_status === 'applied' && message.message_kind !== 'task_progress' && message.message_kind !== 'task_start_plan' &&
+                          message.output_status !== 'streaming' && message.output_status !== 'interrupted' && variantGroupID &&
+                          /^m[a-z0-9]{7}$/u.test(variantGroupID) && Number.isSafeInteger(selectedVariantVersion) && selectedVariantVersion > 0 &&
+                          selectedVariant?.messages.some((candidate) => candidate.id === message.id)
+                          ? {
+                            projectID: project.id,
+                            conversationID: selectedProjectConversation.id,
+                            messageID: message.id,
+                            variantGroupID,
+                            variantVersion: selectedVariantVersion,
+                            actorID: user.id,
+                            serviceInstanceID: projectTaskCapabilitiesQuery.data.service_instance_id,
+                          } satisfies ProjectConversationForkTarget : null;
                         const selectedVariantUser = variantGroup?.versions.get(selectedVariantVersion)?.messages.find((candidate) => candidate.role === 'user') as ProjectVersionableMessage | undefined;
-                        const canOperateVariant = currentMember?.role !== 'viewer' && selectedVariantUser?.actor_id === user?.id;
-                        const groupOperations = variantGroup ? variantOutbox.entries.filter((entry) => entry.operation.input.projectID === project.id &&
+                        const canOperateVariant = !projectRequiresPrivacyReset && currentMember?.role !== 'viewer' && selectedVariantUser?.actor_id === user?.id;
+                        const groupOperations = variantGroup && !projectRequiresPrivacyReset ? variantOutbox.entries.filter((entry) => entry.operation.input.projectID === project.id &&
                           entry.operation.input.conversationID === message.conversation_id &&
                           (entry.operation.input.messageID === variantGroup.id || variantGroup.messageIDs.has(entry.operation.input.messageID))) : [];
                         const editingThisMessage = editingMessageVariant?.messageID === message.id;
@@ -1309,21 +1559,27 @@ function UserProjects() {
                         const canRetryProjectMessage = retryCandidate && projectRetryCapabilityReady && !retryAccepted
                           && retryEligibilityQuery?.isSuccess === true && !retryEligibilityQuery.isFetching
                           && retryEligibilityAllowsDispatch(retryEligibilityQuery.data);
-                        const taskStatus = task?.status ? projectTaskStatusLabels[task.status] : '状态待确认';
+                        const taskStatus = taskID && blockedProjectTaskIDs.has(taskID) ? '对话交付已中断'
+                          : task?.status ? projectTaskStatusLabels[task.status] : '状态待确认';
                         const messageStatus = message.duplicate_of_message_id
                           ? `重复请求 · 原消息 ${message.duplicate_of_message_id}${message.related_task_id
                             ? ` · 关联任务${message.related_task_id} · ${taskStatus}` : ''}`
-                          : message.role === 'user' ? retryAcceptedStatus ?? retryEligibilityStatus ?? (message.delivery_status === 'applied' ? deliveryStatusText('applied') : null)
+                            : message.message_kind === 'task_progress' ? '进展'
+                              : message.role === 'user' ? retryAcceptedStatus ?? retryEligibilityStatus ?? (message.delivery_status === 'applied' ? deliveryStatusText('applied') : null)
                             : routingStatusText(message.routing_status) ?? deliveryStatusText(message.delivery_status);
-                        const canEditThisMessage = message.role === 'user' && message.actor_id === user?.id && currentMember && currentMember.role !== 'viewer' && !editingThisMessage;
-                        const hasVariantControls = Boolean(variantGroup && (
+                        const canEditThisMessage = !projectRequiresPrivacyReset && message.role === 'user' && message.actor_id === user?.id && currentMember && currentMember.role !== 'viewer' && !editingThisMessage;
+                        const hasVariantControls = Boolean(projectForkTarget || variantGroup && (
                           (message.role === 'user' && (variantGroup.versions.size > 1 || Boolean(canEditThisMessage))) ||
-                          (message.role === 'assistant' && canOperateVariant && ((message.content.trim() && message.output_status !== 'streaming') || message.output_status === 'interrupted'))
+                          (message.role === 'assistant' && message.message_kind !== 'task_progress' && canOperateVariant && ((message.content.trim() && message.output_status !== 'streaming') || message.output_status === 'interrupted'))
                         ));
+                        const projectForkScope = projectForkTarget ? projectConversationForkActionScope(projectForkTarget) : null;
+                        const projectForkRetryAvailable = Boolean(projectForkScope && projectConversationForkRetryScope === projectForkScope);
                         const sources = message.role === 'assistant' ? message.sources ?? [] : [];
+                        const blockedTaskMessage = message.role === 'assistant' && Boolean(projectPrivacyRefreshPending || (taskID && blockedProjectTaskIDs.has(taskID)) ||
+                          sources.some((source) => blockedProjectTaskIDs.has(source.task_id)));
                         const sourceContentMatches = sources.length > 0 && sources.every((source) => source.content.length > 0) &&
                           sources.map((source) => source.content).join('\n\n') === message.content;
-                        return <article id={`project-conversation-message-${encodeURIComponent(message.id)}`} className={`project-message project-message-${message.role}`} aria-label="项目对话消息" tabIndex={-1}>
+                        return <article id={`project-conversation-message-${encodeURIComponent(message.id)}`} className={`project-message project-message-${message.role}${message.message_kind === 'task_progress' ? ' project-message-progress' : ''}`} aria-label={message.message_kind === 'task_progress' ? '项目任务进展' : '项目对话消息'} tabIndex={-1}>
                           <div className="schedule-card-heading">
                             {canRetryProjectMessage && <button type="button"
                                 className="message-retry" aria-label="重新处理这条消息" title="重新处理"
@@ -1350,7 +1606,8 @@ function UserProjects() {
                               <button type="submit" className="button button-small button-primary" disabled={!editingMessageVariant.content.trim() || messageVariantContentTooLong(editingMessageVariant.content) || groupOperations.some((entry) => entry.operation.status === 'sending')}>创建新版本</button>
                               <button type="button" className="button button-small button-secondary" onClick={() => setEditingMessageVariant(null)}>取消</button>
                             </div>
-                          </form> : sourceContentMatches ? <div className="chat-message-source-list">
+                          </form> : blockedTaskMessage ? <p role="status">{taskConversationPrivacyBlockedText}</p>
+                            : sourceContentMatches ? <div className="chat-message-source-list">
                             {sources.map((source) => {
                               const sourceMessage = projectConversationMessages.find((candidate) => candidate.id === source.user_message_id);
                               const prompt = sourceMessage?.content.trim().replace(/\s+/g, ' ');
@@ -1384,15 +1641,15 @@ function UserProjects() {
                               </span>)}
                             </div>}
                           </>}
-                          {message.role === 'assistant' && message.output_status !== 'streaming' && message.output_status !== 'interrupted' &&
+                            {message.role === 'assistant' && !blockedTaskMessage && message.message_kind !== 'task_progress' && message.output_status !== 'streaming' && message.output_status !== 'interrupted' &&
                             <AssistantReplySpeech text={message.content} sessionKey={`project:${project.id}:conversation:${message.conversation_id}`} />}
-                          {message.attachment_ids?.length ? <p className="muted">附件 · {message.attachment_ids.length}
+                          {!blockedTaskMessage && message.attachment_ids?.length ? <p className="muted">附件 · {message.attachment_ids.length}
                             {message.attachment_ids.map((attachmentID, index) => <span key={attachmentID}> · <a
                               href={`/api/projects/${encodeURIComponent(project.id)}/conversations/${encodeURIComponent(message.conversation_id)}/messages/${encodeURIComponent(message.id)}/attachments-by-id/${encodeURIComponent(attachmentID)}/content`}
                               download>下载附件 {index + 1}</a></span>)}
                           </p> : null}
-                          {message.output_status === 'streaming' && <small role="status">正在生成…</small>}
-                          {message.output_status === 'interrupted' && <small role="status">回复已中断</small>}
+                          {!blockedTaskMessage && message.output_status === 'streaming' && <small role="status">正在生成…</small>}
+                          {!blockedTaskMessage && message.output_status === 'interrupted' && <small role="status">回复已中断</small>}
                           {hasVariantControls && variantGroup && <div className="message-variant-controls" aria-label="项目消息版本操作">
                             {message.role === 'user' && variantGroup.versions.size > 1 && <label className="message-variant-picker">版本
                               <select aria-label="选择项目消息版本" value={selectedVariantVersion} onChange={(event) => setSelectedMessageVariantVersions((current) => ({
@@ -1412,6 +1669,10 @@ function UserProjects() {
                             {message.role === 'assistant' && message.output_status === 'interrupted' && canOperateVariant && <button type="button"
                               className="button button-small button-secondary" disabled={groupOperations.some((entry) => entry.operation.status === 'sending')}
                               onClick={() => void startProjectVariantOperation(variantGroup.id, message.id, 'continue_generation')}>继续生成</button>}
+                            {projectForkTarget && <button type="button" className="button button-small button-secondary"
+                              title={projectForkRetryAvailable ? '上次创建结果待核对；将复用原请求编号。' : `基于消息版本 ${projectForkTarget.variantVersion} 创建项目分支。`}
+                              aria-haspopup="dialog" disabled={Boolean(projectConversationForkInFlightScope || pendingAction)}
+                              onClick={() => openProjectConversationForkConfirmation(projectForkTarget)}>从此处创建分支</button>}
                           </div>}
                           {message.role === 'user' && groupOperations.map((entry) => <div className="message-variant-operation" role="status" key={entry.operation.input.idempotencyKey}>
                             <span>{entry.operation.status === 'sending' ? '正在创建消息版本…' : entry.operation.status === 'unknown'
@@ -1419,7 +1680,9 @@ function UserProjects() {
                             {(entry.operation.status === 'unknown' || entry.operation.status === 'pending') && <button type="button" className="button button-small button-secondary"
                               disabled={groupOperations.some((item) => item.operation.status === 'sending')} onClick={() => void sendProjectVariantOperation(entry)}>核对并重试</button>}
                           </div>)}
-                          {message.role === 'user' && message.routing_status === 'failed' && message.routing_failure_reason === 'message_too_long' &&
+                          {message.role === 'user' && message.routing_status === 'failed' &&
+                            (message.routing_failure_reason === 'message_too_long' || message.routing_failure_reason === 'partial_reply_interrupted' ||
+                              message.routing_failure_reason === 'privacy_context_reset_required') &&
                             <p role="alert" className="muted">{routingFailureText(message.routing_failure_reason)}</p>}
                           {repeatPause ? <p role="status" className="notice notice-info">{repeatPause.summary}</p>
                             : message.task_id && <p className="muted" title={`任务编号 ${message.task_id}`}>任务 · {taskStatus}
@@ -1624,5 +1887,17 @@ function UserProjects() {
           retryProjectProcessing.mutate({ projectID, conversationID: selectedProjectConversation!.id,
             messageID: confirmation.messageID, confirmedWarning: confirmation.warning });
         }} />}
+    {projectConversationForkConfirmation && projectForkDialogScope && <ConfirmDialog title="从所选消息版本创建项目分支"
+      description="新分支会复制截至所选消息版本的稳定文字历史。附件、审批、等待和正在运行的任务不会复制；原共享对话及其任务保持不变。"
+      confirmLabel={projectForkDialogIsRetry ? '核对并重试' : '创建分支'}
+      busy={projectConversationForkInFlightScope === projectForkDialogScope}
+      onClose={() => {
+        if (projectConversationForkInFlightScope === projectForkDialogScope) return;
+        setProjectConversationForkConfirmation(null);
+        setProjectConversationForkError(null);
+      }}
+      onConfirm={() => void submitProjectConversationFork()}>
+      {projectConversationForkError && <p role="alert">{projectConversationForkError}</p>}
+    </ConfirmDialog>}
   </section>;
 }

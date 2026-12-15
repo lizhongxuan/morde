@@ -979,6 +979,36 @@ func TestModelConnectionDirectCheckIsDisabledWithoutLedger(t *testing.T) {
 	}
 }
 
+func TestTaskValidationReviewerSelectionUsesSameModelOnlyWithIndependentGateEvidence(t *testing.T) {
+	checkedAt := time.Unix(100, 0).UTC()
+	store := &modelConnectionStoreStub{values: map[string]ModelConnectionRecord{
+		"p1234567": {ID: "p1234567", OwnerID: "u1234567", BaseURL: "https://api.openai.com/v1", ModelName: "gpt-6-luna",
+			CheckedAt: &checkedAt, Capabilities: ModelCapabilities{Text: true}},
+		"p2234567": {ID: "p2234567", OwnerID: "u1234567", BaseURL: "https://api.deepseek.com", ModelName: "deepseek-flash",
+			CheckedAt: &checkedAt, Capabilities: ModelCapabilities{Text: true}},
+	}}
+	service := modelConnectionTestService(t, store, &modelClientStub{})
+	executionIdentity, ok := ResolveTaskValidationModelIdentity("https://api.openai.com/v1", "gpt-6-luna", "gpt-6-luna")
+	if !ok {
+		t.Fatal("execution model is missing from the identity catalog")
+	}
+	execution := TaskValidationReviewModel{ConnectionID: "p1234567", ConnectionVersion: time.Unix(99, 0).UTC(),
+		Endpoint: "https://api.openai.com/v1", ConfiguredModel: "gpt-6-luna", ReportedModel: "gpt-6-luna", Identity: executionIdentity,
+		CallID: "execution-call", ResponseDigest: make([]byte, 32), SessionID: "execution-session"}
+	selected, err := service.SelectIndependentTaskValidationReviewModel(context.Background(), "u1234567", execution, true)
+	if err != nil || selected.ConnectionID != "p1234567" || selected.Mode != TaskValidationReviewSameModel {
+		t.Fatalf("eligible same-model selection = %+v, %v", selected, err)
+	}
+	selected, err = service.SelectIndependentTaskValidationReviewModel(context.Background(), "u1234567", execution, false)
+	if err != nil || selected.ConnectionID != "p2234567" || selected.Mode != TaskValidationReviewCrossFamily {
+		t.Fatalf("review without current candidate receipts must select another family: selection=%+v err=%v", selected, err)
+	}
+	store.values = map[string]ModelConnectionRecord{"p1234567": store.values["p1234567"]}
+	if selected, err = service.SelectIndependentTaskValidationReviewModel(context.Background(), "u1234567", execution, false); err == nil || selected != (TaskValidationReviewModelSelection{}) {
+		t.Fatalf("same model without gate evidence was allowed: selection=%+v err=%v", selected, err)
+	}
+}
+
 func cloneModelConnection(value ModelConnectionRecord) ModelConnectionRecord {
 	value.APIKeyCipher = append([]byte(nil), value.APIKeyCipher...)
 	if value.ContextWindowTokens != nil {

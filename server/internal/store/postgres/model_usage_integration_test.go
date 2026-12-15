@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -136,6 +137,35 @@ func TestPostgresModelProbeUnknownUsageIsNotMarkedChecked(t *testing.T) {
 	var state string
 	if err := store.pool.QueryRow(ctx, `SELECT state FROM model_call_ledger WHERE owner_id=$1 AND source='probe'`, principal.UserID).Scan(&state); err != nil || state != "unknown" {
 		t.Fatalf("unknown probe ledger = %q, %v", state, err)
+	}
+}
+
+func TestPostgresModelProbeCannotConsumeInteractiveReserve(t *testing.T) {
+	store, _, _, principal, modelID := modelProbeFixture(t, app.ModelUsage{Known: true, InputTokens: 1, OutputTokens: 1})
+	ctx := context.Background()
+	if _, err := store.pool.Exec(ctx, `UPDATE model_account_budgets SET max_concurrent=4 WHERE owner_id=$1`, principal.UserID); err != nil {
+		t.Fatal(err)
+	}
+	var version time.Time
+	if err := store.pool.QueryRow(ctx, `SELECT updated_at FROM model_connections WHERE id=$1`, modelID).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 3; index++ {
+		callID := fmt.Sprintf("probe-reserve-background-%03d", index+1)
+		digest := sha256.Sum256([]byte(callID))
+		call := app.ModelCallReservation{Source: app.ModelCallProbe, Principal: principal, OwnerID: principal.UserID,
+			ModelID: modelID, ProviderModel: "test-model", ConnectionVersion: version,
+			CallID: callID, RequestDigest: digest[:], ReservedTokens: 10, InteractiveModelCallReserve: 1}
+		if err := store.ReserveModelCall(ctx, call); err != nil {
+			t.Fatalf("reserve background probe call %d of 3: %v", index+1, err)
+		}
+	}
+	digest := sha256.Sum256([]byte("probe-reserve-must-leave-one-slot"))
+	call := app.ModelCallReservation{Source: app.ModelCallProbe, Principal: principal, OwnerID: principal.UserID,
+		ModelID: modelID, ProviderModel: "test-model", ConnectionVersion: version,
+		CallID: "probe-reserve-interactive-001", RequestDigest: digest[:], ReservedTokens: 10, InteractiveModelCallReserve: 1}
+	if err := store.ReserveModelCall(ctx, call); domain.CodeOf(err) != domain.CodeRateLimited {
+		t.Fatalf("probe consumed the route/control reserve: %v", err)
 	}
 }
 
@@ -441,15 +471,36 @@ decode(repeat('01',29),'hex'),true,true,true,now()) RETURNING updated_at`, owner
 		t.Fatal(err)
 	}
 	personal.CallID = "personal-known-01"
+	personal.InteractiveModelCallReserve = 1
 	if err := store.ReserveModelCall(ctx, personal); err != nil {
 		t.Fatalf("personal reservation without a platform budget: %v", err)
 	}
 	if err := store.BeginModelCallDispatch(ctx, personal); err != nil {
 		t.Fatalf("personal dispatch without a platform budget: %v", err)
 	}
+	secondPersonal := personal
+	secondPersonal.CallID = "personal-concurrent-02"
+	secondDigest := sha256.Sum256([]byte("second personal model request"))
+	secondPersonal.RequestDigest = secondDigest[:]
+	if err := store.ReserveModelCall(ctx, secondPersonal); err != nil {
+		t.Fatalf("second personal call was incorrectly blocked by a platform reserve: %v", err)
+	}
+	if err := store.BeginModelCallDispatch(ctx, secondPersonal); err != nil {
+		t.Fatalf("second personal call could not dispatch without a platform budget: %v", err)
+	}
+	var personalDispatched int
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM model_call_ledger WHERE owner_id=$1 AND personal_model AND state='dispatched'`,
+		owner.UserID).Scan(&personalDispatched); err != nil || personalDispatched != 2 {
+		t.Fatalf("personal in-flight calls were incorrectly constrained by the platform reserve: dispatched=%d err=%v",
+			personalDispatched, err)
+	}
 	if err := store.SettleModelCall(ctx, app.ModelCallSettlement{OwnerID: owner.UserID, Source: personal.Source, CallID: personal.CallID,
 		Usage: app.ModelUsage{Known: true, InputTokens: 10, OutputTokens: 5}}); err != nil {
 		t.Fatalf("personal settlement without a platform budget: %v", err)
+	}
+	if err := store.SettleModelCall(ctx, app.ModelCallSettlement{OwnerID: owner.UserID, Source: secondPersonal.Source, CallID: secondPersonal.CallID,
+		Usage: app.ModelUsage{Known: true, InputTokens: 10, OutputTokens: 5}}); err != nil {
+		t.Fatalf("second personal settlement without a platform budget: %v", err)
 	}
 	stale := personal
 	stale.CallID = "personal-stale-01"
@@ -716,7 +767,12 @@ func TestPostgresModelReservationRechecksRevocationAndModelVersion(t *testing.T)
 
 func TestPostgresTaskModelReservationRequiresCurrentFenceAndCommittedCheckpoint(t *testing.T) {
 	store, principal, reservation := modelUsageFixture(t)
+	interactiveReservation := reservation
+	interactiveReservation.InteractiveModelCallReserve = 1
 	ctx := context.Background()
+	if _, err := store.pool.Exec(ctx, `UPDATE model_account_budgets SET max_concurrent=2 WHERE owner_id=$1`, principal.UserID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.pool.Exec(ctx, `UPDATE owner_execution_controls SET state='enabled' WHERE owner_id=$1`, principal.UserID); err != nil {
 		t.Fatal(err)
 	}
@@ -751,6 +807,7 @@ VALUES ('q1234567',$1,'agent-1',2,'session-1','engine','profile','supervisor-1',
 		AgentInstanceID: "agent-1", AgentGeneration: 2, AgentSessionID: "session-1", AuthorizationVersion: 7, ThroughSequence: 0,
 		EngineVersion: "engine", ProfileVersion: "profile"}
 	reservation.Source, reservation.Task, reservation.Principal = app.ModelCallTask, &fence, identity.Principal{}
+	reservation.InteractiveModelCallReserve = 1
 	reservation.CallID, err = app.DSHModelCallID(fence.TaskID, fence.AgentSessionID, fence.ThroughSequence)
 	if err != nil {
 		t.Fatal(err)
@@ -771,6 +828,17 @@ VALUES ('q1234567',$1,'agent-1',2,'session-1','engine','profile','supervisor-1',
 		t.Fatalf("stale Agent generation = %v", err)
 	}
 	reservation.Task = &fence
+	interactiveReservation.CallID = "interactive-call-0001"
+	if err := store.ReserveModelCall(ctx, interactiveReservation); err != nil {
+		t.Fatalf("reserve the available interactive slot: %v", err)
+	}
+	if err := store.ReserveModelCall(ctx, reservation); domain.CodeOf(err) != domain.CodeRateLimited {
+		t.Fatalf("Task consumed the reserved interactive slot: %v", err)
+	}
+	if err := store.SettleModelCall(ctx, app.ModelCallSettlement{OwnerID: principal.UserID, Source: interactiveReservation.Source,
+		CallID: interactiveReservation.CallID, Usage: app.ModelUsage{Known: true, InputTokens: 1, OutputTokens: 1}}); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.ReserveModelCall(ctx, reservation); err != nil {
 		t.Fatal(err)
 	}
@@ -809,6 +877,9 @@ VALUES ('q1234567',$1,'agent-1',2,$2,'session-1',0,0,$3,decode('01','hex'),'engi
 	childFence.AgentSessionID, childFence.AgentRootSessionID = childSessionID, "session-1"
 	childReservation := reservation
 	childReservation.Task = &childFence
+	if _, err := store.pool.Exec(ctx, `UPDATE model_account_budgets SET max_concurrent=1 WHERE owner_id=$1`, principal.UserID); err != nil {
+		t.Fatal(err)
+	}
 	childReservation.CallID, err = app.DSHModelCallID(childFence.TaskID, childFence.AgentSessionID, childFence.ThroughSequence)
 	if err != nil {
 		t.Fatal(err)

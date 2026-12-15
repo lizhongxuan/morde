@@ -83,6 +83,48 @@ type scheduleUpdateReplay struct {
 	value schedule.Schedule
 }
 
+type scheduleFollowupServiceStoreFake struct {
+	*scheduleServiceStoreFake
+	receipts        []schedule.FollowupReceipt
+	completed       []ScheduleFollowupReceiptResult
+	recordedRequest TaskWaitEventIngressRequest
+	recordedEvent   task.TaskWaitEvent
+	accepted        bool
+	ingressErr      error
+}
+
+func (s *scheduleFollowupServiceStoreFake) ClaimDueScheduleFollowupReceipts(_ context.Context, leaseOwner string, _ time.Time, limit int32) ([]schedule.FollowupReceipt, error) {
+	if !domain.ValidOperationID(leaseOwner) || limit < 1 {
+		return nil, errors.New("invalid claim request")
+	}
+	claimed := append([]schedule.FollowupReceipt(nil), s.receipts...)
+	if len(claimed) > int(limit) {
+		claimed = claimed[:int(limit)]
+	}
+	for i := range claimed {
+		claimed[i].Attempt++
+	}
+	return claimed, nil
+}
+
+func (s *scheduleFollowupServiceStoreFake) CompleteScheduleFollowupReceipt(_ context.Context, _ string, _ string, result ScheduleFollowupReceiptResult) error {
+	s.completed = append(s.completed, result)
+	return nil
+}
+
+func (s *scheduleFollowupServiceStoreFake) AuthorizeTaskWaitEvent(_ context.Context, request TaskWaitEventIngressRequest) (int64, error) {
+	s.recordedRequest = request
+	if s.ingressErr != nil {
+		return 0, s.ingressErr
+	}
+	return 7, nil
+}
+
+func (s *scheduleFollowupServiceStoreFake) RecordTaskWaitEvent(_ context.Context, event task.TaskWaitEvent) (bool, error) {
+	s.recordedEvent = event
+	return s.accepted, s.ingressErr
+}
+
 func newScheduleServiceStoreFake() *scheduleServiceStoreFake {
 	return &scheduleServiceStoreFake{
 		values:       make(map[string]schedule.Schedule),
@@ -327,7 +369,7 @@ func (s *scheduleServiceModelCatalogFake) IsConfiguredModel(_ context.Context, o
 	return s.configured, s.err
 }
 
-func newTestScheduleService(t *testing.T, store *scheduleServiceStoreFake, authorizer *scheduleServiceAuthorizerFake, models *scheduleServiceModelCatalogFake) *ScheduleService {
+func newTestScheduleService(t *testing.T, store ScheduleStore, authorizer *scheduleServiceAuthorizerFake, models *scheduleServiceModelCatalogFake) *ScheduleService {
 	t.Helper()
 	service, err := NewScheduleService(store, authorizer, models)
 	if err != nil {
@@ -379,6 +421,76 @@ func validStoredSchedule(t *testing.T, status schedule.Status) schedule.Schedule
 		NotificationEvents: []schedule.NotificationEvent{schedule.NotifyCompleted, schedule.NotifyFailed, schedule.NotifyWaitingUser},
 		NextOccurrenceKey:  first.Key, NextRunAt: first.ScheduledAt, NextCheckAt: &first.CheckAt,
 		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+}
+
+func TestScheduleFollowupCreateBindsOneTimePrivateWait(t *testing.T) {
+	store := newScheduleServiceStoreFake()
+	service := newTestScheduleService(t, store, &scheduleServiceAuthorizerFake{}, &scheduleServiceModelCatalogFake{configured: true})
+	followup := schedule.FollowupSpec{ConversationID: "c1234567", TaskID: "q1234567", TaskRevision: 4,
+		WaitSequence: 2, EventType: "workspace_changed"}
+	created, err := service.CreateFollowup(context.Background(), scheduleServicePrincipal(), validScheduleCommand(), followup, "schedule-followup-1")
+	if err != nil {
+		t.Fatalf("CreateFollowup() error: %v", err)
+	}
+	if created.Followup == nil || created.Followup.FollowupSpec != followup ||
+		created.OriginConversationID != "" || store.createCalls != 1 {
+		t.Fatalf("created follow-up Schedule = %#v; create calls = %d", created.Followup, store.createCalls)
+	}
+}
+
+func TestScheduleFollowupReceiptDispatchIsStableAndFailsClosed(t *testing.T) {
+	now := time.Date(2026, time.December, 8, 9, 0, 0, 0, time.UTC)
+	baseReceipt := schedule.FollowupReceipt{ID: "o1234567", ScheduleID: "j1234567", OwnerID: "u1234567",
+		ConversationID: "c1234567", TaskID: "q1234567", TaskRevision: 4, WaitSequence: 2,
+		EventType: "workspace_changed", SourceAuthorizationVersion: 3, ConfigurationCurrent: true,
+		OccurrenceKey: "once:2026-12-08T09:00:00Z", Status: schedule.FollowupReceiptPending}
+	tests := []struct {
+		name            string
+		configurationOK bool
+		accepted        bool
+		ingressErr      error
+		wantStatus      schedule.FollowupReceiptStatus
+		wantFailure     string
+		attempt         int
+	}{
+		{name: "dispatch existing exact wait", configurationOK: true, accepted: true, wantStatus: schedule.FollowupReceiptDispatched},
+		{name: "stale wait is paused", configurationOK: true, accepted: false, wantStatus: schedule.FollowupReceiptPaused, wantFailure: "wait_not_current"},
+		{name: "revoked config is paused", configurationOK: false, accepted: true, wantStatus: schedule.FollowupReceiptPaused, wantFailure: "authorization_changed"},
+		{name: "transient failure retries", configurationOK: true, ingressErr: errors.New("temporary store outage"), wantStatus: schedule.FollowupReceiptPending, wantFailure: "temporarily_unavailable"},
+		{name: "unknown after bounded attempts", configurationOK: true, ingressErr: errors.New("temporary store outage"), wantStatus: schedule.FollowupReceiptUnknown, wantFailure: "dispatch_outcome_unknown", attempt: 4},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			receipt := baseReceipt
+			receipt.ConfigurationCurrent = test.configurationOK
+			receipt.Attempt = test.attempt
+			store := &scheduleFollowupServiceStoreFake{scheduleServiceStoreFake: newScheduleServiceStoreFake(),
+				receipts: []schedule.FollowupReceipt{receipt}, accepted: test.accepted, ingressErr: test.ingressErr}
+			service := newTestScheduleService(t, store, &scheduleServiceAuthorizerFake{}, &scheduleServiceModelCatalogFake{configured: true})
+			processed, err := service.ProcessDue(context.Background(), now, 1)
+			if err != nil || processed != 1 || len(store.completed) != 1 {
+				t.Fatalf("ProcessDue() = processed %d, results %#v, err %v", processed, store.completed, err)
+			}
+			result := store.completed[0]
+			if result.Status != test.wantStatus || result.FailureCode != test.wantFailure {
+				t.Fatalf("completion = %#v, want status %q failure %q", result, test.wantStatus, test.wantFailure)
+			}
+			if test.wantStatus == schedule.FollowupReceiptPending && (result.NextAttemptAt == nil || !result.NextAttemptAt.After(now)) {
+				t.Fatalf("retry result has no future retry: %#v", result)
+			}
+			if test.configurationOK && test.ingressErr == nil {
+				if store.recordedRequest.EventID != baseReceipt.ID || store.recordedRequest.SourceID != baseReceipt.ScheduleID ||
+					store.recordedRequest.SourceKind != task.TaskWaitEventSourceSchedule || store.recordedRequest.EventType != baseReceipt.EventType ||
+					store.recordedRequest.TaskID != baseReceipt.TaskID || store.recordedRequest.TaskRevision != baseReceipt.TaskRevision ||
+					store.recordedRequest.WaitSequence != baseReceipt.WaitSequence || store.recordedRequest.SourceAuthorizationVersion != baseReceipt.SourceAuthorizationVersion {
+					t.Fatalf("ingress request was not bound to the receipt: %#v", store.recordedRequest)
+				}
+				if store.recordedEvent.EventID != baseReceipt.ID || store.recordedEvent.SourceKind != task.TaskWaitEventSourceSchedule {
+					t.Fatalf("Task wait event did not retain stable receipt identity: %#v", store.recordedEvent)
+				}
+			}
+		})
 	}
 }
 
@@ -611,6 +723,7 @@ func TestScheduleCreateAppliesDefaultsAndUsesIdempotencyRecord(t *testing.T) {
 	}
 	if !schedule.ValidID(created.ID) || created.OwnerID != principal.UserID || created.Status != schedule.StatusEnabled ||
 		created.Version != 1 || created.MisfirePolicy != schedule.MisfireSkip ||
+		created.BudgetPolicyVersion != schedule.BudgetPolicyLegacyFixed || created.BudgetProtection != nil ||
 		created.FileDeliveryIntent != task.FileDeliveryNone ||
 		!reflect.DeepEqual(created.NotificationEvents, []schedule.NotificationEvent{schedule.NotifyCompleted, schedule.NotifyFailed, schedule.NotifyWaitingUser}) ||
 		created.NextOccurrenceKey == "" || created.NextCheckAt == nil || created.ExecutionEpoch < 1 {
@@ -637,6 +750,18 @@ func TestScheduleCreateAppliesDefaultsAndUsesIdempotencyRecord(t *testing.T) {
 	changed.Objective = "different request"
 	if _, err := service.Create(context.Background(), principal, changed, "schedule-create-001"); domain.CodeOf(err) != domain.CodeIdempotencyConflict {
 		t.Fatalf("Create() reused key with changed request error = %v", err)
+	}
+}
+
+func TestScheduleCreateRejectsUncalibratedBudgetProtection(t *testing.T) {
+	store := newScheduleServiceStoreFake()
+	service := newTestScheduleService(t, store, &scheduleServiceAuthorizerFake{}, &scheduleServiceModelCatalogFake{configured: true})
+	command := validScheduleCommand()
+	command.BudgetPolicyVersion = schedule.BudgetPolicyAutoRenew
+	command.BudgetProtection = &schedule.BudgetProtection{CalibrationVersion: "candidate", WindowSeconds: 3600,
+		MaxActiveSeconds: 1800, MaxToolCalls: 100, MaxModelTokens: 50000}
+	if _, err := service.Create(context.Background(), scheduleServicePrincipal(), command, "schedule-create-uncalibrated"); domain.CodeOf(err) != domain.CodeInvalidState || store.createCalls != 0 {
+		t.Fatalf("uncalibrated schedule budget protection error=%v create calls=%d; want rejection before persistence", err, store.createCalls)
 	}
 }
 

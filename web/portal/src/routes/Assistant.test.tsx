@@ -19,7 +19,7 @@ import { messageVariantOutbox } from '../app/message-variant-outbox';
 import type { PendingMessageVariantOperation } from '../app/message-variant-outbox';
 import { submitTaskApprovalMcpAppDecision, taskApprovalMcpAppDriver } from '../components/TaskApprovalMcpApp.test-utils';
 import * as messageVariantAPI from '../app/message-variants';
-import type { MainConversation, TaskActivityRecord } from '../app/api';
+import type { ConversationTurnGate, MainConversation, TaskActivityRecord } from '../app/api';
 import { ToastNoticeCenter, ToastProvider } from '../app/toast';
 import { Assistant, assistantMainConversationCacheKey, assistantRecentConversationKey, mergeTaskAssistantMessage, resolveTaskObservationURL } from './Assistant';
 import { assistantComposerDraftScope, assistantDraftStorage } from './assistant-drafts';
@@ -84,7 +84,9 @@ function installTaskEventStreamFetch() {
   vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
     const rawURL = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const parsedURL = new URL(rawURL, window.location.origin);
-    if (!/^\/api\/tasks\/[^/]+\/events$/.test(parsedURL.pathname)) return fallbackFetch(input, init);
+    if (parsedURL.pathname !== '/api/tasks/events/stream' && !/^\/api\/tasks\/[^/]+\/events$/.test(parsedURL.pathname)) {
+      return fallbackFetch(input, init);
+    }
     const request = new Request(parsedURL, init);
     let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
     const stream: TaskEventStreamMock = {
@@ -104,6 +106,15 @@ function installTaskEventStreamFetch() {
       cancel() { stream.closed = true; },
     }), { headers: { 'Content-Type': 'text/event-stream', 'X-Trace-Id': 'e'.repeat(32) } }));
   });
+}
+function taskEventStreamURL(stream: TaskEventStreamMock): URL {
+  return new URL(stream.url, window.location.origin);
+}
+function taskEventStreamIDs(stream: TaskEventStreamMock): string[] {
+  return (taskEventStreamURL(stream).searchParams.get('ids') ?? '').split(',').filter(Boolean);
+}
+function taskEventStreamAfter(stream: TaskEventStreamMock): Record<string, number> {
+  return JSON.parse(taskEventStreamURL(stream).searchParams.get('after') ?? '{}') as Record<string, number>;
 }
 const otherModel = { ...model, id: 'p7654321', name: '备用模型' };
 const targetHost: Awaited<ReturnType<typeof portalApi.hosts>>['items'][number] = {
@@ -275,6 +286,10 @@ function mockCommon(options: { conversations?: Conversation[]; messages?: Conver
   vi.spyOn(portalApi, 'ensureMainConversation').mockResolvedValue({ status: 'ready', conversation_id: conversation.id, version: 1 });
   vi.spyOn(portalApi, 'setMainConversation').mockImplementation(async (conversationID) => ({ status: 'ready', conversation_id: conversationID, version: 2 }));
   vi.spyOn(portalApi, 'conversationMessages').mockResolvedValue({ items: options.messages ?? [], next_cursor: null });
+  vi.spyOn(portalApi, 'conversationTurnGates').mockResolvedValue({ items: [] });
+  vi.spyOn(portalApi, 'respondToConversationTurnGate').mockResolvedValue({
+    gate_id: 'r1234567', version: 1, kind: 'clarification', status: 'answered', replayed: false,
+  });
   vi.spyOn(portalApi, 'conversationMessageRetryEligibility').mockImplementation(async (_conversationID, messageID) => {
     const failed = options.messages?.find((item) => item.id === messageID);
     return failed?.routing_failure_reason === 'message_too_long'
@@ -352,6 +367,35 @@ describe('Assistant durable tasks', () => {
   });
   afterEach(() => { cleanup(); server.resetHandlers(); localStorage.clear(); authUser.id = 'u1234567'; Reflect.deleteProperty(window, 'morde'); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
   afterAll(() => server.close());
+
+  it('binds personal and project turn-gate requests to the exact message and idempotency key', async () => {
+    const requests: Request[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        window.location.origin), init);
+      requests.push(request);
+      if (request.method === 'GET') return Response.json({ items: [{ gate_id: 'r1234567', version: 2,
+        kind: 'clarification', status: 'pending', question: '要使用哪个项目？' }] });
+      return Response.json({ gate_id: 'r1234567', version: 2, kind: 'clarification', status: 'answered', replayed: false });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(portalApi.conversationTurnGates('c1234567', 'm1234567')).resolves.toMatchObject({
+      items: [{ gate_id: 'r1234567', version: 2, kind: 'clarification', status: 'pending', question: '要使用哪个项目？' }],
+    });
+    await portalApi.conversationTurnGates('c1234567', 'm1234567', 'j1234567');
+    await expect(portalApi.respondToConversationTurnGate('c1234567', 'm1234567', 'r1234567', 2,
+      '项目 A', 'turn-gate-answer-key', 'j1234567')).resolves.toMatchObject({ status: 'answered', replayed: false });
+
+    expect(requests.map((request) => new URL(request.url).pathname)).toEqual([
+      '/api/conversations/c1234567/messages/m1234567/turn-gates',
+      '/api/projects/j1234567/conversations/c1234567/messages/m1234567/turn-gates',
+      '/api/projects/j1234567/conversations/c1234567/messages/m1234567/turn-gates/r1234567/responses',
+    ]);
+    expect(requests[0]?.cache).toBe('no-store');
+    expect(requests[2]?.headers.get('Idempotency-Key')).toBe('turn-gate-answer-key');
+    expect(await requests[2]?.json()).toEqual({ version: 2, answer: '项目 A' });
+  });
 
   it('requests identity-bound output pages with no-store caching and validates byte offsets', async () => {
     let request: Request | undefined;
@@ -435,13 +479,18 @@ describe('Assistant durable tasks', () => {
     const running = { ...message, task_id: undefined, routing_status: 'routed' as const,
       tool_activity: { tool: 'web_search', status: 'running' } } as const;
     const completed = { ...running, tool_activity: { tool: 'web_search', status: 'succeeded' } } as const;
-    mockCommon({ conversations: [conversation], messages: [running] });
-    vi.mocked(portalApi.conversationMessages).mockResolvedValueOnce({ items: [running], next_cursor: null })
+    const standard = clientContract.capabilities.cloud_execution;
+    mockCommon({ conversations: [conversation], messages: [running], capabilities: {
+      ...standard, supported_features: [...standard.supported_features, 'conversation_auto_routing_v1', 'conversation_change_stream_v1'],
+    } });
+    const readMessages = vi.mocked(portalApi.conversationMessages).mockResolvedValueOnce({ items: [running], next_cursor: null })
       .mockResolvedValue({ items: [completed], next_cursor: null });
     renderPage();
 
     const article = await screen.findByRole('article', { name: '你的消息' });
-    await waitFor(() => expect(portalApi.conversationMessages).toHaveBeenCalledTimes(2), { timeout: 3_000 });
+    await waitFor(() => expect(taskEventStreams).toHaveLength(1));
+    await act(async () => { taskEventStreams[0]!.send('conversation.changed', {}); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await waitFor(() => expect(readMessages).toHaveBeenCalledTimes(2));
     expect(within(article).queryByRole('status')).not.toBeInTheDocument();
     expect(article.closest('.chat-message-body')).not.toHaveTextContent(/网页搜索/u);
   });
@@ -538,6 +587,92 @@ describe('Assistant durable tasks', () => {
     expect(composer).toHaveValue('保留的草稿');
     await user.selectOptions(screen.getByRole('combobox', { name: /选择消息版本/u }), '2');
     await waitFor(() => expect(readContents()).toEqual(['二版提示', '二版回复', '后续提示']));
+  });
+
+  it('creates a branch from the exact visible message version and retries an uncertain result with the same key', async () => {
+    const originalUser = { ...message, id: 'mroot001', sequence: 1, content: '原始提示' } as ConversationMessage;
+    const originalReply = { ...reply, id: 'mreply01', sequence: 2, content: '原回复', sources: [
+      { user_message_id: originalUser.id, task_id: task.id, task_revision: 1, event_sequence: 1, content: '原回复' },
+    ] } as ConversationMessage;
+    const editedUser = { ...originalUser, id: 'medit001', sequence: 3, content: '选中的第二版', variant_group_id: originalUser.id,
+      variant_version: 2, variant_action: 'edit_resend' } as ConversationMessage;
+    const editedReply = { ...originalReply, id: 'mreply02', sequence: 4, content: '第二版回复', variant_group_id: originalUser.id,
+      variant_version: 2, variant_action: 'edit_resend' } as ConversationMessage;
+    const branchConversation = { ...conversation, id: 'cbranch1', is_main: false, title: '会话分支' };
+    const branchMessage = { ...message, id: 'mbranch1', conversation_id: branchConversation.id, sequence: 1,
+      content: '分支中的历史消息', task_id: undefined } as ConversationMessage;
+    mockCommon({ conversations: [conversation], messages: [originalUser, originalReply, editedUser, editedReply] });
+    vi.mocked(portalApi.conversationMessages).mockImplementation(async (id) => ({
+      items: id === branchConversation.id ? [branchMessage] : [originalUser, originalReply, editedUser, editedReply], next_cursor: null,
+    }));
+    const requests: Array<{ path: string; key: string | null; actorID: string | null; serviceID: string | null; body: unknown }> = [];
+    let attempts = 0;
+    server.use(http.post('*/api/conversations/:id/forks', async ({ request, params }) => {
+      requests.push({ path: `/api/conversations/${String(params.id)}/forks`, key: request.headers.get('Idempotency-Key'),
+        actorID: request.headers.get('X-Morde-Actor-ID'), serviceID: request.headers.get('X-Morde-Service-Instance-ID'),
+        body: await request.json() });
+      attempts += 1;
+      if (attempts === 1) return HttpResponse.json({ error: { code: 'internal', message: 'temporary failure', details: {} } }, { status: 500 });
+      return HttpResponse.json({ conversation: branchConversation,
+        source: { conversation_id: conversation.id, message_id: editedUser.id, variant_group_id: originalUser.id, variant_version: 2, sequence: 3 },
+        copied_message_count: 3, context_truncated: false, replayed: false }, { status: 201 });
+    }));
+    const user = userEvent.setup();
+    renderPage();
+
+    const selectedMessage = await screen.findByRole('article', { name: '你的消息' });
+    await waitFor(() => expect(selectedMessage).toHaveTextContent('选中的第二版'));
+    const selectedBody = selectedMessage.parentElement!;
+    await user.click(within(selectedBody).getByRole('button', { name: '从此处创建分支' }));
+    expect(screen.getByRole('dialog')).toHaveTextContent('稳定文字历史');
+    expect(screen.getByRole('dialog')).toHaveTextContent('附件、审批、等待和正在执行的任务不会复制');
+    await user.click(screen.getByRole('button', { name: '创建分支' }));
+    expect(await screen.findByText('服务端尚未确认创建结果。再次点击“核对并重试”会复用同一请求编号。')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '核对并重试' }));
+
+    expect(await screen.findByText('分支中的历史消息')).toBeInTheDocument();
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toEqual(expect.objectContaining({
+      path: `/api/conversations/${conversation.id}/forks`, actorID: authUser.id,
+      serviceID: clientContract.capabilities.cloud_execution.service_instance_id,
+      body: { anchor_message_id: editedUser.id, anchor_variant_group_id: originalUser.id, anchor_variant_version: 2 },
+    }));
+    expect(requests[1]?.key).toBe(requests[0]?.key);
+    expect(requests[0]?.key).toMatch(/^[A-Za-z0-9._~-]{8,128}$/u);
+    expect(vi.mocked(portalApi.conversationMessages).mock.calls.some(([id]) => id === branchConversation.id)).toBe(true);
+  });
+
+  it('does not offer a branch action for progress, streaming, interrupted, or unapplied messages', async () => {
+    const progress = { ...reply, id: 'mprogress', sequence: 2, content: '进展消息', message_kind: 'task_progress' } as ConversationMessage;
+    const streaming = { ...reply, id: 'mstream01', sequence: 3, content: '生成中', output_status: 'streaming' } as ConversationMessage;
+    const interrupted = { ...reply, id: 'minterrupt', sequence: 4, content: '中断内容', output_status: 'interrupted' } as ConversationMessage;
+    const unapplied = { ...message, id: 'munapply', sequence: 5, delivery_status: 'pending', task_id: undefined } as ConversationMessage;
+    mockCommon({ conversations: [conversation], messages: [message, progress, streaming, interrupted, unapplied] });
+    renderPage();
+
+    const rows = await screen.findAllByRole('article');
+    expect(rows.length).toBeGreaterThanOrEqual(5);
+    const branchActions = screen.getAllByRole('button', { name: '从此处创建分支' });
+    expect(branchActions).toHaveLength(1);
+    expect(within(document.querySelector('#conversation-message-mprogress')!.parentElement!).queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+    expect(within(document.querySelector('#conversation-message-mstream01')!.parentElement!).queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+    expect(within(document.querySelector('#conversation-message-minterrupt')!.parentElement!).queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+    expect(within(document.querySelector('#conversation-message-munapply')!.parentElement!).queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+  });
+
+  it('shows a conflict when the source version is no longer current', async () => {
+    mockCommon({ conversations: [conversation], messages: [message] });
+    server.use(http.post('*/api/conversations/:id/forks', () => HttpResponse.json({
+      error: { code: 'conflict', message: 'source version changed', details: {} },
+    }, { status: 409 })));
+    const user = userEvent.setup();
+    renderPage();
+
+    const source = await screen.findByRole('article', { name: '你的消息' });
+    await user.click(within(source.parentElement!).getByRole('button', { name: '从此处创建分支' }));
+    await user.click(screen.getByRole('button', { name: '创建分支' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('原会话权限或所选消息版本已变化');
   });
 
   it('keeps message bubbles free of edit and interrupted-continuation controls', async () => {
@@ -1800,7 +1935,24 @@ describe('Assistant durable tasks', () => {
     await waitFor(() => expect(view.scrollTop).toBe(100));
   });
 
-  it('restores the last reading position when switching back to a conversation', async () => {
+  it('keeps sending available when only older conversation history fails to load', async () => {
+    const newest = { ...message, task_id: undefined, content: '当前对话可读取' };
+    mockCommon({ conversations: [conversation] });
+    vi.mocked(portalApi.conversationMessages).mockImplementation(async (_id, cursor) => {
+      if (cursor) throw new ApiError({ message: 'older history unavailable', code: 'invalid_state', status: 409 });
+      return { items: [newest], next_cursor: 'older-page' };
+    });
+    const user = userEvent.setup();
+    renderPage();
+    expect(await screen.findByText(newest.content)).toBeInTheDocument();
+    const composer = await findReadyComposer();
+    await user.type(composer, '继续当前对话');
+    await user.click(screen.getByRole('button', { name: '加载更早消息' }));
+    expect(await screen.findByRole('button', { name: '重试加载更早消息' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
+  });
+
+  it('opens the latest messages when switching conversations, even after reading history', async () => {
     const side = { ...conversation, id: 'c7654321', is_main: false, title: '另一个会话' };
     const mainReply = { ...reply, task_id: undefined };
     const sideUser = { ...message, id: 'm2345678', conversation_id: side.id, task_id: undefined, content: '旁聊内容' };
@@ -1808,9 +1960,10 @@ describe('Assistant durable tasks', () => {
     mockCommon({ conversations: [conversation, side], messages: [message, mainReply], mainConversation: {
       status: 'ready', conversation_id: conversation.id, version: 1,
     } });
-    vi.mocked(portalApi.conversationMessages).mockImplementation(async (conversationID) => ({
-      items: conversationID === side.id ? [sideUser, sideReply] : [message, mainReply], next_cursor: null,
-    }));
+    let releaseSideMessages: (result: Awaited<ReturnType<typeof portalApi.conversationMessages>>) => void = () => {};
+    const sideMessages = new Promise<Awaited<ReturnType<typeof portalApi.conversationMessages>>>((resolve) => { releaseSideMessages = resolve; });
+    vi.mocked(portalApi.conversationMessages).mockImplementation(async (conversationID) => conversationID === side.id
+      ? sideMessages : { items: [message, mainReply], next_cursor: null });
     const user = userEvent.setup();
     renderPage();
     expect(await screen.findByText('你好！')).toBeInTheDocument();
@@ -1822,11 +1975,48 @@ describe('Assistant durable tasks', () => {
 
     await user.click(await screen.findByRole('button', { name: /另一个会话/ }));
     expect(await screen.findByRole('heading', { name: '另一个会话' })).toBeInTheDocument();
+    await act(async () => releaseSideMessages({ items: [sideUser, sideReply], next_cursor: null }));
+    expect(await screen.findByText(sideReply.content)).toBeInTheDocument();
+    await waitFor(() => expect(view.scrollTop).toBe(200));
     view.scrollTop = 30;
     fireEvent.scroll(view);
     await user.click(screen.getByRole('button', { name: /主会话/ }));
     expect(await screen.findByRole('heading', { name: '主会话' })).toBeInTheDocument();
-    await waitFor(() => expect(view.scrollTop).toBe(70));
+    await waitFor(() => expect(view.scrollTop).toBe(200));
+    expect(screen.queryByRole('button', { name: /回到最新消息/ })).not.toBeInTheDocument();
+  });
+
+  it('follows late message layout changes only while the reader is at the latest messages', async () => {
+    const observers = new Map<Element, () => void>();
+    vi.stubGlobal('ResizeObserver', class {
+      private readonly observed = new Set<Element>();
+      constructor(private readonly callback: () => void) {}
+      observe(element: Element) { this.observed.add(element); observers.set(element, this.callback); }
+      disconnect() { for (const element of this.observed) observers.delete(element); }
+    });
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
+    renderPage();
+    await screen.findByText(reply.content);
+
+    const view = document.querySelector<HTMLElement>('.conversation-view')!;
+    const list = view.querySelector<HTMLElement>('.message-list')!;
+    let height = 1000;
+    Object.defineProperties(view, {
+      scrollHeight: { configurable: true, get: () => height },
+      clientHeight: { configurable: true, value: 200 },
+    });
+    view.scrollTop = 800;
+    fireEvent.scroll(view);
+    await waitFor(() => expect(observers.has(list)).toBe(true));
+    height = 1200;
+    act(() => observers.get(list)?.());
+    expect(view.scrollTop).toBe(1200);
+
+    view.scrollTop = 300;
+    fireEvent.scroll(view);
+    height = 1500;
+    act(() => observers.get(list)?.());
+    expect(view.scrollTop).toBe(300);
   });
 
   it('keeps the jump-to-latest control outside the scrollable message area', async () => {
@@ -2361,6 +2551,87 @@ describe('Assistant durable tasks', () => {
     act(() => observer.notify(0.5));
     await waitFor(() => expect(observeReply).toHaveBeenCalledOnce(), { timeout: 1_500 });
     expect(observeReply).toHaveBeenCalledWith(task.id, completedReply.id, 4);
+  });
+
+  it('records a Task result read only after the exact published final message is visible', async () => {
+    const observers: { notify: (visible: boolean) => void }[] = [];
+    class ResultReadIntersectionObserver {
+      private target: Element | null = null;
+      constructor(private readonly callback: IntersectionObserverCallback) { observers.push(this); }
+      observe(target: Element) { this.target = target; }
+      disconnect() { this.target = null; }
+      notify(visible: boolean) {
+        if (!this.target) throw new Error('no observed message target');
+        const box = { height: visible ? 80 : 0, width: visible ? 120 : 0 };
+        this.callback([{ target: this.target, isIntersecting: visible, intersectionRatio: visible ? 0.5 : 0,
+          intersectionRect: box, boundingClientRect: { height: 120, width: 180 } } as IntersectionObserverEntry],
+          this as unknown as IntersectionObserver);
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', ResultReadIntersectionObserver);
+    const finalTask: Task = {
+      ...task, current_revision: 4, desired_revision: 4, result_message_pending: false, result_message_published: true,
+      outcome: { version: 1, state: 'published', kind: 'final', task_revision: 4, message_id: reply.id },
+    };
+    const recordRead = vi.spyOn(portalApi, 'recordConversationResultReadReceipt').mockResolvedValue();
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(finalTask);
+    renderPage();
+
+    await screen.findByText(reply.content);
+    await waitFor(() => expect(observers.length).toBeGreaterThan(0));
+    const observer = observers.at(-1);
+    if (!observer) throw new Error('no result visibility observer was created');
+    act(() => observer.notify(false));
+    await new Promise((resolve) => window.setTimeout(resolve, 750));
+    expect(recordRead).not.toHaveBeenCalled();
+
+    act(() => observer.notify(true));
+    await waitFor(() => expect(recordRead).toHaveBeenCalledOnce(), { timeout: 1_500 });
+    expect(recordRead).toHaveBeenCalledWith({
+      conversation_id: conversation.id, task_id: task.id, task_revision: 4, message_id: reply.id,
+    });
+  });
+
+  it('records result confirmation only after the user explicitly clicks the button', async () => {
+    const finalTask: Task = {
+      ...task, current_revision: 4, desired_revision: 4, result_message_pending: false, result_message_published: true,
+      outcome: { version: 1, state: 'published', kind: 'final', task_revision: 4, message_id: reply.id,
+        confirmation: { state: 'pending', confirmed_at: null } },
+    };
+    const capabilities = clientContract.capabilities.cloud_execution;
+    const confirmResult = vi.spyOn(portalApi, 'confirmConversationResult').mockResolvedValue();
+    const recordRead = vi.spyOn(portalApi, 'recordConversationResultReadReceipt').mockResolvedValue();
+    mockCommon({ conversations: [conversation], messages: [message, reply], capabilities: {
+      ...capabilities, supported_features: [...capabilities.supported_features, 'conversation_result_confirmations_v1'],
+    } });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(finalTask);
+    renderPage();
+
+    await screen.findByText(reply.content);
+    const confirmButton = await screen.findByRole('button', { name: '确认收到结果' });
+    expect(confirmResult).not.toHaveBeenCalled();
+    expect(recordRead).not.toHaveBeenCalled();
+    fireEvent.click(confirmButton);
+    await waitFor(() => expect(confirmResult).toHaveBeenCalledOnce());
+    expect(confirmResult).toHaveBeenCalledWith({
+      conversation_id: conversation.id, task_id: task.id, task_revision: 4, message_id: reply.id,
+    });
+    expect(await screen.findByText('已确认收到')).toBeInTheDocument();
+  });
+
+  it('does not treat a published stage reply as the final Task result read', async () => {
+    const stageTask: Task = {
+      ...task, current_revision: 4, desired_revision: 4, result_message_pending: false, result_message_published: true,
+      outcome: { version: 1, state: 'published', kind: 'stage', task_revision: 4, message_id: reply.id },
+    };
+    const recordRead = vi.spyOn(portalApi, 'recordConversationResultReadReceipt').mockResolvedValue();
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(stageTask);
+    renderPage();
+
+    await screen.findByText(reply.content);
+    expect(recordRead).not.toHaveBeenCalled();
   });
 
   it('does not offer a legacy Workbench observation action from Task Dynamics', async () => {
@@ -3328,6 +3599,7 @@ describe('Assistant durable tasks', () => {
     const selector = await screen.findByRole('combobox', { name: '选择 AI 模型' });
     await within(selector).findByRole('option', { name: /备用模型/ });
     await waitFor(() => expect(selector).toHaveValue(''));
+    expect(within(selector).getByRole('option', { name: '请选择模型' })).toBeInTheDocument();
     if (stale) await act(async () => { await view.client.invalidateQueries({ queryKey: ['model-connections'], refetchType: 'none' }); });
     const composer = await findReadyComposer();
     await user.type(composer, '查询最近的新闻');
@@ -4255,7 +4527,10 @@ describe('Assistant durable tasks', () => {
   it('replaces route thinking with the saved failure after a status refresh, without replaying an unknown call', async () => {
     const failed = failedConversationMessage({ content: '搜索今天的新闻' });
     const processing = { ...failed, routing_status: 'processing' as const, routing_failure_reason: undefined };
-    mockCommon({ conversations: [conversation], messages: [processing] });
+    const standard = clientContract.capabilities.cloud_execution;
+    mockCommon({ conversations: [conversation], messages: [processing], capabilities: {
+      ...standard, supported_features: [...standard.supported_features, 'conversation_auto_routing_v1', 'conversation_change_stream_v1'],
+    } });
     const messageList = vi.mocked(portalApi.conversationMessages);
     messageList.mockReset().mockResolvedValueOnce({ items: [processing], next_cursor: null })
       .mockResolvedValue({ items: [failed], next_cursor: null });
@@ -4268,6 +4543,8 @@ describe('Assistant durable tasks', () => {
     expect(await screen.findByRole('status', { name: 'Morde 正在思考' })).toBeInTheDocument();
     const originalArticle = await screen.findByRole('article', { name: '你的消息' });
     expect(originalArticle).toHaveAttribute('id', `conversation-message-${encodeURIComponent(failed.id)}`);
+    await waitFor(() => expect(taskEventStreams).toHaveLength(1));
+    await act(async () => { taskEventStreams[0]!.send('conversation.changed', {}); await new Promise((resolve) => setTimeout(resolve, 0)); });
     await waitFor(() => expect(messageList).toHaveBeenCalledTimes(2), { timeout: 5_000 });
 
     const failureRow = await screen.findByRole('group', { name: 'Morde 的消息处理状态' });
@@ -4546,7 +4823,10 @@ describe('Assistant durable tasks', () => {
 
   it('refreshes a stale retry check after an attempt fails again', async () => {
     const failed = failedConversationMessage();
-    mockCommon({ conversations: [conversation], messages: [failed] });
+    const standard = clientContract.capabilities.cloud_execution;
+    mockCommon({ conversations: [conversation], messages: [failed], capabilities: {
+      ...standard, supported_features: [...standard.supported_features, 'conversation_auto_routing_v1', 'conversation_change_stream_v1'],
+    } });
     const eligibility = vi.mocked(portalApi.conversationMessageRetryEligibility);
     eligibility.mockResolvedValueOnce({ retry_eligible: false, retry_reason: 'route_not_failed' })
       .mockResolvedValue({ retry_eligible: true, retry_reason: 'retry_available' });
@@ -4555,6 +4835,8 @@ describe('Assistant durable tasks', () => {
 
     const row = await screen.findByRole('group', { name: 'Morde 的消息处理状态' });
     expect(await within(row).findByText(/服务端确认这条消息当前不再处于失败状态/)).toBeInTheDocument();
+    await waitFor(() => expect(taskEventStreams).toHaveLength(1));
+    await act(async () => { taskEventStreams[0]!.send('conversation.changed', {}); await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(await within(row).findByRole('button', { name: '重新处理这条消息' }, { timeout: 6000 })).toBeEnabled();
     expect(eligibility).toHaveBeenCalledTimes(2);
     expect(retry).not.toHaveBeenCalled();
@@ -4562,8 +4844,15 @@ describe('Assistant durable tasks', () => {
 
   it('refreshes the message when the retry check sees a newer routed state', async () => {
     const failed = failedConversationMessage();
-    mockCommon({ conversations: [conversation], messages: [failed] });
+    const standard = clientContract.capabilities.cloud_execution;
+    mockCommon({ conversations: [conversation], messages: [failed], capabilities: {
+      ...standard, supported_features: [...standard.supported_features, 'conversation_auto_routing_v1', 'conversation_change_stream_v1'],
+    } });
     vi.mocked(portalApi.conversationMessages)
+      .mockResolvedValueOnce({ items: [failed], next_cursor: null })
+      // The retry-eligibility response can arrive before the change stream is
+      // established. Keep one stale snapshot so the test can verify the stream
+      // refresh, then return the newer routed state.
       .mockResolvedValueOnce({ items: [failed], next_cursor: null })
       .mockResolvedValue({ items: [{ ...failed, routing_status: 'routed', routing_failure_reason: undefined }], next_cursor: null });
     vi.mocked(portalApi.conversationMessageRetryEligibility)
@@ -4571,8 +4860,10 @@ describe('Assistant durable tasks', () => {
     const retry = vi.spyOn(portalApi, 'retryConversationMessageProcessing');
     renderPage();
 
-    expect(await screen.findByRole('group', { name: 'Morde 的消息处理状态' })).toBeInTheDocument();
+    await waitFor(() => expect(taskEventStreams).toHaveLength(1));
+    await act(async () => { taskEventStreams[0]!.send('conversation.changed', {}); await new Promise((resolve) => setTimeout(resolve, 0)); });
     await waitFor(() => expect(screen.queryByRole('group', { name: 'Morde 的消息处理状态' })).not.toBeInTheDocument(), { timeout: 6000 });
+    expect(portalApi.conversationMessages).toHaveBeenCalledTimes(3);
     expect(retry).not.toHaveBeenCalled();
   });
 
@@ -4687,6 +4978,146 @@ describe('Assistant durable tasks', () => {
     expect(within(article).queryByRole('status')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '重新处理这条消息' })).not.toBeInTheDocument();
   });
+
+  it.each([
+    ['partial_reply_interrupted', '回复已中断', '已显示的内容可能不完整'],
+    ['privacy_context_reset_required', '需要新建会话', '当前会话无法继续处理新消息'],
+  ])('explains %s without retrying the old message or forking its history', async (reason, title, detail) => {
+    const failed = failedConversationMessage({ routing_failure_reason: reason });
+    const visiblePart = { ...reply, id: 'm3333333', sequence: 3, task_id: undefined,
+      content: '已展示的部分内容', output_status: 'interrupted' } as ConversationMessage;
+    mockCommon({ conversations: [conversation], messages: [failed, visiblePart], tasks: [] });
+    const retry = vi.spyOn(portalApi, 'retryConversationMessageProcessing');
+    renderPage();
+
+    const row = await screen.findByRole('group', { name: 'Morde 的消息处理状态' });
+    expect(row).toHaveTextContent(title);
+    expect(row).toHaveTextContent(detail);
+    expect(row).toHaveTextContent('新建');
+    expect(within(row).queryByRole('button', { name: /重试|重新处理|重新检查/u })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '继续生成' })).not.toBeInTheDocument();
+    expect(await screen.findByText('已展示的部分内容')).toBeInTheDocument();
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('shows a blocked Task delivery without exposing its result or approval actions', async () => {
+    const privateReply = { ...reply, content: '不应显示的任务结果' };
+    const blockedSummary: TaskSummary = { ...task, conversation_delivery_blocked_reason: 'privacy_context_blocked' };
+    mockCommon({ conversations: [conversation], messages: [message, privateReply], tasks: [blockedSummary] });
+    // A stale detail cache must not override the newer blocked list projection.
+    vi.spyOn(portalApi, 'task').mockResolvedValue({ ...task, result: '不应显示的任务结果' });
+    renderPage();
+
+    expect((await screen.findAllByText(/会话因隐私设置变化而中断/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText('不应显示的任务结果')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '复制 Morde 回复' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+
+    const detail = await findTaskActivity(task.id);
+    expect(within(detail).getByRole('status')).toHaveTextContent('任务结果未投递到聊天');
+    expect(within(detail).getByRole('status')).toHaveTextContent('新建空白会话');
+    expect(within(detail).queryByText('不应显示的任务结果')).not.toBeInTheDocument();
+    expect(within(detail).queryByRole('button', { name: /允许|拒绝/u })).not.toBeInTheDocument();
+  });
+
+  it('refreshes an unlinked conversation result when a Task status event arrives', async () => {
+    const running = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 3 };
+    const unlinkedReply = { ...reply, task_id: undefined, related_task_id: undefined, content: '旧的敏感汇总' };
+    mockCommon({ conversations: [conversation], messages: [message, unlinkedReply] });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [running], next_cursor: null, pending_count: 0 });
+    vi.mocked(portalApi.task).mockResolvedValue(running);
+    renderPage();
+    expect(await screen.findByText('旧的敏感汇总')).toBeInTheDocument();
+    await waitFor(() => expect(taskEventStreams.some((stream) => taskEventStreamIDs(stream).includes(task.id))).toBe(true));
+
+    const blocked = { ...running, event_sequence: 4, conversation_delivery_blocked_reason: 'privacy_context_blocked' as const };
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [blocked], next_cursor: null, pending_count: 0 });
+    vi.mocked(portalApi.conversationMessages).mockResolvedValue({
+      items: [message, { ...unlinkedReply, content: '部分任务内容暂不可查看。请新建空白会话。' }], next_cursor: null,
+    });
+    const stream = taskEventStreams.find((item) => taskEventStreamIDs(item).includes(task.id));
+    await act(async () => { stream?.send('task.status', { task_id: task.id, sequence: 4, payload: {} }); });
+
+    await waitFor(() => expect(screen.queryByText('旧的敏感汇总')).not.toBeInTheDocument(), { timeout: 3_000 });
+    expect(await screen.findByText('部分任务内容暂不可查看。请新建空白会话。')).toBeInTheDocument();
+  });
+
+  it('keeps old replies hidden while a blocked Task waits for a safe conversation read', async () => {
+    const running = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 3 };
+    const oldReply = { ...reply, task_id: undefined, related_task_id: undefined, content: '延迟返回的敏感汇总' };
+    mockCommon({ conversations: [conversation], messages: [message, oldReply] });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [running], next_cursor: null, pending_count: 0 });
+    vi.mocked(portalApi.task).mockResolvedValue(running);
+    renderPage();
+    expect(await screen.findByText('延迟返回的敏感汇总')).toBeInTheDocument();
+    await waitFor(() => expect(taskEventStreams.some((stream) => taskEventStreamIDs(stream).includes(task.id))).toBe(true));
+
+    let releaseOld!: (page: Awaited<ReturnType<typeof portalApi.conversationMessages>>) => void;
+    const oldRead = new Promise<Awaited<ReturnType<typeof portalApi.conversationMessages>>>((resolve) => { releaseOld = resolve; });
+    const safeReply = { ...oldReply, content: '安全快照已更新' };
+    vi.mocked(portalApi.conversationMessages).mockImplementationOnce(() => oldRead)
+      .mockResolvedValue({ items: [message, safeReply], next_cursor: null });
+    const blocked = { ...running, event_sequence: 4, conversation_delivery_blocked_reason: 'privacy_context_blocked' as const };
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [blocked], next_cursor: null, pending_count: 0 });
+    await act(async () => { taskEventStreams.find((item) => taskEventStreamIDs(item).includes(task.id))?.send(
+      'task.status', { task_id: task.id, sequence: 4, payload: {} }); });
+    await waitFor(() => expect(screen.queryByText('延迟返回的敏感汇总')).not.toBeInTheDocument());
+    expect(screen.getAllByText(message.content).length).toBeGreaterThan(0);
+    await act(async () => { releaseOld({ items: [message, oldReply], next_cursor: null }); });
+    expect(screen.queryByText('延迟返回的敏感汇总')).not.toBeInTheDocument();
+    expect(await screen.findByText('安全快照已更新')).toBeInTheDocument();
+  });
+
+  it('keeps old replies hidden when the blocked conversation refresh fails', async () => {
+    const blocked = { ...task, status: 'running' as const, finished_at: null, event_sequence: 4,
+      conversation_delivery_blocked_reason: 'privacy_context_blocked' as const };
+    const oldReply = { ...reply, task_id: undefined, related_task_id: undefined, content: '不可重新显示的敏感汇总' };
+    mockCommon({ conversations: [conversation], messages: [message, oldReply], tasks: [blocked] });
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [blocked], next_cursor: null, pending_count: 0 });
+    vi.mocked(portalApi.conversationMessages).mockResolvedValueOnce({ items: [message, oldReply], next_cursor: null })
+      .mockRejectedValue(new Error('synthetic offline'));
+    renderPage();
+    expect((await screen.findAllByText(/会话因隐私设置变化而中断/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText('不可重新显示的敏感汇总')).not.toBeInTheDocument();
+    expect(screen.getAllByText(message.content).length).toBeGreaterThan(0);
+  });
+
+  it('keeps a known privacy block when an older Task snapshot arrives later', async () => {
+    const running = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 3 };
+    const blocked = { ...running, event_sequence: 4, conversation_delivery_blocked_reason: 'privacy_context_blocked' as const };
+    const privateReply = { ...reply, content: '旧任务内容不可恢复显示' };
+    mockCommon({ conversations: [conversation], messages: [message, privateReply], tasks: [blocked] });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [blocked], next_cursor: null, pending_count: 0 });
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    renderPage();
+    expect((await screen.findAllByText(/会话因隐私设置变化而中断/)).length).toBeGreaterThan(0);
+    await waitFor(() => expect(taskEventStreams.some((stream) => taskEventStreamIDs(stream).includes(task.id))).toBe(true));
+    vi.mocked(portalApi.task).mockResolvedValue({ ...running, event_sequence: 5 });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [running], next_cursor: null, pending_count: 0 });
+    await act(async () => { taskEventStreams.find((stream) => taskEventStreamIDs(stream).includes(task.id))?.send(
+      'task.status', { task_id: task.id, sequence: 5, payload: {} }); });
+    await waitFor(() => expect(portalApi.task).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText('旧任务内容不可恢复显示')).not.toBeInTheDocument();
+    expect((await screen.findAllByText(/会话因隐私设置变化而中断/)).length).toBeGreaterThan(0);
+  });
+
+  it('refreshes a completed Task and its conversation while the page stays open', async () => {
+    const completed = { ...task, event_sequence: 3 };
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
+    vi.mocked(portalApi.task).mockResolvedValue(completed);
+    renderPage();
+    expect(await screen.findByText(reply.content)).toBeInTheDocument();
+    vi.mocked(portalApi.task).mockResolvedValue({ ...completed, event_sequence: 4,
+      conversation_delivery_blocked_reason: 'privacy_context_blocked' });
+    vi.mocked(portalApi.conversationMessages).mockResolvedValue({ items: [message,
+      { ...reply, content: '已更新的安全回复' }], next_cursor: null });
+    await waitFor(() => expect(screen.queryByText(reply.content)).not.toBeInTheDocument(), { timeout: 8_000 });
+    expect((await screen.findAllByText(/会话因隐私设置变化而中断/)).length).toBeGreaterThan(0);
+  }, 10_000);
 
   it('deduplicates a snapshot against the same committed conversation message', () => {
     const merged = mergeTaskAssistantMessage([reply], asLegacyTask({
@@ -5236,6 +5667,8 @@ describe('Assistant durable tasks', () => {
         sha256: 'a'.repeat(64), verified: true, batch_item_id: null, batch_attempt: 1, created_at: timestamp }],
     } satisfies Task;
     mockCommon({ conversations: [conversation], messages: [privateMessage] });
+    vi.spyOn(portalApi, 'myAgentWorkspace').mockResolvedValue({ id: 'w1234567', root_path: '~/workspace', state: 'ready' });
+    vi.spyOn(portalApi, 'agentWorkspaceEntries').mockResolvedValue({ workspace_id: 'w1234567', path: '', entries: [] });
     const readMessages = vi.mocked(portalApi.conversationMessages);
     vi.mocked(portalApi.task).mockResolvedValue(restrictedTask);
     const user = userEvent.setup();
@@ -5247,8 +5680,9 @@ describe('Assistant durable tasks', () => {
     expect(await screen.findByRole('link', { name: '下载消息附件 1' })).toBeInTheDocument();
     expect(await screen.findByText('受限任务成果')).toBeInTheDocument();
 
+    let finishRetry: ((page: Awaited<ReturnType<typeof portalApi.conversationMessages>>) => void) | undefined;
     readMessages.mockRejectedValueOnce(new ApiError({ message: 'Conversation access was revoked', code: 'not_found', status: 404 }))
-      .mockResolvedValueOnce({ items: [privateMessage], next_cursor: null });
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRetry = resolve; }));
     await act(async () => { await client.invalidateQueries({ queryKey: ['conversation-messages', conversation.id], exact: true }); });
     await waitFor(() => expect(client.getQueryState(['conversation-messages', conversation.id])?.status).toBe('error'));
     expect(within(document.querySelector('.conversation-view')!).getByRole('alert')).toHaveTextContent('当前对话内容暂不可访问。');
@@ -5256,9 +5690,22 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByRole('link', { name: '下载消息附件 1' })).not.toBeInTheDocument();
     expect(screen.queryByText('受限任务成果')).not.toBeInTheDocument();
     expect(screen.queryByText('private/report.md')).not.toBeInTheDocument();
+    act(() => window.dispatchEvent(new CustomEvent('morde:api-network-recovered')));
+    const composer = await findReadyComposer();
+    await user.type(composer, '恢复访问后发送');
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(screen.getByText('当前对话暂不可访问，恢复后才能发送。输入内容会保留。')).toBeInTheDocument();
+    fireEvent.submit(composer.closest('form')!);
+    expect(portalApi.acceptConversationMessage).not.toHaveBeenCalled();
+    expect(composer).toHaveValue('恢复访问后发送');
 
     await user.click(screen.getByRole('button', { name: '重试读取对话' }));
+    await waitFor(() => expect(finishRetry).toBeTypeOf('function'));
+    expect(screen.queryByText('受限会话消息正文')).not.toBeInTheDocument();
+    await act(async () => { finishRetry!({ items: [privateMessage], next_cursor: null }); });
     expect(await screen.findByText('受限会话消息正文')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled());
+    expect(composer).toHaveValue('恢复访问后发送');
     await user.click(screen.getByRole('button', { name: '文件' }));
     expect(await screen.findByRole('link', { name: '下载消息附件 1' })).toBeInTheDocument();
   });
@@ -5283,6 +5730,267 @@ describe('Assistant durable tasks', () => {
     expect(screen.getByRole('link', { name: '下载消息附件 1' })).toBeInTheDocument();
     expect(screen.queryByText('当前对话内容暂不可访问。')).not.toBeInTheDocument();
   });
+
+  it.each([
+    ['service error', new ApiError({ message: 'internal detail', code: 'invalid_state', status: 409 })],
+    ['network failure', new TypeError('Failed to fetch')],
+  ])('keeps the message error visible while retrying a %s', async (_label, failure) => {
+    mockCommon({ conversations: [conversation] });
+    let finishRetry: ((page: Awaited<ReturnType<typeof portalApi.conversationMessages>>) => void) | undefined;
+    vi.mocked(portalApi.conversationMessages).mockRejectedValueOnce(failure)
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRetry = resolve; }));
+    const user = userEvent.setup();
+    renderPage();
+
+    const failureCard = await screen.findByRole('alert', { name: '消息读取失败' });
+    expect(failureCard).toHaveTextContent('暂时无法读取消息');
+    expect(failureCard).not.toHaveTextContent('internal detail');
+    await user.click(within(failureCard).getByRole('button', { name: '重试读取消息' }));
+    expect(screen.getByRole('alert', { name: '消息读取失败' })).toBeInTheDocument();
+    expect(screen.queryByText('正在加载消息…')).not.toBeInTheDocument();
+    await waitFor(() => expect(finishRetry).toBeTypeOf('function'));
+    await act(async () => { finishRetry!({ items: [{ ...message, task_id: undefined, content: '消息已恢复' }], next_cursor: null }); });
+    expect(await screen.findByText('消息已恢复')).toBeInTheDocument();
+    expect(screen.queryByRole('alert', { name: '消息读取失败' })).not.toBeInTheDocument();
+  });
+
+  it('keeps cached messages visible with a stable error during a failed refresh', async () => {
+    const cached = { ...message, content: '先前已读取的消息' };
+    mockCommon({ conversations: [conversation], messages: [cached] });
+    const readMessages = vi.mocked(portalApi.conversationMessages);
+    const { client } = renderPage();
+    expect(await screen.findByText(cached.content)).toBeInTheDocument();
+    readMessages.mockRejectedValueOnce(new ApiError({ message: 'internal detail', code: 'invalid_state', status: 409 }));
+    await act(async () => { await client.invalidateQueries({ queryKey: ['conversation-messages', conversation.id], exact: true }); });
+    expect(screen.getByText(cached.content)).toBeInTheDocument();
+    expect(await screen.findByRole('alert', { name: '消息读取失败' })).toHaveTextContent('当前显示最近一次读取的消息。');
+    expect(screen.queryByText('当前状态不允许此操作')).not.toBeInTheDocument();
+  });
+
+  it('blocks message submission while conversation reading fails and preserves the draft until recovery', async () => {
+    const cached = { ...message, task_id: undefined, content: '先前已读取的消息' };
+    mockCommon({ conversations: [conversation], messages: [cached] });
+    const readMessages = vi.mocked(portalApi.conversationMessages);
+    const accept = vi.mocked(portalApi.acceptConversationMessage);
+    const user = userEvent.setup();
+    const { client } = renderPage();
+    expect(await screen.findByText(cached.content)).toBeInTheDocument();
+    const composer = await findReadyComposer();
+    await user.type(composer, '读取恢复后再发送');
+
+    let finishRetry: ((page: Awaited<ReturnType<typeof portalApi.conversationMessages>>) => void) | undefined;
+    readMessages.mockRejectedValueOnce(new ApiError({ message: 'read failed', code: 'invalid_state', status: 409 }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRetry = resolve; }));
+    await act(async () => { await client.invalidateQueries({ queryKey: ['conversation-messages', conversation.id], exact: true }); });
+    const notice = await screen.findByRole('alert', { name: '消息读取失败' });
+    expect(screen.getByText(cached.content)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(screen.getByText('消息暂时无法读取，恢复后才能发送。输入内容会保留。')).toBeInTheDocument();
+    await user.keyboard('{Enter}');
+    fireEvent.submit(composer.closest('form')!);
+    expect(accept).not.toHaveBeenCalled();
+    expect(composer).toHaveValue('读取恢复后再发送');
+
+    await user.click(within(notice).getByRole('button', { name: '重试读取消息' }));
+    await waitFor(() => expect(finishRetry).toBeTypeOf('function'));
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(composer).toHaveValue('读取恢复后再发送');
+    await act(async () => { finishRetry!({ items: [cached], next_cursor: null }); });
+    await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled());
+    expect(composer).toHaveValue('读取恢复后再发送');
+    await user.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(accept).toHaveBeenCalledOnce());
+    expect(accept.mock.calls[0]?.[1].content).toBe('读取恢复后再发送');
+  });
+
+  it('blocks sending when the first conversation read fails without cached messages', async () => {
+    mockCommon({ conversations: [conversation] });
+    vi.mocked(portalApi.conversationMessages).mockRejectedValueOnce(new ApiError({ message: 'read failed', code: 'invalid_state', status: 409 }));
+    const accept = vi.mocked(portalApi.acceptConversationMessage);
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByRole('alert', { name: '消息读取失败' });
+    const composer = await findReadyComposer();
+    await user.type(composer, '需要保留的输入');
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    fireEvent.submit(composer.closest('form')!);
+    expect(accept).not.toHaveBeenCalled();
+    expect(composer).toHaveValue('需要保留的输入');
+  });
+
+  it('only blocks sending in the conversation whose messages failed to load', async () => {
+    const side = { ...conversation, id: 'c7654321', is_main: false, title: '可用的旁聊' };
+    mockCommon({ conversations: [conversation, side] });
+    vi.mocked(portalApi.conversationMessages).mockImplementation(async (id) => {
+      if (id === conversation.id) throw new ApiError({ message: 'read failed', code: 'invalid_state', status: 409 });
+      return { items: [], next_cursor: null };
+    });
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByRole('alert', { name: '消息读取失败' });
+    await user.click(await screen.findByRole('button', { name: /可用的旁聊/ }));
+    await screen.findByRole('heading', { name: '可用的旁聊' });
+    const composer = await findReadyComposer();
+    await user.type(composer, '在旁聊继续');
+    await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled());
+  });
+
+  it('does not treat a local message update as a successful server read', async () => {
+    mockCommon({ conversations: [conversation] });
+    vi.mocked(portalApi.conversationMessages).mockRejectedValueOnce(new ApiError({ message: 'read failed', code: 'invalid_state', status: 409 }));
+    const user = userEvent.setup();
+    const { client } = renderPage();
+    expect(await screen.findByRole('alert', { name: '消息读取失败' })).toBeInTheDocument();
+    act(() => client.setQueryData(['conversation-messages', conversation.id], {
+      pages: [{ items: [{ ...message, task_id: undefined, content: '本机待确认的消息' }], next_cursor: null }], pageParams: [undefined],
+    }));
+    expect(await screen.findByText('本机待确认的消息')).toBeInTheDocument();
+    expect(screen.getByRole('alert', { name: '消息读取失败' })).toBeInTheDocument();
+    const composer = await findReadyComposer();
+    await user.type(composer, '不应因为本机更新而发送');
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+  });
+
+  it('refreshes a direct reply from the shared event stream without waiting for polling', async () => {
+    const pending = { ...message, task_id: undefined, content: '123123', routing_status: 'processing' } as ConversationMessage;
+    const directReply = { ...reply, task_id: undefined, content: '请说明你希望我做什么。' } as ConversationMessage;
+    const standard = clientContract.capabilities.cloud_execution;
+    mockCommon({ conversations: [conversation], messages: [pending], capabilities: {
+      ...standard, supported_features: [...standard.supported_features, 'conversation_auto_routing_v1', 'conversation_change_stream_v1'],
+    } });
+    let ready = false;
+    const readMessages = vi.mocked(portalApi.conversationMessages).mockImplementation(async () => ({
+      items: ready ? [{ ...pending, routing_status: 'routed' }, directReply] : [pending], next_cursor: null,
+    }));
+    const fallbackFetch = globalThis.fetch;
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let streamURL: URL | undefined;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.origin);
+      if (url.pathname === '/api/tasks/events/stream') {
+        streamURL = url;
+        return Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }),
+          { headers: { 'Content-Type': 'text/event-stream' } }));
+      }
+      return fallbackFetch(input, init);
+    });
+    renderPage();
+    await screen.findByText('123123');
+    await waitFor(() => expect(stream).toBeDefined());
+    expect(streamURL?.searchParams.get('conversation_id')).toBe(conversation.id);
+    expect(streamURL?.searchParams.get('ids')).toBe('');
+    const previousReads = readMessages.mock.calls.length;
+    ready = true;
+    await act(async () => {
+      stream?.enqueue(new TextEncoder().encode('event: conversation.changed\ndata: {}\n\n'));
+    });
+    expect(await screen.findByText(directReply.content, {}, { timeout: 3_000 })).toBeInTheDocument();
+    expect(readMessages.mock.calls.length).toBeGreaterThan(previousReads);
+  });
+
+  it('refreshes again when a conversation change arrives during its initial read', async () => {
+    const pending = { ...message, task_id: undefined, content: '123123', routing_status: 'processing' } as ConversationMessage;
+    const directReply = { ...reply, task_id: undefined, content: '读取期间完成的回复' } as ConversationMessage;
+    const standard = clientContract.capabilities.cloud_execution;
+    mockCommon({ conversations: [conversation], messages: [pending], capabilities: {
+      ...standard, supported_features: [...standard.supported_features, 'conversation_auto_routing_v1', 'conversation_change_stream_v1'],
+    } });
+    let finishInitialRead: ((value: { items: ConversationMessage[]; next_cursor: null }) => void) | undefined;
+    const readMessages = vi.mocked(portalApi.conversationMessages)
+      .mockImplementationOnce(() => new Promise((resolve) => { finishInitialRead = resolve; }))
+      .mockResolvedValue({ items: [{ ...pending, routing_status: 'routed' }, directReply], next_cursor: null });
+    const fallbackFetch = globalThis.fetch;
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.origin);
+      if (url.pathname === '/api/tasks/events/stream') {
+        return Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }),
+          { headers: { 'Content-Type': 'text/event-stream' } }));
+      }
+      return fallbackFetch(input, init);
+    });
+    renderPage();
+    await waitFor(() => expect(stream).toBeDefined());
+    await waitFor(() => expect(finishInitialRead).toBeDefined());
+    await act(async () => {
+      stream?.enqueue(new TextEncoder().encode('event: conversation.changed\ndata: {}\n\n'));
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      finishInitialRead?.({ items: [pending], next_cursor: null });
+    });
+    expect(await screen.findByText(directReply.content, {}, { timeout: 3_000 })).toBeInTheDocument();
+    expect(readMessages.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it('stops reconnecting when the server does not support the task event stream', async () => {
+    const running = { ...task, status: 'running' as const, result: null, finished_at: null };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [running], next_cursor: null, pending_count: 0 });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(running);
+    const fallbackFetch = globalThis.fetch;
+    let streamRequests = 0;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.origin);
+      if (url.pathname === '/api/tasks/events/stream') {
+        streamRequests++;
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }
+      return fallbackFetch(input, init);
+    });
+    renderPage();
+    await waitFor(() => expect(streamRequests).toBe(1));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 3_500)); });
+    expect(streamRequests).toBe(1);
+  }, 8_000);
+
+  it('reconnects after a temporary event stream failure and refreshes the conversation on a new event', async () => {
+    const running = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 3 };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [running], next_cursor: null, pending_count: 0 });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(running);
+    const readMessages = vi.mocked(portalApi.conversationMessages);
+    const fallbackFetch = globalThis.fetch;
+    let streamRequests = 0;
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.origin);
+      if (url.pathname === '/api/tasks/events/stream') {
+        streamRequests++;
+        if (streamRequests === 1) return Promise.resolve(new Response(null, { status: 503 }));
+        return Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }),
+          { headers: { 'Content-Type': 'text/event-stream' } }));
+      }
+      return fallbackFetch(input, init);
+    });
+    renderPage();
+    await waitFor(() => expect(streamRequests).toBe(2), { timeout: 6_000 });
+    const previousReads = readMessages.mock.calls.length;
+    await act(async () => {
+      stream?.enqueue(new TextEncoder().encode(`event: task.message\ndata: ${JSON.stringify({ task_id: running.id, sequence: 4 })}\n\n`));
+    });
+    await waitFor(() => expect(readMessages.mock.calls.length).toBeGreaterThan(previousReads), { timeout: 3_000 });
+  }, 10_000);
+
+  it('refreshes the task snapshot when the event cursor has expired', async () => {
+    const running = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 3 };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [running], next_cursor: null, pending_count: 0 });
+    const readTask = vi.spyOn(portalApi, 'task').mockResolvedValue(running);
+    const fallbackFetch = globalThis.fetch;
+    let streamRequests = 0;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.origin);
+      if (url.pathname === '/api/tasks/events/stream') {
+        streamRequests++;
+        if (streamRequests === 1) return Promise.resolve(new Response(null, { status: 410 }));
+        return Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start() {} }),
+          { headers: { 'Content-Type': 'text/event-stream' } }));
+      }
+      return fallbackFetch(input, init);
+    });
+    renderPage();
+    await waitFor(() => expect(streamRequests).toBe(2), { timeout: 6_000 });
+    expect(readTask.mock.calls.length).toBeGreaterThanOrEqual(2);
+  }, 10_000);
 
   it('accepts a message even when the runtime is stopping', async () => {
     mockCommon({ conversations: [conversation] });
@@ -5434,7 +6142,8 @@ describe('Assistant durable tasks', () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     await waitFor(() => expect(taskEventStreams).toHaveLength(2));
-    expect(taskEventStreams[1]!.url).toBe(`/api/tasks/${task.id}/events?after=3`);
+    expect(taskEventStreamIDs(taskEventStreams[1]!)).toEqual([task.id]);
+    expect(taskEventStreamAfter(taskEventStreams[1]!)).toEqual({ [task.id]: 3 });
     expect([...activity.querySelectorAll<HTMLElement>('[data-task-step-id]')].map(row => row.dataset.taskStepId))
       .toEqual(['s0000001', 's0000002', 's0000003']);
   });
@@ -6849,6 +7558,125 @@ describe('Assistant durable tasks', () => {
     expect(evidence).toHaveTextContent('结论 通');
   });
 
+  it('offers an explicit candidate action only for a published, validated personal Task result', async () => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。' };
+    const finished: Task = { ...task, conversation_target: { kind: 'personal', conversation_id: conversation.id },
+      status: 'completed', current_revision: 0, desired_revision: 0, event_sequence: 9,
+      result: terminalReply.content, validation: { state: 'PASS' }, result_message_published: true,
+      validation_detail: { task_revision: 0, event_sequence: 9, result_sha256: 'a'.repeat(64),
+        claims: [{ claim_id: 'claim-final', start_byte: 0, end_byte: 15,
+          evidence_refs: [{ kind: 'result', id: task.id, task_revision: 0, sequence: 9 }],
+          source_location_state: 'mapped', source_location_ids: ['source-final'] }],
+        source_locations: [{ id: 'source-final', kind: 'workspace_file', workspace_id: 'w1234567', path: 'docs/checks.md',
+          revision: 1, state: 'immutable_workspace_revision', content_sha256: 'b'.repeat(64) }] },
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply], tasks: [finished] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(finished);
+    const createCandidate = vi.spyOn(portalApi, 'createTaskExperienceSkillCandidate').mockResolvedValue({ object: {
+      object_type: 'skill_candidate', object_id: 'sk_candidate1', revision: 1,
+      body: { scope: 'personal', status: 'candidate', name: '已验证任务方法', description: '来自任务', content: '先检查回归。',
+        source: { kind: 'task_validation_result', task_id: task.id, conversation_id: conversation.id, task_revision: 0,
+          result_sequence: 9, result_sha256: 'a'.repeat(64), message_id: terminalReply.id, claim_id: 'claim-final', shadow_version: 1 } },
+    } });
+    const user = userEvent.setup();
+    renderPage();
+    await openTaskDynamics();
+    const detail = await findTaskActivity(task.id);
+    const candidate = within(detail).getByRole('region', { name: '保存可复用方法' });
+    expect(candidate).toHaveTextContent('选择一条已核验结论');
+    await user.click(within(candidate).getByRole('button', { name: '生成技能候选' }));
+    await waitFor(() => expect(createCandidate).toHaveBeenCalledWith(task.id, 'claim-final', expect.any(String)));
+    expect(await within(candidate).findByRole('link', { name: '去审阅候选' })).toHaveAttribute('href', '/personal?section=skills');
+    expect(within(candidate).getByRole('status')).toHaveTextContent('候选已保存，尚未启用。');
+  });
+
+  it('keeps the Task view independent from a current formal reply', async () => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。' };
+    const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply] });
+    vi.mocked(portalApi.task).mockResolvedValue(finished);
+    renderPage();
+
+    expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
+    const activity = await findTaskActivity(task.id);
+    expect(screen.getByRole('heading', { name: conversation.title })).toBeInTheDocument();
+    expect(activity.closest('#assistant-task-panel .task-panel-detail')).not.toBeNull();
+    await waitFor(() => expect(portalApi.taskActivityPage).toHaveBeenCalledWith(
+      task.id, { scope: 'unassigned' }, {}, expect.anything(),
+    ));
+  });
+
+  it('keeps a formal outcome without a Task ID in the current conversation', async () => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。', task_id: undefined, related_task_id: undefined };
+    const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply] });
+    vi.mocked(portalApi.task).mockResolvedValue(finished);
+    renderPage();
+
+    expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
+    expect(await findTaskActivity(task.id)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: conversation.title })).toBeInTheDocument();
+    await waitFor(() => expect(portalApi.taskActivityPage).toHaveBeenCalledWith(
+      task.id, { scope: 'unassigned' }, {}, expect.anything(),
+    ));
+  });
+
+  it('keeps a reply with a related Task ID in the current conversation', async () => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。', task_id: undefined, related_task_id: task.id };
+    const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply] });
+    vi.mocked(portalApi.task).mockResolvedValue(finished);
+    renderPage();
+
+    expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
+    expect(await findTaskActivity(task.id)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: conversation.title })).toBeInTheDocument();
+    await waitFor(() => expect(portalApi.taskActivityPage).toHaveBeenCalledWith(
+      task.id, { scope: 'unassigned' }, {}, expect.anything(),
+    ));
+  });
+
+  it.each([
+    'stale outcome revision', 'pending Task revision', 'different outcome message ID',
+    'foreign owner', 'different conversation', 'conflicting message source',
+  ] as const)('keeps the conversation reply free of a Task link for a %s', async (mismatch) => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。', task_id: undefined, related_task_id: undefined,
+      ...(mismatch === 'conflicting message source' ? { sources: [{ user_message_id: message.id, task_id: 'q7654322',
+        task_revision: 0, event_sequence: 1, content: '另一任务的结果' }] } : {}) };
+    const finished: Task = { ...task, status: 'completed',
+      owner_id: mismatch === 'foreign owner' ? 'u7654322' : task.owner_id,
+      conversation_id: mismatch === 'different conversation' ? 'c7654322' : conversation.id,
+      current_revision: 0, desired_revision: mismatch === 'pending Task revision' ? 1 : 0,
+      outcome: { version: 1, state: 'published',
+        task_revision: mismatch === 'stale outcome revision' ? 1 : 0, kind: 'final',
+        message_id: mismatch === 'different outcome message ID' ? 'm1234568' : terminalReply.id } };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply] });
+    vi.mocked(portalApi.task).mockResolvedValue(finished);
+    renderPage();
+
+    expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
+  });
+
+  it('does not add a Task link when multiple outcomes claim the same message', async () => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。', task_id: undefined, related_task_id: undefined };
+    const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
+    const duplicate: Task = { ...finished, id: 'q7654322', objective: '另一个任务声称同一结果' };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply], tasks: [finished, duplicate] });
+    vi.mocked(portalApi.task).mockImplementation(async (id) => id === finished.id ? finished : duplicate);
+    renderPage();
+
+    expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
+  });
+
   it('shows pending validation without converting a client observation into a pass', async () => {
     const terminalReply: ConversationMessage = { ...reply, content: '我记录了你的界面观察。' };
     const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
@@ -6879,6 +7707,7 @@ describe('Assistant durable tasks', () => {
 
     await screen.findByText(reply.content);
     expect(screen.queryByText('查看来源', { selector: 'summary' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
   });
 
   it.each(['wrong revision', 'future event', 'different reply'] as const)(
@@ -7227,18 +8056,20 @@ describe('Assistant durable tasks', () => {
     expect(readTask).toHaveBeenCalledWith(historicalTask.id);
   });
 
-  it('prioritizes the open task when more than four event streams are active', async () => {
-    const items = Array.from({ length: 5 }, (_, index) => ({ ...task, id: `q${String(index + 1).padStart(7, '0')}`,
+  it('prioritizes the open task in the shared event stream when more than eight tasks are active', async () => {
+    const items = Array.from({ length: 9 }, (_, index) => ({ ...task, id: `q${String(index + 1).padStart(7, '0')}`,
       objective: `任务 ${index + 1}`, status: 'running' as const, result: null, finished_at: null }));
     mockCommon({ conversations: [conversation], messages: [] });
     vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items, next_cursor: null, pending_count: 0 });
     vi.mocked(portalApi.task).mockImplementation(async (id) => items.find((item) => item.id === id)!);
     renderPage();
-    await waitFor(() => expect(taskEventStreams).toHaveLength(4));
-    const missing = items.find((item) => !taskEventStreams.some((source) => source.url.includes(item.id)))!;
+    await waitFor(() => expect(taskEventStreams).toHaveLength(1));
+    const initialIDs = taskEventStreamIDs(taskEventStreams[0]!);
+    expect(initialIDs).toHaveLength(8);
+    const missing = items.find((item) => !initialIDs.includes(item.id))!;
     await findTaskActivity(missing.id);
-    await waitFor(() => expect(taskEventStreams.some((source) => source.url.includes(missing.id) && !source.closed)).toBe(true));
-    expect(taskEventStreams.filter((source) => !source.closed)).toHaveLength(4);
+    await waitFor(() => expect(taskEventStreams.some((source) => taskEventStreamIDs(source).includes(missing.id) && !source.closed)).toBe(true));
+    expect(taskEventStreams.filter((source) => !source.closed)).toHaveLength(1);
   });
 
   it('keeps event cursors and invalidation isolated by task', async () => {
@@ -7250,17 +8081,14 @@ describe('Assistant durable tasks', () => {
     vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: allTasks, next_cursor: null, pending_count: 0 });
     vi.spyOn(portalApi, 'task').mockImplementation(async (id) => allTasks.find((item) => item.id === id)!);
     const { client } = renderPage();
-    await waitFor(() => expect(taskEventStreams).toHaveLength(4));
-    expect(taskEventStreams.map((source) => source.url)).toEqual(expect.arrayContaining([
-      `/api/tasks/${first.id}/events?after=3`, `/api/tasks/${second.id}/events?after=7`,
-    ]));
-    expect(taskEventStreams.map((source) => source.url)).not.toEqual(expect.arrayContaining(
-      allTasks.slice(4).map((item) => `/api/tasks/${item.id}/events?after=3`),
-    ));
+    await waitFor(() => expect(taskEventStreams).toHaveLength(1));
+    expect(taskEventStreamIDs(taskEventStreams[0]!)).toEqual(allTasks.map((item) => item.id));
+    expect(taskEventStreamAfter(taskEventStreams[0]!)).toEqual(Object.fromEntries(allTasks.map((item) => [item.id, item.event_sequence])));
     const invalidate = vi.spyOn(client, 'invalidateQueries');
-    const source = taskEventStreams.find((item) => item.url.includes(second.id))!;
-    await act(async () => { source.send('task.step', { task_id: first.id, sequence: 8 }); await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(invalidate).not.toHaveBeenCalled();
+    const source = taskEventStreams[0]!;
+    await act(async () => { source.send('task.step', { task_id: first.id, sequence: 4 }); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith(
+      { queryKey: ['task', first.id], exact: true }, { cancelRefetch: false }));
     await act(async () => {
       source.send('task.step', { task_id: second.id, sequence: 8 });
       source.send('task.step', { task_id: second.id, sequence: 9 });
@@ -7268,13 +8096,14 @@ describe('Assistant durable tasks', () => {
     });
     await waitFor(() => expect(invalidate).toHaveBeenCalledWith(
       { queryKey: ['task', second.id], exact: true }, { cancelRefetch: false }));
-    expect(invalidate.mock.calls.filter(([filters]) => filters?.queryKey?.[0] === 'task')).toHaveLength(1);
+    expect(invalidate.mock.calls.filter(([filters]) => filters?.queryKey?.[0] === 'task')
+      .map(([filters]) => filters?.queryKey?.[1])).toEqual(expect.arrayContaining([first.id, second.id]));
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ['conversation-messages', conversation.id] });
     const calls = invalidate.mock.calls.length;
     await act(async () => { source.send('task.step', { task_id: second.id, sequence: 8 }); await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(invalidate).toHaveBeenCalledTimes(calls);
     await act(async () => { source.send('task.step', { task_id: second.id, sequence: 11, payload: { phase: 'started' } }); await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['conversation-messages', conversation.id] });
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['conversation-messages', conversation.id] }));
   });
 
   it('keeps the current Task revision when a late older-revision event arrives', async () => {
@@ -7315,7 +8144,7 @@ describe('Assistant durable tasks', () => {
     expect(taskEventStreams).toHaveLength(1);
     read.mockResolvedValue({ ...running, event_sequence: 4 });
     await waitFor(() => expect(taskEventStreams).toHaveLength(2), { timeout: 3000 });
-    expect(taskEventStreams[1]!.url).toBe(`/api/tasks/${task.id}/events?after=4`);
+    expect(taskEventStreamAfter(taskEventStreams[1]!)).toEqual({ [task.id]: 4 });
   });
 
   it('backs off an event stream reconnect when the task snapshot remains available', async () => {
@@ -7331,8 +8160,8 @@ describe('Assistant durable tasks', () => {
     expect(taskEventStreams[0]!.closed).toBe(true);
     expect(taskEventStreams).toHaveLength(1);
 
-    await waitFor(() => expect(taskEventStreams).toHaveLength(2), { timeout: 3000 });
-    expect(taskEventStreams[1]!.url).toBe(`/api/tasks/${task.id}/events?after=${running.event_sequence}`);
+    await waitFor(() => expect(taskEventStreams).toHaveLength(2), { timeout: 5000 });
+    expect(taskEventStreamAfter(taskEventStreams[1]!)).toEqual({ [task.id]: running.event_sequence });
   });
 
   it('keeps two task workchains isolated in their own panels', async () => {
@@ -7410,7 +8239,7 @@ describe('Assistant durable tasks', () => {
     expect(await screen.findByText('当前回复')).toBeInTheDocument();
     await waitFor(() => expect(taskEventStreams).toHaveLength(2));
     expect(taskEventStreams[0]!.closed).toBe(true);
-    expect(taskEventStreams[1]!.url).toBe(`/api/tasks/${task.id}/events?after=11`);
+    expect(taskEventStreamAfter(taskEventStreams[1]!)).toEqual({ [task.id]: 11 });
   });
 
   it('explains an empty task while it is waiting to start without claiming work was done', async () => {
@@ -8061,6 +8890,25 @@ describe('Assistant durable tasks', () => {
     expect(messageFetches).toBe(3);
   });
 
+  it('blocks sending while the desktop session is offline even if other requests report recovery', async () => {
+    mockCommon({ conversations: [conversation], messages: [message] });
+    let listener: ((value: unknown) => void) | undefined;
+    Object.defineProperty(window, 'morde', { configurable: true, value: {
+      portalSessionState: vi.fn().mockResolvedValue({ connected: false }),
+      onPortalSessionState: (callback: (value: unknown) => void) => { listener = callback; return () => { listener = undefined; }; },
+    } });
+    const user = userEvent.setup();
+    renderPage();
+    const composer = await findReadyComposer();
+    await user.type(composer, '连接恢复后发送');
+    act(() => window.dispatchEvent(new CustomEvent('morde:api-network-recovered')));
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(screen.getByText('网络已断开，恢复连接后才能发送消息。')).toBeInTheDocument();
+    act(() => listener?.({ connected: true }));
+    act(() => window.dispatchEvent(new CustomEvent('morde:api-network-recovered')));
+    await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled());
+  });
+
   it('reads a terminal reply saved while offline on reconnect without resending the original request', async () => {
     const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
     const plan = { ...reply, id: 'm7654341', sequence: 2, content: '先核对来源。', task_id: task.id,
@@ -8327,6 +9175,60 @@ describe('Assistant durable tasks', () => {
       });
     });
     await waitFor(() => expect(screen.queryByRole('status', { name: '任务状态：等待外部条件' })).not.toBeInTheDocument());
+  });
+
+  it('shows a queued step wait without claiming that the task has not started', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const waitingTask = {
+      ...task, status: 'queued' as const, result: null, finished_at: null,
+      current_revision: 4, desired_revision: 4, waiting_reason: 'plan_step_waits', steps: [],
+    } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [waitingTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(waitingTask);
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    expect(activity.querySelector('.task-activity-status')).toHaveTextContent('等待步骤条件');
+    expect(activity).toHaveTextContent('任务中的步骤正在等待条件。');
+    expect(activity).not.toHaveTextContent(/plan_step_waits|等待开始处理/u);
+  });
+
+  it.each([
+    ['step_wait_source_changed', '等待来源需要处理', '重新授权或更换来源'],
+    ['step_wait_authorization_changed', '任务授权需要处理', '任务原有授权已不可用'],
+    ['step_wait_deadline_reached', '等待期限已到', '已到约定期限'],
+  ])('shows a factual step wait issue without inventing an action: %s', async (reason, label, detail) => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const waitingTask = {
+      ...task, status: 'queued' as const, result: null, finished_at: null, event_sequence: 8,
+      current_revision: 4, desired_revision: 4, waiting_reason: 'plan_step_waits',
+      attention: { kind: 'needs_user_action', reason, action: null, event_sequence: 8 },
+    } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [waitingTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(waitingTask);
+    renderPage();
+
+    const status = await screen.findByRole('status', { name: `任务状态：${label}` });
+    expect(status).toHaveTextContent(detail);
+    expect(within(status).queryByRole('button', { name: /审批|确认|补充|重试/u })).not.toBeInTheDocument();
+  });
+
+  it('refreshes step wait attention when its durable wait event arrives', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const waitingTask = {
+      ...task, status: 'queued' as const, result: null, finished_at: null, event_sequence: 8,
+      current_revision: 4, desired_revision: 4, waiting_reason: 'plan_step_waits', attention: null,
+    } as unknown as Task;
+    let current = waitingTask;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [waitingTask] });
+    vi.spyOn(portalApi, 'task').mockImplementation(async () => current);
+    renderPage();
+    await findTaskActivity(task.id);
+    await waitFor(() => expect(taskEventStreams.length).toBeGreaterThan(0));
+    current = { ...waitingTask, event_sequence: 9,
+      attention: { kind: 'needs_user_action', reason: 'step_wait_source_changed', action: null, event_sequence: 9 } } as unknown as Task;
+    await act(async () => { taskEventStreams[0]!.send('task.wait', { task_id: task.id, sequence: 9 }); });
+    expect(await screen.findByRole('status', { name: '任务状态：等待来源需要处理' })).toHaveTextContent('重新授权或更换来源');
   });
 
   it.each([
@@ -8990,6 +9892,28 @@ describe('Assistant durable tasks', () => {
     expect(screen.getByRole('article', { name: 'Morde 的回复' })).toHaveTextContent('我先拆解一下任务步骤。');
   });
 
+  it('shows task progress as a separate update without treating it as the task result', async () => {
+    const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
+    const progress: ConversationMessage = { ...reply, id: 'm7654341', sequence: 2,
+      content: '我已经找到几篇相关报道，正在核对发布时间。', task_id: task.id,
+      delivery_status: 'applied', message_kind: 'task_progress' };
+    const attentionTask = {
+      ...task, status: 'waiting_user' as const, result: null, waiting_reason: 'dsh_recovery_unresolved',
+      finished_at: null, event_sequence: 9, result_message_published: true,
+      assistant_message: { ...reply, id: 'm7654342', task_id: task.id, task_revision: 1,
+        result_event_sequence: 9, status: 'completed' as const },
+      attention: { kind: 'result_unverified', reason: 'outcome_unknown', action: null, event_sequence: 9 },
+    } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source, progress], tasks: [attentionTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(attentionTask);
+    renderPage();
+
+    const article = await screen.findByRole('article', { name: 'Morde 的任务进展' });
+    expect(article).toHaveTextContent('进展');
+    expect(article).toHaveTextContent(progress.content);
+    expect(screen.getByRole('status', { name: '任务状态：未能确认结果' })).toBeInTheDocument();
+  });
+
   it('keeps refreshing past the old retry horizon until a terminal reply arrives', async () => {
     const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
     const plan = { ...reply, id: 'm7654339', sequence: 2, content: '先整理执行计划。', task_id: task.id,
@@ -9039,7 +9963,7 @@ describe('Assistant durable tasks', () => {
       current_revision: 0, desired_revision: 0, current_revision_started: true, event_sequence: 7 }));
 
     expect(await screen.findByText(plan.content)).toBeInTheDocument();
-    expect(taskEventStreams[0]?.url).toContain('after=7');
+    expect(taskEventStreamAfter(taskEventStreams[0]!)).toEqual({ [task.id]: 7 });
     expect(screen.getByRole('img', { name: '已接下后台任务' })).toHaveTextContent('👌🏻');
     expect(history).toHaveBeenCalledTimes(2);
   });
@@ -9182,19 +10106,20 @@ describe('Assistant durable tasks', () => {
     await findTaskActivity(task.id);
 
     await waitFor(() => expect(taskEventStreams).toHaveLength(1));
-    expect(taskEventStreams[0]!.url).toBe(`/api/tasks/${task.id}/events?after=${task.event_sequence}`);
+    expect(taskEventStreamAfter(taskEventStreams[0]!)).toEqual({ [task.id]: task.event_sequence });
     expect(taskEventStreams[0]!.request.headers.get('x-request-id')).toBeTruthy();
     expect(taskEventStreams[0]!.request.headers.get('traceparent')).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
     expect(screen.getAllByText('正在处理这项工作。').length).toBeGreaterThan(0);
+    const readsBeforeGap = getTask.mock.calls.length;
     await act(async () => { taskEventStreams[0]!.send('task.step', {
       task_id: task.id, sequence: 3, type: 'task.step', created_at: timestamp, payload: { secret: 'must stay private' },
     }); await new Promise((resolve) => setTimeout(resolve, 0)); });
-    await waitFor(() => expect(getTask).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(getTask.mock.calls.length).toBeGreaterThan(readsBeforeGap));
     await waitFor(() => expect(taskEventStreams).toHaveLength(2));
-    expect(taskEventStreams[1]!.url).toBe(`/api/tasks/${task.id}/events?after=3`);
+    expect(taskEventStreamAfter(taskEventStreams[1]!)).toEqual({ [task.id]: 3 });
     await act(async () => { taskEventStreams[1]!.finish(); await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(screen.getByText('连接中断，正在重连…')).toBeInTheDocument();
-    await waitFor(() => expect(taskEventStreams).toHaveLength(3), { timeout: 3000 });
+    await waitFor(() => expect(taskEventStreams).toHaveLength(3), { timeout: 5000 });
     expect(screen.queryByText('连接中断，正在重连…')).not.toBeInTheDocument();
     expect(screen.queryByText('任务步骤已更新')).not.toBeInTheDocument();
     expect(screen.queryByText('must stay private')).not.toBeInTheDocument();
@@ -9384,7 +10309,9 @@ describe('Assistant durable tasks', () => {
     mockCommon({ conversations: [conversation], messages: [message] });
     const approval = { id: 'k1234567', version: 4, kind: 'approval' as const, status: 'pending' as const, title: '写入文件', object: '工作区文件', content: '创建报告.md', impact: '会新增一个文件', disclosures: unknownApprovalDisclosures, expires_at: null };
     const freshTask = { ...task, status: 'queued' as const, result: null, waiting_reason: null, pending_request: null, finished_at: null };
-    const getTask = vi.spyOn(portalApi, 'task').mockResolvedValueOnce({ ...task, status: 'waiting_user', result: null, waiting_reason: 'approval', pending_request: approval, finished_at: null }).mockResolvedValueOnce(freshTask);
+    const pendingTask = { ...task, status: 'waiting_user' as const, result: null, waiting_reason: 'approval', pending_request: approval, finished_at: null };
+    const getTask = vi.spyOn(portalApi, 'task').mockResolvedValueOnce(pendingTask).mockResolvedValueOnce(pendingTask)
+      .mockResolvedValueOnce(freshTask).mockResolvedValue(freshTask);
     vi.spyOn(portalApi, 'respondToTaskApproval').mockRejectedValue(new ApiError({
       message: 'pending request version is stale', code: 'conflict', status: 409,
     }));
@@ -9394,7 +10321,7 @@ describe('Assistant durable tasks', () => {
     const card = await screen.findByRole('region', { name: '需要批准的操作' });
     await submitTaskApprovalMcpAppDecision(within(card).getByTitle('MCP App 操作审批') as HTMLIFrameElement, 'approve');
     expect(await screen.findByRole('alert')).toHaveTextContent('任务状态已变化，已刷新最新状态');
-    await waitFor(() => expect(getTask).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(getTask).toHaveBeenCalledTimes(3));
     expect(screen.queryByRole('region', { name: '需要批准的操作' })).not.toBeInTheDocument();
   });
 
@@ -9434,7 +10361,7 @@ describe('Assistant durable tasks', () => {
       expect(screen.queryByRole('button', { name: '拒绝' })).not.toBeInTheDocument();
       expect(client.getQueryData(['task', task.id])).toBeUndefined();
     });
-    expect(getTask).toHaveBeenCalledTimes(2);
+    expect(getTask).toHaveBeenCalledTimes(3);
   });
 
   it('answers a clarification from the conversation card without opening task dynamics', async () => {
@@ -9476,6 +10403,69 @@ describe('Assistant durable tasks', () => {
     expect(within(activity).queryByRole('region', { name: '待补充信息' })).not.toBeInTheDocument();
     expect(within(activity).queryByRole('textbox')).not.toBeInTheDocument();
     expect(within(activity).queryByRole('button', { name: /补充|提交并继续/u })).not.toBeInTheDocument();
+  });
+
+  it('shows a plain-text clarification for the exact taskless user message and refreshes after answering', async () => {
+    const waitingMessage = { ...message, id: 'm3456789', task_id: undefined, related_task_id: undefined,
+      duplicate_of_message_id: undefined, routing_status: 'waiting_user' as const, delivery_status: 'applied' as const };
+    const gate: ConversationTurnGate = { gate_id: 'r7654321', version: 3, kind: 'clarification', status: 'pending',
+      question: '**需要选择项目？** <script>alert(1)</script>' };
+    mockCommon({ conversations: [conversation], messages: [waitingMessage] });
+    vi.mocked(portalApi.conversationTurnGates).mockResolvedValue({ items: [gate] });
+    const respond = vi.mocked(portalApi.respondToConversationTurnGate);
+    const readMessages = vi.mocked(portalApi.conversationMessages);
+    const user = userEvent.setup();
+    renderPage();
+
+    const card = await screen.findByRole('region', { name: '需要补充信息' });
+    expect(within(card).getByText(gate.question!)).toBeInTheDocument();
+    expect(within(card).queryByText('需要选择项目？', { exact: true })).not.toBeInTheDocument();
+    expect(within(card).queryByRole('button', { name: /允许|拒绝/u })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: '需要批准的操作' })).not.toBeInTheDocument();
+
+    await user.type(within(card).getByRole('textbox', { name: '补充信息答复' }), '使用项目 A');
+    await user.click(within(card).getByRole('button', { name: '提交并继续' }));
+    await waitFor(() => expect(respond).toHaveBeenCalledWith(conversation.id, waitingMessage.id, gate.gate_id,
+      gate.version, '使用项目 A', expect.any(String)));
+    expect(respond.mock.calls[0]?.[5]).toBeTruthy();
+    expect(await within(card).findByRole('status')).toHaveTextContent('补充信息已提交，主 Agent 正在恢复处理。');
+    expect(within(card).queryByRole('textbox', { name: '补充信息答复' })).not.toBeInTheDocument();
+    await waitFor(() => expect(readMessages.mock.calls.filter(([id]) => id === conversation.id).length).toBeGreaterThan(1));
+  });
+
+  it('renders an expired turn clarification without an answer control', async () => {
+    const waitingMessage = { ...message, id: 'm4567890', task_id: undefined, related_task_id: undefined,
+      duplicate_of_message_id: undefined, routing_status: 'waiting_user' as const, delivery_status: 'applied' as const };
+    mockCommon({ conversations: [conversation], messages: [waitingMessage] });
+    vi.mocked(portalApi.conversationTurnGates).mockResolvedValue({ items: [{ gate_id: 'r7654322', version: 1,
+      kind: 'clarification', status: 'pending', question: '需要补充信息。', expires_at: '2020-01-01T00:00:00.000Z' }] });
+    renderPage();
+
+    const card = await screen.findByRole('region', { name: '需要补充信息' });
+    await waitFor(() => expect(within(card).getByText('已过期')).toBeInTheDocument());
+    expect(within(card).queryByRole('textbox', { name: '补充信息答复' })).not.toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: '重新检查' })).toBeInTheDocument();
+  });
+
+  it('shows a version conflict and requires a refresh before continuing', async () => {
+    const waitingMessage = { ...message, id: 'm5678901', task_id: undefined, related_task_id: undefined,
+      duplicate_of_message_id: undefined, routing_status: 'waiting_user' as const, delivery_status: 'applied' as const };
+    mockCommon({ conversations: [conversation], messages: [waitingMessage] });
+    vi.mocked(portalApi.conversationTurnGates).mockResolvedValue({ items: [{ gate_id: 'r7654323', version: 1,
+      kind: 'clarification', status: 'pending', question: '请补充范围。' }] });
+    vi.mocked(portalApi.respondToConversationTurnGate).mockRejectedValue(new ApiError({
+      message: 'The request version changed', code: 'conflict', status: 409,
+    }));
+    const user = userEvent.setup();
+    renderPage();
+
+    const card = await screen.findByRole('region', { name: '需要补充信息' });
+    await user.type(within(card).getByRole('textbox', { name: '补充信息答复' }), '范围 A');
+    await user.click(within(card).getByRole('button', { name: '提交并继续' }));
+    expect(await within(card).findByRole('alert')).toHaveTextContent('补充请求已变化，请重新读取最新状态。');
+    expect(within(card).getByText('状态已变化')).toBeInTheDocument();
+    expect(within(card).queryByRole('textbox', { name: '补充信息答复' })).not.toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: '重新检查' })).toBeInTheDocument();
   });
 
   it('shows an actionable clarification even when the original task message is on an older page', async () => {
@@ -9860,7 +10850,8 @@ describe('Assistant durable tasks', () => {
       pending_request: approval, finished_at: null };
     const stoppingTask = { ...waitingTask, status: 'cancelling' as const, waiting_reason: null,
       current_step: 'Stopping after approval permission changed', pending_request: null };
-    const getTask = vi.spyOn(portalApi, 'task').mockResolvedValueOnce(waitingTask).mockResolvedValue(stoppingTask);
+    const getTask = vi.spyOn(portalApi, 'task').mockResolvedValueOnce(waitingTask).mockResolvedValueOnce(waitingTask)
+      .mockResolvedValue(stoppingTask);
     const respond = vi.spyOn(portalApi, 'respondToTaskApproval').mockRejectedValue(new ApiError({
       message: 'approval access changed', code: status === 404 ? 'not_found' : 'forbidden', status,
     }));
@@ -9871,7 +10862,7 @@ describe('Assistant durable tasks', () => {
     const approvalCard = await screen.findByRole('region', { name: '需要批准的操作' });
     await submitTaskApprovalMcpAppDecision(within(approvalCard).getByTitle('MCP App 操作审批') as HTMLIFrameElement, 'approve');
     await waitFor(() => expect(respond).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(getTask).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(getTask).toHaveBeenCalledTimes(3));
     expect(await screen.findByText('正在停止')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '允许本次操作' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '拒绝' })).not.toBeInTheDocument();

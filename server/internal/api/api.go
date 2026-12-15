@@ -65,6 +65,7 @@ type Deps struct {
 	Control                      ControlService
 	ExecutionControl             ExecutionControlService
 	Tasks                        TaskService
+	TaskExperienceCandidates     TaskExperienceSkillCandidateService
 	TaskPCDeliveryObservations   TaskPCDeliveryObservationService
 	TaskCandidateObservations    TaskCandidateObservationService
 	Codex                        CodexService
@@ -73,6 +74,8 @@ type Deps struct {
 	TaskFileFetch                TaskFileFetchEndpointService
 	TaskObservationTickets       TaskWorkbenchObservationTicketService
 	Conversations                ConversationService
+	ConversationTurnGates        ConversationTurnGateRoutesService
+	ConversationChanges          *app.ConversationChanges
 	ProjectConversations         projectConversationRoutesService
 	ProjectWorkItems             projectWorkItemRoutesService
 	ProjectBudget                projectBudgetRoutesService
@@ -98,6 +101,11 @@ type Deps struct {
 	PersonalDataQuota            AdminPersonalDataQuotaService
 	PersonalAttachments          *app.PersonalAttachmentService
 	PersonalHistoryImport        *app.PersonalHistoryImportService
+	SkillImports                 *app.SkillImportService
+	Vault                        *app.VaultService
+	EventTriggers                *app.EventTriggerService
+	EventTriggerDeliveries       *app.EventTriggerDeliveryService
+	Monitors                     *app.MonitorService
 	Onboarding                   OnboardingManager
 	Admin                        AdminService
 	AdminConsole                 AdminConsoleService
@@ -106,6 +114,8 @@ type Deps struct {
 	AdminOperations              AdminOperationsService
 	Observability                AdminObservabilityDeps
 	ConversationDeliveryReceipts conversationDeliveryReceiptRecorder
+	ResultReadReceipts           conversationResultReadReceiptService
+	ResultConfirmations          conversationResultConfirmationService
 	DeliveryReceiptTraceOrigin   app.TaskObservabilityContextReader
 	AdminModelBudgetDefaults     AdminModelBudgetDefaultService
 	AdminModelDefaults           AdminModelDefaultService
@@ -195,6 +205,9 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	engine.GET("/api/mcp/oauth/callback", h.mcpConnectorOAuthCallback)
 	engine.GET("/__ch/cert-authorize", h.authorizeTLS)
 	h.registerHostReplicaRoutes(engine)
+	if deps.EventTriggerDeliveries != nil {
+		RegisterEventTriggerIngressRoute(engine, deps.EventTriggerDeliveries)
+	}
 	if deps.TaskFileFetch != nil {
 		h.registerTaskFileFetchTransferRoutes(engine, deps.TaskFileFetch)
 	}
@@ -219,6 +232,12 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	if deps.ConversationDeliveryReceipts != nil {
 		group.POST("/conversation-delivery-receipts", h.recordConversationDeliveryReceipt)
 	}
+	if deps.ResultReadReceipts != nil {
+		group.POST("/conversation-result-read-receipts", h.recordConversationResultReadReceipt)
+	}
+	if deps.ResultConfirmations != nil {
+		group.POST("/conversation-result-confirmations", h.confirmConversationResult)
+	}
 	registerCodexRoutes(group, deps.Codex)
 	RegisterProjectRoutes(group, deps.Projects)
 	RegisterProjectHostUsageRoutes(group, deps.HostUsage)
@@ -229,6 +248,7 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	RegisterProjectBudgetRoutes(group, deps.ProjectBudget)
 	RegisterProjectMCPConnectorRoutes(group, deps.ProjectMCPConnectors)
 	h.registerTasks(group, deps.Tasks)
+	registerTaskExperienceSkillCandidateRoute(group, deps.TaskExperienceCandidates)
 	h.registerTaskActivityRecords(group, deps.Tasks)
 	h.registerTaskArtifactContent(group, deps.TaskArtifactContent)
 	if deps.TaskFileFetch != nil {
@@ -268,6 +288,11 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	RegisterPersonalAttachmentRoutes(personalDataGroup, deps.PersonalAttachments)
 	RegisterPersonalOfficePreviewRoute(personalDataGroup)
 	RegisterPersonalHistoryImportRoutes(personalDataGroup, deps.PersonalHistoryImport)
+	RegisterSkillImportRoutes(group, deps.SkillImports)
+	RegisterVaultRoutes(group, deps.Vault)
+	RegisterEventTriggerRoutes(group, deps.EventTriggers)
+	RegisterEventTriggerDeliveryRoutes(group, deps.EventTriggerDeliveries)
+	RegisterMonitorRoutes(group, deps.Monitors)
 	h.registerNotifications(group, deps.Notifications)
 	h.registerIOSPush(group, deps.IOSPush)
 	h.registerModelConnections(group)
@@ -646,23 +671,25 @@ func clientCredentialRoute(method, path string) bool {
 			"/api/shared-hosts", "/api/workspaces", "/api/workspaces/:id", "/api/conversations", "/api/conversations/:id",
 			"/api/conversations/:id/messages", "/api/conversations/:id/tasks", "/api/conversations/:id/message-uploads/:client_message_id",
 			"/api/conversations/:id/messages/:message_id/retry-eligibility",
+			"/api/conversations/:id/messages/:message_id/turn-gates",
 			"/api/projects", "/api/projects/:id", "/api/projects/:id/members", "/api/projects/:id/resources",
 			"/api/projects/:id/budget", "/api/projects/:id/budget/ledger", "/api/projects/:id/work-items",
 			"/api/projects/:id/work-items/:work_item_id", "/api/me/project-invitations",
 			"/api/projects/:id/conversations", "/api/projects/:id/conversations/:conversation_id",
 			"/api/projects/:id/conversations/:conversation_id/messages", "/api/projects/:id/conversations/:conversation_id/tasks",
 			"/api/projects/:id/conversations/:conversation_id/message-uploads/:client_message_id",
+			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/turn-gates",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/attachments/:client_attachment_id",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/retry-eligibility",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/attachments/:client_attachment_id/content",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/attachments-by-id/:attachment_id",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/attachments-by-id/:attachment_id/content",
-			"/api/tasks", "/api/tasks/:id", "/api/tasks/:id/steps/:step_id", "/api/tasks/:id/events",
+			"/api/tasks", "/api/tasks/:id", "/api/tasks/:id/steps/:step_id", "/api/tasks/:id/events", "/api/tasks/events/stream",
 			"/api/tasks/:id/activity", "/api/tasks/:id/activity/:record_id",
 			"/api/tasks/:id/workspace-view-deletions", "/api/hub", "/api/personal-data/:type/:id", "/api/personal-data/:type/:id/history", "/api/personal-data/quota",
 			"/api/personal-data/attachments/:attachment_id",
 			"/api/goals", "/api/goals/:id",
-			"/api/schedules", "/api/schedules/:id", "/api/schedules/:id/runs",
+			"/api/schedules", "/api/schedules/:id", "/api/schedules/:id/runs", "/api/skills", "/api/skills/:id/shares", "/api/vault/secrets",
 			"/api/sync/snapshot", "/api/sync/changes",
 			"/api/notifications", "/api/notifications/:id", "/api/available-models", "/api/model-connections", "/api/model-connections/:id":
 			return true
@@ -671,13 +698,16 @@ func clientCredentialRoute(method, path string) bool {
 		switch path {
 		case "/api/auth/client-web-session", "/api/auth/client-logout", "/api/auth/client-schedule-grant":
 			return true
-		case "/api/conversations", "/api/conversations/:id/messages", "/api/tasks", "/api/tasks/:id/actions",
-			"/api/tasks/:id/steps/:step_id/retries",
+		case "/api/conversations", "/api/conversations/:id/messages", "/api/tasks", "/api/tasks/:id/actions", "/api/vault/secrets",
+			"/api/skill-imports/preview", "/api/skill-imports", "/api/skills/:id/actions", "/api/skills/:id/shares",
+			"/api/tasks/:id/skill-candidates", "/api/tasks/:id/steps/:step_id/retries",
 			"/api/conversations/:id/message-uploads/:client_message_id/commit",
 			"/api/conversations/:id/messages/:message_id/retry-processing", "/api/conversations/:id/messages/:message_id/variants",
+			"/api/conversations/:id/messages/:message_id/turn-gates/:gate_id/responses",
 			"/api/projects/:id/conversations", "/api/projects/:id/conversations/:conversation_id/messages",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/retry-processing",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/variants",
+			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/turn-gates/:gate_id/responses",
 			"/api/projects/:id/conversations/:conversation_id/message-uploads/:client_message_id/commit",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/attachments/:client_attachment_id/commit",
 			"/api/tasks/:id/workspace-view-deletions",
@@ -706,6 +736,7 @@ func clientCredentialRoute(method, path string) bool {
 		}
 	case http.MethodPut:
 		return path == "/api/notifications/push/ios" || path == "/api/personal-data/:type/:id" || path == "/api/personal-data/uploads/:upload_id/chunks/:sequence" ||
+			path == "/api/vault/secrets/:id" ||
 			path == "/api/codex/connections/:profile_key/session-discovery-status" ||
 			path == "/api/conversations/:id/message-uploads/:client_message_id" ||
 			path == "/api/conversations/:id/message-uploads/:client_message_id/chunks/:sequence" ||
@@ -720,6 +751,7 @@ func clientCredentialRoute(method, path string) bool {
 		return path == "/api/devices/:id" || path == "/api/goals/:id"
 	case http.MethodDelete:
 		return path == "/api/notifications/push/ios" || path == "/api/clients/:id" || path == "/api/devices/:id" || path == "/api/personal-data/:type/:id" ||
+			path == "/api/vault/secrets/:id" || path == "/api/skills/:id/shares/:share_id" ||
 			path == "/api/goals/:id" || path == "/api/auth/client-schedule-grant" ||
 			path == "/api/codex/connections/:profile_key" ||
 			path == "/api/personal-data/uploads/:upload_id" || path == "/api/model-connections/:id"
@@ -778,6 +810,9 @@ func writeError(c *gin.Context, err error) {
 	if reason, ok := appError.Details["reason"].(string); ok && validSafeErrorReason(reason) {
 		safe.Details["reason"] = reason
 	}
+	if appError.Code == domain.CodeForbidden && appError.Details["reason"] == "privacy_context_blocked" {
+		safe.Message = "conversation was interrupted; continue in a new conversation"
+	}
 	if appError.Code == domain.CodeConflict {
 		switch appError.Details["reason"] {
 		case "personal_object_revision_changed":
@@ -809,7 +844,7 @@ func writeError(c *gin.Context, err error) {
 
 func validSafeErrorReason(reason string) bool {
 	switch reason {
-	case "authentication_rejected", "access_rejected", "rate_limited", "quota_exhausted", "invalid_request", "unavailable", "timeout", "transport", "invalid_response", "client_login_state_changed":
+	case "authentication_rejected", "access_rejected", "rate_limited", "quota_exhausted", "invalid_request", "unavailable", "timeout", "transport", "invalid_response", "client_login_state_changed", "privacy_context_blocked":
 		return true
 	default:
 		return false

@@ -17,6 +17,8 @@ import (
 	"unicode/utf8"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const builtinSearchTimeout = 25 * time.Second
@@ -87,6 +89,9 @@ func NewBuiltinSearchClient(nodePath, scriptPath, searxngURL string, maxConcurre
 			}
 		}
 	}
+	if readerError == nil && !strings.Contains(string(readerPatch), "MORDE_URL_READ_CONTENT_FAILURE_V1") {
+		readerError = errors.New("built-in search requires the Morde unreadable-page patch")
+	}
 	return &BuiltinSearchClient{nodePath: nodePath, scriptPath: scriptPath, searxngURL: searxngURL,
 		concurrency: make(chan struct{}, maxConcurrent), readerError: readerError}, nil
 }
@@ -101,7 +106,16 @@ func validBuiltinSearxngURL(raw string) bool {
 	return err == nil && port > 0 && port <= 65535 && parsed.Host == net.JoinHostPort("127.0.0.1", parsed.Port())
 }
 
-func (c *BuiltinSearchClient) CallTool(ctx context.Context, name string, arguments json.RawMessage) (ConnectorToolResult, error) {
+func (c *BuiltinSearchClient) CallTool(ctx context.Context, name string, arguments json.RawMessage) (result ConnectorToolResult, callErr error) {
+	totalStarted := time.Now()
+	toolName := builtinSearchTraceToolName(name)
+	defer func() {
+		status := "ok"
+		if callErr != nil || result.IsError {
+			status = "failed"
+		}
+		addBuiltinSearchStageEvent(ctx, toolName, "total", status, totalStarted)
+	}()
 	if c == nil || ctx == nil || !validBuiltinSearchArguments(name, arguments) {
 		return ConnectorToolResult{}, errors.New("built-in search tool call is invalid")
 	}
@@ -113,10 +127,13 @@ func (c *BuiltinSearchClient) CallTool(ctx context.Context, name string, argumen
 	}
 	callCtx, cancel := context.WithTimeout(ctx, builtinSearchTimeout)
 	defer cancel()
+	queueStarted := time.Now()
 	select {
 	case c.concurrency <- struct{}{}:
 		defer func() { <-c.concurrency }()
+		addBuiltinSearchStageEvent(ctx, toolName, "capacity_wait", "ok", queueStarted)
 	case <-callCtx.Done():
+		addBuiltinSearchStageEvent(ctx, toolName, "capacity_wait", "failed", queueStarted)
 		return ConnectorToolResult{}, callCtx.Err()
 	}
 	command := exec.CommandContext(callCtx, c.nodePath, c.scriptPath)
@@ -136,26 +153,64 @@ func (c *BuiltinSearchClient) CallTool(ctx context.Context, name string, argumen
 	}
 	command.WaitDelay = 2 * time.Second
 	client := sdk.NewClient(&sdk.Implementation{Name: "morde-builtin-search", Version: "1"}, &sdk.ClientOptions{})
+	connectStarted := time.Now()
 	session, err := client.Connect(callCtx, &sdk.CommandTransport{Command: command, TerminateDuration: time.Second}, nil)
 	if err != nil {
+		addBuiltinSearchStageEvent(ctx, toolName, "mcp_connect", "failed", connectStarted)
 		if callCtx.Err() != nil {
 			return ConnectorToolResult{}, callCtx.Err()
 		}
 		return ConnectorToolResult{}, errors.New("built-in search service is unavailable")
 	}
+	addBuiltinSearchStageEvent(ctx, toolName, "mcp_connect", "ok", connectStarted)
 	defer func() { _ = session.Close() }()
 	var input map[string]any
 	if json.Unmarshal(arguments, &input) != nil {
 		return ConnectorToolResult{}, errors.New("built-in search arguments are invalid")
 	}
-	result, err := session.CallTool(callCtx, &sdk.CallToolParams{Name: name, Arguments: input})
-	if err != nil || result == nil {
+	toolStarted := time.Now()
+	remote, err := session.CallTool(callCtx, &sdk.CallToolParams{Name: name, Arguments: input})
+	if err != nil || remote == nil {
+		addBuiltinSearchStageEvent(ctx, toolName, "upstream_call", "failed", toolStarted)
 		if callCtx.Err() != nil {
 			return ConnectorToolResult{}, callCtx.Err()
 		}
 		return ConnectorToolResult{}, errors.New("built-in search returned no confirmed result")
 	}
-	return decodeConnectorToolResult(result), nil
+	decoded := decodeConnectorToolResult(remote)
+	status := "ok"
+	if decoded.IsError {
+		status = "failed"
+	}
+	addBuiltinSearchStageEvent(ctx, toolName, "upstream_call", status, toolStarted)
+	return decoded, nil
+}
+
+func builtinSearchTraceToolName(name string) string {
+	switch name {
+	case "searxng_web_search":
+		return "morde_web_search"
+	case "web_url_read":
+		return "morde_web_read"
+	default:
+		return "morde_web_unknown"
+	}
+}
+
+func addBuiltinSearchStageEvent(ctx context.Context, toolName, stage, status string, started time.Time) {
+	if ctx == nil {
+		return
+	}
+	span := trace.SpanFromContext(ctx)
+	if !span.IsRecording() {
+		return
+	}
+	span.AddEvent("builtin_web_tool_stage", trace.WithAttributes(
+		attribute.String("morde.phase", stage),
+		attribute.String("morde.tool_name", toolName),
+		attribute.String("morde.status", status),
+		attribute.Int64("morde.web.duration_ms", time.Since(started).Milliseconds()),
+	))
 }
 
 func validBuiltinSearchArguments(name string, arguments json.RawMessage) bool {

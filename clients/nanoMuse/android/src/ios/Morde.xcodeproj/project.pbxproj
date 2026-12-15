@@ -10,6 +10,7 @@
 		A10000000000000000000001 /* Morde/MordeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000002 /* Morde/MordeApp.swift */; };
 		B10000000000000000000001 /* IOS03SimulatorAcceptanceUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000002 /* IOS03SimulatorAcceptanceUITests.swift */; };
 		A10000000000000000000017 /* Morde/MordeCredentialExpiry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000018 /* Morde/MordeCredentialExpiry.swift */; };
+		F20000000000000000000001 /* Morde/MordeTaskResultReceipts.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000002 /* Morde/MordeTaskResultReceipts.swift */; };
 		A10000000000000000000019 /* ../../../LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* ../../../LICENSE */; };
 		A1000000000000000000001A /* ../../../NOTICE in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000024 /* ../../../NOTICE */; };
 		A1000000000000000000001B /* ../../../THIRD_PARTY_NOTICES.md in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000025 /* ../../../THIRD_PARTY_NOTICES.md */; };
@@ -47,6 +48,7 @@
 		A10000000000000000000003 /* Morde.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Morde.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10000000000000000000003 /* MordeUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MordeUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000018 /* Morde/MordeCredentialExpiry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Morde/MordeCredentialExpiry.swift; sourceTree = "<group>"; };
+		F20000000000000000000002 /* Morde/MordeTaskResultReceipts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Morde/MordeTaskResultReceipts.swift; sourceTree = "<group>"; };
 		A10000000000000000000023 /* ../../../LICENSE */ = {isa = PBXFileReference; lastKnownFileType = text; path = ../../../LICENSE; sourceTree = "<group>"; };
 		A10000000000000000000024 /* ../../../NOTICE */ = {isa = PBXFileReference; lastKnownFileType = text; path = ../../../NOTICE; sourceTree = "<group>"; };
 		A10000000000000000000025 /* ../../../THIRD_PARTY_NOTICES.md */ = {isa = PBXFileReference; lastKnownFileType = text; path = ../../../THIRD_PARTY_NOTICES.md; sourceTree = "<group>"; };
@@ -130,6 +132,7 @@
 				A1000000000000000000002A /* Localizable.xcstrings */,
 				A10000000000000000000005 /* Products */,
 				A10000000000000000000018 /* Morde/MordeCredentialExpiry.swift */,
+				F20000000000000000000002 /* Morde/MordeTaskResultReceipts.swift */,
 				A10000000000000000000035 /* Morde/MordeHostStatusProjection.swift */,
 				A10000000000000000000051 /* Morde/MordeTraceContext.swift */,
 				A10000000000000000000023 /* ../../../LICENSE */,
@@ -272,6 +275,7 @@
 				E50000000000000000000002 /* Morde/MordeCodexSessionsView.swift in Sources */,
 				A10000000000000000000027 /* Morde/MordeStandaloneApp.swift in Sources */,
 				A10000000000000000000017 /* Morde/MordeCredentialExpiry.swift in Sources */,
+				F20000000000000000000001 /* Morde/MordeTaskResultReceipts.swift in Sources */,
 				A10000000000000000000034 /* Morde/MordeHostStatusProjection.swift in Sources */,
 				A10000000000000000000050 /* Morde/MordeTraceContext.swift in Sources */,
 				A10000000000000000000031 /* Morde/MordeWorkspaceTransfer.swift in Sources */,

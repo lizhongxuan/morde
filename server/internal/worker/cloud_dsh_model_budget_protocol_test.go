@@ -204,6 +204,16 @@ func TestCloudDSHModelBudgetFramesRequireCompleteIdentity(t *testing.T) {
 	if frame, err := decodeCloudDSHFrame([]byte(prepare)); err != nil || frame.Type != "model_budget_prepare" || frame.CallID != "budget_call_1" || frame.DSHCallID != "mdl_dsh_call_1" {
 		t.Fatalf("complete prepare frame rejected: frame=%+v err=%v", frame, err)
 	}
+	withTrigger := strings.Replace(prepare, `,"turn":1`, `,"budget_decision_trigger_id":"trigger_1","turn":1`, 1)
+	if frame, err := decodeCloudDSHFrame([]byte(withTrigger)); err != nil || frame.BudgetDecisionTriggerID != "trigger_1" {
+		t.Fatalf("prepare frame with decision trigger rejected: frame=%+v err=%v", frame, err)
+	}
+	for _, value := range []string{`null`, `""`, `"invalid trigger"`} {
+		invalid := strings.Replace(withTrigger, `"trigger_1"`, value, 1)
+		if _, err := decodeCloudDSHFrame([]byte(invalid)); err == nil {
+			t.Fatalf("prepare frame with invalid decision trigger %s was accepted", value)
+		}
+	}
 	missingFence := strings.Replace(prepare, `,"owner_id":"owner_1"`, "", 1)
 	if _, err := decodeCloudDSHFrame([]byte(missingFence)); err == nil {
 		t.Fatal("prepare frame without the owner fence was accepted")
@@ -383,14 +393,15 @@ func TestCloudDSHModelBudgetPlanExpiresAndStoreIsBounded(t *testing.T) {
 	}
 }
 
-func TestCloudDSHStageMinimumDenialRequiresTypedLocalQuota(t *testing.T) {
+func TestCloudDSHModelBudgetPressureDenialRequiresTypedLocalQuota(t *testing.T) {
 	for _, sample := range []struct {
-		name       string
-		code       domain.ErrorCode
-		reason     any
-		classified bool
+		name     string
+		code     domain.ErrorCode
+		reason   any
+		pressure bool
 	}{
-		{"known local refusal", domain.CodeQuotaExceeded, app.TaskModelBudgetStageMinimumReason, true},
+		{"task token pressure", domain.CodeQuotaExceeded, app.TaskModelBudgetStageMinimumReason, true},
+		{"provider context pressure", domain.CodeQuotaExceeded, "context_window_below_stage_minimum", true},
 		{"same wording with wrong kind", domain.CodeUpstreamError, app.TaskModelBudgetStageMinimumReason, false},
 		{"unrelated quota", domain.CodeQuotaExceeded, "private detail", false},
 		{"non-string structured detail", domain.CodeQuotaExceeded, []string{app.TaskModelBudgetStageMinimumReason}, false},
@@ -399,12 +410,18 @@ func TestCloudDSHStageMinimumDenialRequiresTypedLocalQuota(t *testing.T) {
 			failure := domain.NewError(sample.code, "private upstream text")
 			failure.Details["reason"] = sample.reason
 			err := cloudDSHModelBudgetPlanDenialError(failure, nil)
-			if err == nil || errors.Is(err, errCloudDSHModelResultUnavailable) != sample.classified ||
+			if sample.pressure {
+				if err != nil {
+					t.Fatalf("typed pressure denial should return to DSH for compaction: %v", err)
+				}
+				return
+			}
+			if err == nil || errors.Is(err, errCloudDSHModelResultUnavailable) ||
 				strings.Contains(err.Error(), "private") {
 				t.Fatalf("unexpected classification: %v", err)
 			}
 			var source cloudDSHModelFailureDiagnosticSource
-			if errors.As(err, &source) != sample.classified {
+			if errors.As(err, &source) {
 				t.Fatalf("unexpected trusted diagnostic: %v", err)
 			}
 		})
@@ -446,7 +463,8 @@ func TestCloudDSHAdaptiveStageMinimumDenialKeepsEarlierReceipt(t *testing.T) {
 	}}
 	err := executor.ExecuteTask(context.Background(), value)
 	if !errors.Is(err, errCloudDSHModelResultUnavailable) {
-		t.Fatalf("budget rejection should enter the diagnosed safe pause; got %v", err)
+		t.Fatalf("budget rejection should enter the diagnosed safe pause; got %v (prepare=%d model=%d tool=%d pause=%d completion=%d)",
+			err, planner.calls, len(models.calls), len(tools.calls), tools.pauseCalls, completion.calls)
 	}
 	if planner.calls != 2 || len(models.calls) != 1 || len(tools.calls) != 1 || completion.calls != 0 || tools.pauseCalls != 1 {
 		t.Fatalf("prepare=%d model=%d tool=%d completion=%d diagnostic pauses=%d; want 2/1/1/0/1",

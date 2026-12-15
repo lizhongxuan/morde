@@ -99,7 +99,8 @@ func TestPostgresWorkspaceRangeRepeatRebindsOnlyExactSettledCalls(t *testing.T) 
 		{id: "range_skipped", status: task.StepFailed, phase: app.WorkspaceRangeRepeatPauseReason},
 		{id: "range_open", status: task.StepRunning, phase: "prepare"},
 	} {
-		call := app.ModelToolCall{CallID: tc.id, Name: name, Arguments: args, TaskFence: fence}
+		readClaims := []app.AgentToolResourceClaim{}
+		call := app.ModelToolCall{CallID: tc.id, Name: name, Arguments: args, ResourceClaims: &readClaims, TaskFence: fence}
 		if admitted, err := f.store.AdmitAgentToolCall(ctx, call, false); err != nil || admitted.Status != app.AgentToolCallAdmitted {
 			t.Fatalf("initial admission %s: %+v err=%v", tc.id, admitted, err)
 		}
@@ -143,7 +144,8 @@ func TestPostgresWorkspaceRangeRepeatRebindsOnlyExactSettledCalls(t *testing.T) 
 		{id: "range_success", arguments: args, want: true},
 		{id: "range_skipped", arguments: args, want: true},
 	} {
-		call := app.ModelToolCall{CallID: tc.id, Name: name, Arguments: tc.arguments, TaskFence: fence}
+		readClaims := []app.AgentToolResourceClaim{}
+		call := app.ModelToolCall{CallID: tc.id, Name: name, Arguments: tc.arguments, ResourceClaims: &readClaims, TaskFence: fence}
 		admitted, err := f.store.AdmitAgentToolCall(ctx, call, true)
 		if tc.want && (err != nil || admitted.Status != app.AgentToolCallAdmitted) ||
 			!tc.want && domain.CodeOf(err) != domain.CodeIdempotencyConflict {

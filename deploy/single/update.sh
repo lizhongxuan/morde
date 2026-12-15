@@ -17,6 +17,8 @@
 #                   [--keep-releases N] [--keep-backups N] [--force]
 #   --dry-run: 只做到构建+校验+迁移状态检查，不备份、不换版、
 #              不跑迁移、不重启。用于演练和验证。
+#   --no-fetch: 使用已有 checkout；仅当工作区无已跟踪改动、当前分支和
+#              HEAD 与 origin/branch 完全一致时继续，不访问 GitHub。
 #   --skip-migrate: 跳过 `portal migrate up`（迁移由人工另跑）。
 #   --force: 即使已是最新版也强制重建重装。
 #
@@ -45,6 +47,7 @@ HEALTH_WAIT="${HEALTH_WAIT:-90}"
 LOG_FILE="${LOG_FILE:-/var/log/morde-update.log}"
 LOCK_FILE="${LOCK_FILE:-/var/lock/morde-update.lock}"
 DRY_RUN=0
+NO_FETCH=0
 SKIP_MIGRATE=0
 FORCE=0
 
@@ -205,6 +208,10 @@ while (($# > 0)); do
       DRY_RUN=1
       shift
       ;;
+    --no-fetch)
+      NO_FETCH=1
+      shift
+      ;;
     --skip-migrate)
       SKIP_MIGRATE=1
       shift
@@ -320,16 +327,33 @@ export GOPROXY
 export CGO_ENABLED=0
 
 # ---------------- checkout ----------------
+git check-ref-format --branch "$BRANCH" >/dev/null || die "invalid branch name: $BRANCH"
 if [[ ! -d "$SRC_DIR/.git" ]]; then
+  [[ "$NO_FETCH" == "0" ]] || die "no-fetch mode requires an existing Git checkout"
   log "cloning $REPO_URL (branch $BRANCH) into $SRC_DIR"
   git clone --branch "$BRANCH" "$REPO_URL" "$SRC_DIR"
   OLD_SRC_HEAD=""
 else
   OLD_SRC_HEAD="$(git -C "$SRC_DIR" rev-parse HEAD)"
-  log "fetching $REPO_URL"
-  git -C "$SRC_DIR" fetch --prune origin
-  git -C "$SRC_DIR" checkout "$BRANCH"
-  git -C "$SRC_DIR" reset --hard "origin/$BRANCH"
+  if [[ "$NO_FETCH" == "1" ]]; then
+    CURRENT_BRANCH="$(git -C "$SRC_DIR" branch --show-current)"
+    [[ "$CURRENT_BRANCH" == "$BRANCH" ]] || die "no-fetch source is on branch $CURRENT_BRANCH, expected $BRANCH"
+    if ! git -C "$SRC_DIR" diff --quiet || ! git -C "$SRC_DIR" diff --cached --quiet; then
+      die "no-fetch source has tracked changes; refusing to build an uncommitted candidate"
+    fi
+    ORIGIN_URL="$(git -C "$SRC_DIR" remote get-url origin)" || die "no-fetch source has no origin remote"
+    [[ "$ORIGIN_URL" == "$REPO_URL" ]] || die "no-fetch origin does not match the configured repository"
+    ORIGIN_HEAD="$(git -C "$SRC_DIR" rev-parse --verify "refs/remotes/origin/$BRANCH^{commit}")" \
+      || die "no-fetch source has no fetched origin/$BRANCH commit"
+    [[ "$OLD_SRC_HEAD" == "$ORIGIN_HEAD" ]] \
+      || die "no-fetch HEAD does not match fetched origin/$BRANCH; run pull first"
+    log "using verified no-fetch source $OLD_SRC_HEAD (origin/$BRANCH); no GitHub fetch"
+  else
+    log "fetching $REPO_URL"
+    git -C "$SRC_DIR" fetch --prune origin
+    git -C "$SRC_DIR" checkout "$BRANCH"
+    git -C "$SRC_DIR" reset --hard "origin/$BRANCH"
+  fi
 fi
 NEW_HEAD="$(git -C "$SRC_DIR" rev-parse HEAD)"
 log "source: ${OLD_SRC_HEAD:-<fresh clone>} -> $NEW_HEAD"

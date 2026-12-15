@@ -109,17 +109,22 @@ func (s cloudDSHCoordinatorAccountStream) read(ctx context.Context) (cloudDSHCoo
 func (s cloudDSHCoordinatorAccountStream) runtimeSequence() int64 { return s.coordinator.sequence }
 
 type CloudDSHConversationCoordinatorOptions struct {
-	AccountRuntimes *CloudDSHAccountRuntimeManager
-	Models          CloudDSHCoordinatorModelGateway
-	Checkpoints     CloudDSHCoordinatorCheckpoints
-	SummaryStore    app.ConversationSummaryStore
+	AccountRuntimes       *CloudDSHAccountRuntimeManager
+	Models                CloudDSHCoordinatorModelGateway
+	Checkpoints           CloudDSHCoordinatorCheckpoints
+	MainAgentCheckpoints  *app.ConversationMainAgentCheckpointService
+	MainAgentReplyStages  *app.MainAgentReplyStageService
+	MainConversationTools *app.MainConversationToolBroker
+	ConversationTurnGates *app.ConversationTurnGateService
+	SummaryStore          app.ConversationSummaryStore
 }
 
 // CloudDSHConversationCoordinator runs one isolated DSH turn for one persisted
-// message route. It has no Task identity and exposes no tools.
+// message route without fabricating a Task identity.
 type CloudDSHConversationCoordinator struct {
-	options  CloudDSHConversationCoordinatorOptions
-	runtimes cloudDSHCoordinatorRuntimeManager
+	options      CloudDSHConversationCoordinatorOptions
+	runtimes     cloudDSHCoordinatorRuntimeManager
+	mainRuntimes cloudDSHMainConversationRuntimeManager
 }
 
 func NewCloudDSHConversationCoordinator(options CloudDSHConversationCoordinatorOptions) (*CloudDSHConversationCoordinator, error) {
@@ -127,7 +132,8 @@ func NewCloudDSHConversationCoordinator(options CloudDSHConversationCoordinatorO
 		return nil, errors.New("DSH conversation coordinator requires runtime, model gateway and checkpoint services")
 	}
 	return &CloudDSHConversationCoordinator{options: options,
-		runtimes: cloudDSHCoordinatorAccountRuntimeManager{manager: options.AccountRuntimes}}, nil
+		runtimes:     cloudDSHCoordinatorAccountRuntimeManager{manager: options.AccountRuntimes},
+		mainRuntimes: cloudDSHMainConversationAccountRuntimeManager{manager: options.AccountRuntimes}}, nil
 }
 
 func (c *CloudDSHConversationCoordinator) ResolveConversationRouteModel(ctx context.Context, claim app.ConversationRouteClaim) (string, error) {
@@ -205,6 +211,9 @@ func coordinatorRouteOutputTokens(ctx context.Context, coordinator *CloudDSHConv
 
 func (c *CloudDSHConversationCoordinator) ClassifyConversationRoute(ctx context.Context, claim app.ConversationRouteClaim,
 	value app.ConversationRouteContext) (app.ConversationRouteDecision, error) {
+	if claim.ExecutionVersion == app.ConversationRouteExecutionVersionMainAgent {
+		return c.ClassifyMainConversation(ctx, claim, value)
+	}
 	if ctx == nil || value.ModelID == "" || claim.Message.ID == "" || value.ActorID != claim.Message.ActorID ||
 		!coordinatorRouteContentMatchesClaim(value, claim) {
 		return app.ConversationRouteDecision{}, domain.InvalidArgument("coordinator", "coordinator route context is invalid")
@@ -213,17 +222,11 @@ func (c *CloudDSHConversationCoordinator) ClassifyConversationRoute(ctx context.
 	if err := app.ValidateConversationCoordinatorIdentity(claim, identity); err != nil {
 		return app.ConversationRouteDecision{}, err
 	}
-	contextDigest, err := app.ConversationCoordinatorContextDigest(value)
+	value, contextDigest, head, err := c.conversationRouteCheckpoint(ctx, claim, identity, value)
 	if err != nil {
 		return app.ConversationRouteDecision{}, err
 	}
-	head, err := c.options.Checkpoints.Head(ctx, claim, identity, contextDigest)
-	if err != nil {
-		return app.ConversationRouteDecision{}, err
-	}
-	if head.Through >= 0 && (len(head.ContextDigest) != sha256.Size || !bytes.Equal(head.ContextDigest, contextDigest)) {
-		return app.ConversationRouteDecision{}, domain.NewError(domain.CodeConflict, "coordinator context changed since its checkpoint")
-	}
+	conversationRouteStage(ctx, "coordinator_checkpoint_checked")
 	request, err := app.ConversationRouteModelRequest(value)
 	if err != nil {
 		return app.ConversationRouteDecision{}, err
@@ -286,10 +289,12 @@ func (c *CloudDSHConversationCoordinator) ClassifyConversationRoute(ctx context.
 		}
 		return app.ConversationRouteDecision{}, err
 	}
+	conversationRouteStage(ctx, "coordinator_runtime_acquired")
 	stream, err := runtime.StartCoordinator(ctx, claim, identity, start)
 	if err != nil {
 		return app.ConversationRouteDecision{}, err
 	}
+	conversationRouteStage(ctx, "coordinator_started")
 	sequence := stream.runtimeSequence()
 	if sequence < 1 {
 		return app.ConversationRouteDecision{}, errors.New("DSH coordinator runtime sequence is invalid")
@@ -371,6 +376,7 @@ func (c *CloudDSHConversationCoordinator) ClassifyConversationRoute(ctx context.
 			if err != nil || frame.ID != callID {
 				return app.ConversationRouteDecision{}, errors.New("DSH coordinator model identity is invalid")
 			}
+			conversationRouteStage(ctx, "coordinator_model_started")
 			response, err := c.options.Models.CompleteConversationCoordinatorModel(ctx, claim, value, identity.SessionID, session.through, frame.Request)
 			if err != nil || !validCoordinatorModelResponse(response, app.MaxConversationRouteModelOutputBytes) {
 				if err == nil {
@@ -378,6 +384,7 @@ func (c *CloudDSHConversationCoordinator) ClassifyConversationRoute(ctx context.
 				}
 				return app.ConversationRouteDecision{}, err
 			}
+			conversationRouteStage(ctx, "coordinator_model_completed")
 			lastModel = &response
 			if err := writeCloudDSHCoordinatorModel(ctx, runtime, identity, sequence, frame.ID, response,
 				app.MaxConversationRouteModelOutputBytes); err != nil {
@@ -422,6 +429,57 @@ func (c *CloudDSHConversationCoordinator) ClassifyConversationRoute(ctx context.
 			return app.ConversationRouteDecision{}, fmt.Errorf("unsupported DSH coordinator frame %q", frame.Type)
 		}
 	}
+}
+
+// Existing coordinator checkpoints must resume with precisely the prompt they
+// were created with. New checkpoints may use compact historical previews;
+// neither projection permits a checkpoint from a changed route context.
+func (c *CloudDSHConversationCoordinator) conversationRouteCheckpoint(ctx context.Context, claim app.ConversationRouteClaim,
+	identity app.ConversationCoordinatorIdentity, value app.ConversationRouteContext) (app.ConversationRouteContext, []byte,
+	app.ConversationCoordinatorCheckpointHead, error) {
+	value.CompactPriorRequestPreviews = false
+	legacyDigest, err := app.ConversationCoordinatorContextDigest(value)
+	if err != nil {
+		return value, nil, app.ConversationCoordinatorCheckpointHead{}, err
+	}
+	head, legacyErr := c.options.Checkpoints.Head(ctx, claim, identity, legacyDigest)
+	if legacyErr == nil && head.Through >= 0 &&
+		(len(head.ContextDigest) != sha256.Size || !bytes.Equal(head.ContextDigest, legacyDigest)) {
+		legacyErr = domain.NewError(domain.CodeConflict, "coordinator context changed since its checkpoint")
+	}
+	if legacyErr == nil && head.Through >= 0 {
+		return value, legacyDigest, head, nil
+	}
+	if legacyErr != nil && domain.CodeOf(legacyErr) != domain.CodeConflict {
+		return value, nil, head, legacyErr
+	}
+	if !app.ConversationRouteHasCompactablePriorRequests(value) {
+		if legacyErr != nil {
+			return value, nil, head, legacyErr
+		}
+		return value, legacyDigest, head, nil
+	}
+	compact := value
+	compact.CompactPriorRequestPreviews = true
+	compactDigest, err := app.ConversationCoordinatorContextDigest(compact)
+	if err != nil {
+		return value, nil, head, err
+	}
+	if legacyErr == nil {
+		return compact, compactDigest, head, nil
+	}
+	if bytes.Equal(legacyDigest, compactDigest) {
+		return value, nil, head, legacyErr
+	}
+	compactHead, err := c.options.Checkpoints.Head(ctx, claim, identity, compactDigest)
+	if err != nil {
+		return value, nil, head, err
+	}
+	if compactHead.Through < 0 || len(compactHead.ContextDigest) != sha256.Size ||
+		!bytes.Equal(compactHead.ContextDigest, compactDigest) {
+		return value, nil, head, legacyErr
+	}
+	return compact, compactDigest, compactHead, nil
 }
 
 func (c *CloudDSHConversationCoordinator) ExplainConversationRouteFailure(ctx context.Context,

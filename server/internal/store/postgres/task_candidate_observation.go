@@ -383,7 +383,26 @@ JOIN task_plan_step_execution_bindings binding
  AND binding.tool_name=step.tool_name AND binding.request_digest=step.request_digest
 JOIN task_operations operation ON operation.id=binding.execution_id AND operation.task_id=binding.task_id
 WHERE step.task_id=$1 AND step.id=$3 AND step.task_revision=$4 AND step.status='succeeded' AND step.detail_state<>'expired'
-  AND step.sequence>$6 AND step.agent_session_id=$7
+  AND step.sequence>$6
+  AND (
+    step.agent_session_id=$7 OR EXISTS (
+      SELECT 1 FROM task_agent_sessions child
+      JOIN task_steps child_step
+        ON child_step.task_id=child.task_id AND child_step.id=child.step_id
+       AND child_step.status IN ('running','succeeded')
+      JOIN task_plan_step_execution_bindings delegated
+        ON delegated.owner_id=child.owner_id AND delegated.task_id=child.task_id
+       AND delegated.task_revision=$4 AND delegated.plan_revision=$5
+       AND delegated.plan_step_id=binding.plan_step_id
+       AND delegated.execution_kind='child_session' AND delegated.execution_id=child.session_id
+       AND delegated.agent_session_id=$7 AND delegated.authorization_version=$8
+       AND (binding.attempt_id IS NULL OR delegated.attempt_id=binding.attempt_id)
+      WHERE child.task_id=step.task_id AND child.owner_id=$2
+        AND child.session_id=step.agent_session_id AND child.parent_session_id=$7
+        AND child.task_revision=$4 AND child.cancel_requested_at IS NULL
+        AND child.allowed_tools ? step.tool_name
+    )
+  )
   AND binding.authorization_version=$8
   AND operation.task_revision=$4 AND operation.call_id=binding.call_id AND operation.tool_name=binding.tool_name
   AND operation.request_hash=binding.request_digest AND operation.status='succeeded'

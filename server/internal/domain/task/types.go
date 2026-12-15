@@ -198,16 +198,43 @@ func (consumption TaskWaitConsumption) Validate() error {
 }
 
 type TaskWaitEvent struct {
-	TaskID       string
-	TaskRevision int64
-	WaitSequence int64
-	EventID      string
-	EventType    string
+	TaskID                     string
+	OwnerID                    string
+	TaskRevision               int64
+	TaskAuthorizationVersion   int64
+	WaitSequence               int64
+	EventID                    string
+	EventType                  string
+	SourceKind                 TaskWaitEventSourceKind
+	SourceID                   string
+	SourceAuthorizationVersion int64
+}
+
+type TaskWaitEventSourceKind string
+
+const (
+	TaskWaitEventSourceWebhook  TaskWaitEventSourceKind = "webhook"
+	TaskWaitEventSourceApp      TaskWaitEventSourceKind = "app"
+	TaskWaitEventSourceMonitor  TaskWaitEventSourceKind = "monitor"
+	TaskWaitEventSourceSchedule TaskWaitEventSourceKind = "schedule"
+	// Timer is reserved for server-generated step-wait recheck receipts.
+	TaskWaitEventSourceTimer TaskWaitEventSourceKind = "timer"
+)
+
+func (kind TaskWaitEventSourceKind) Valid() bool {
+	switch kind {
+	case TaskWaitEventSourceWebhook, TaskWaitEventSourceApp, TaskWaitEventSourceMonitor, TaskWaitEventSourceSchedule, TaskWaitEventSourceTimer:
+		return true
+	default:
+		return false
+	}
 }
 
 func (event TaskWaitEvent) Validate() error {
-	if !domain.ValidTaskID(event.TaskID) || event.TaskRevision < 0 || event.WaitSequence < 1 ||
-		!domain.ValidOperationID(event.EventID) || !taskWaitEventTypePattern.MatchString(event.EventType) {
+	if !domain.ValidTaskID(event.TaskID) || !domain.ValidUserID(event.OwnerID) || event.TaskRevision < 0 ||
+		event.TaskAuthorizationVersion < 1 || event.WaitSequence < 1 || !domain.ValidOperationID(event.EventID) ||
+		!taskWaitEventTypePattern.MatchString(event.EventType) || !event.SourceKind.Valid() ||
+		!taskWaitIdentifierPattern.MatchString(event.SourceID) || event.SourceAuthorizationVersion < 1 {
 		return errors.New("task wait event is invalid")
 	}
 	return nil
@@ -297,26 +324,42 @@ type Budget struct {
 }
 
 const (
-	MaxActiveSeconds       = 1800
-	MaxToolCalls           = 100
-	DefaultModelTokens     = 50000
-	MaxModelTokens         = 1<<31 - 1
-	MaxScheduleModelTokens = 50000
+	// MaxActiveSeconds and MaxToolCalls are the existing per-request defaults and
+	// initial-budget limits. They remain the contract for creating legacy fixed
+	// budget Tasks and schedule definitions.
+	MaxActiveSeconds = 1800
+	MaxToolCalls     = 100
+	// MaxCumulativeActiveSeconds and MaxCumulativeToolCalls bound an internally
+	// revised Task allocation. They are storage/runtime safety ceilings, not
+	// defaults or user-authorized hard limits; renewal policy and explicit limits
+	// remain separate.
+	MaxCumulativeActiveSeconds    = 365 * 24 * 60 * 60
+	MaxCumulativeToolCalls        = 1_000_000
+	MaxSingleAttemptActiveSeconds = MaxActiveSeconds
+	DefaultModelTokens            = 50000
+	MaxModelTokens                = 1<<31 - 1
+	MaxScheduleModelTokens        = 50000
 )
 
 func (b Budget) Validate() error {
-	return b.validate(MaxModelTokens)
+	return b.validate(MaxModelTokens, MaxCumulativeActiveSeconds, MaxCumulativeToolCalls)
+}
+
+// ValidateInitial enforces the current create-request contract. Later budget
+// revisions may use Validate after an authorized server-side CAS.
+func (b Budget) ValidateInitial() error {
+	return b.validate(MaxModelTokens, MaxActiveSeconds, MaxToolCalls)
 }
 
 func (b Budget) ValidateSchedule() error {
-	return b.validate(MaxScheduleModelTokens)
+	return b.validate(MaxScheduleModelTokens, MaxActiveSeconds, MaxToolCalls)
 }
 
-func (b Budget) validate(maxModelTokens int64) error {
-	if b.ActiveSeconds < 1 || b.ActiveSeconds > MaxActiveSeconds {
+func (b Budget) validate(maxModelTokens, maxActiveSeconds, maxToolCalls int64) error {
+	if b.ActiveSeconds < 1 || b.ActiveSeconds > maxActiveSeconds {
 		return errors.New("active seconds budget is out of range")
 	}
-	if b.ToolCalls < 1 || b.ToolCalls > MaxToolCalls {
+	if b.ToolCalls < 1 || b.ToolCalls > maxToolCalls {
 		return errors.New("tool calls budget is out of range")
 	}
 	if b.ModelTokens < 1 || b.ModelTokens > maxModelTokens {
@@ -355,6 +398,10 @@ type Task struct {
 	// OwnerID remains the conversation owner so the historical association is stable.
 	InitiatorID    string
 	ConversationID string
+	// ProgressContractVersion is fixed when the Task is accepted. Version 0
+	// preserves the existing recovery and continuation behavior; version 1
+	// is reserved for the separately verified progress-based contract.
+	ProgressContractVersion int16 `json:"-"`
 	// ToolsDisabled is set for text-only regeneration variants. It is transient
 	// claim metadata sourced from the conversation variant operation ledger.
 	ToolsDisabled bool `json:"-"`
@@ -404,7 +451,12 @@ type Task struct {
 	Budget              Budget
 	Usage               Usage
 	Lease               Lease
-	CurrentStep         string
+	// ActiveTimeAccountedUntil is the internal boundary through which the
+	// current lease's active time has been settled. It is deliberately hidden
+	// from public Task responses; the unaccounted part of the reservation ends
+	// at Lease.ExpiresAt.
+	ActiveTimeAccountedUntil *time.Time `json:"-"`
+	CurrentStep              string
 	// StepCount and CompletedStepCount are read projections for list summaries.
 	// Budget steps are excluded; completed counts include only succeeded steps.
 	StepCount          int64
@@ -414,6 +466,8 @@ type Task struct {
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
 	FinishedAt         *time.Time
+
+	ConversationDeliveryBlockedReason string `json:"conversation_delivery_blocked_reason,omitempty"`
 }
 
 type DependencyResult struct {
@@ -451,10 +505,17 @@ type ConversationContext struct {
 // authority beyond the Task's current Broker authorization.
 type AgentToolProfile string
 
-const AgentToolProfileWebResearch AgentToolProfile = "web_research"
+const (
+	AgentToolProfileWebResearch         AgentToolProfile = "web_research"
+	AgentToolProfileWebResearchParallel AgentToolProfile = "web_research_parallel"
+)
+
+func (profile AgentToolProfile) IsWebResearch() bool {
+	return profile == AgentToolProfileWebResearch || profile == AgentToolProfileWebResearchParallel
+}
 
 func (profile AgentToolProfile) Valid() bool {
-	return profile == "" || profile == AgentToolProfileWebResearch
+	return profile == "" || profile.IsWebResearch()
 }
 
 // ConversationMessageSource is the immutable page-hash manifest for a Task's

@@ -167,7 +167,7 @@ FROM tasks WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 FOR UPDATE`, fence.Ta
 			ProjectID: request.ProjectID, ModelID: request.ModelID, CallID: request.LedgerCallID,
 			DSHCallID: request.DSHCallID, BudgetCallID: request.BudgetCallID, ProviderModel: providerModel,
 			ConnectionVersion: connectionVersion, PersonalModel: false}
-		if err := checkModelCallerWithScheduledRecovery(ctx, tx, call, true); err != nil {
+		if err := checkModelCallerWithScheduledRecovery(ctx, tx, call, true, s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		if err := verifyTaskModelRecoveryPreparationForReservation(ctx, tx, call); err != nil {
@@ -212,8 +212,11 @@ WHERE owner_id=$1 AND task_id=$2 AND budget_call_id=$3 AND slot_reserved_at IS N
 		if !task.CanTransition(task.StatusRunning, task.StatusWaitingUser) {
 			return domain.NewError(domain.CodeInvalidState, "model budget capacity Task transition is not permitted")
 		}
+		if err := closeTaskActiveTimeIntervalInTx(ctx, tx, fence.TaskID, nil); err != nil {
+			return err
+		}
 		var eventSequence int64
-		err = tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',waiting_reason=$7,lease_owner='',lease_expires_at=NULL,
+		err = tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',waiting_reason=$7,`+taskSettleActiveTimeAndClearAssignment+`,lease_owner='',lease_expires_at=NULL,
 finished_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 AND status='running' AND current_revision=$4 AND desired_revision=$4
  AND auth_version=$5 AND lease_owner=$6 AND lease_version=$8 AND agent_instance_id=$9 AND agent_generation=$10
@@ -461,9 +464,12 @@ func mustDecodeModelBudgetDigest(value string) []byte {
 	return decoded
 }
 
-func (s *Store) ReconcileTaskModelBudgetCapacityWaits(ctx context.Context, limit int32) (app.TaskModelBudgetCapacityReconcileResult, error) {
+func (s *Store) ReconcileTaskModelBudgetCapacityWaits(ctx context.Context, limit, interactiveModelCallReserve int32) (app.TaskModelBudgetCapacityReconcileResult, error) {
 	if ctx == nil || limit < 1 || limit > app.TaskModelBudgetCapacityReconcileBatchSize {
 		return app.TaskModelBudgetCapacityReconcileResult{}, domain.InvalidArgument("model_budget_capacity_wait", "reconcile batch size is invalid")
+	}
+	if interactiveModelCallReserve < 0 || interactiveModelCallReserve > app.MaxInteractiveModelCallReserve {
+		return app.TaskModelBudgetCapacityReconcileResult{}, domain.InvalidArgument("model_concurrency_reserve", "interactive model call reserve is invalid")
 	}
 	var result app.TaskModelBudgetCapacityReconcileResult
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
@@ -587,7 +593,7 @@ WHERE owner_id=$1 AND task_id=$2`, wait.OwnerID, wait.TaskID).Scan(&expired); er
 				result.Deferred++
 				continue
 			}
-			availability, err := modelBudgetCapacityAvailable(ctx, tx, wait, accountLimit, maxConcurrent, projectLocked)
+			availability, err := modelBudgetCapacityAvailable(ctx, tx, wait, accountLimit, maxConcurrent, interactiveModelCallReserve, projectLocked)
 			if err != nil {
 				return err
 			}
@@ -966,7 +972,7 @@ const (
 )
 
 func modelBudgetCapacityAvailable(ctx context.Context, tx pgx.Tx, wait modelBudgetCapacityWaitRow,
-	accountLimit int64, maxConcurrent int32, projectLocked bool) (modelBudgetCapacityAvailability, error) {
+	accountLimit int64, maxConcurrent, interactiveModelCallReserve int32, projectLocked bool) (modelBudgetCapacityAvailability, error) {
 	minimumTokens := wait.InputTokenReservation + wait.MinimumOutputTokens
 	var accountSpent, accountReserved int64
 	var active int32
@@ -991,7 +997,8 @@ FROM model_call_ledger WHERE owner_id=$1 AND NOT personal_model`, wait.OwnerID).
 		return modelBudgetCapacityDeferred, err
 	}
 	accountRemaining := accountLimit - accountSpent
-	if int64(active)+claims >= int64(maxConcurrent) || accountReserved >= accountRemaining ||
+	backgroundLimit := app.EffectiveModelCallConcurrencyLimit(app.ModelCallTask, maxConcurrent, interactiveModelCallReserve)
+	if int64(active)+claims >= int64(backgroundLimit) || accountReserved >= accountRemaining ||
 		accountReserved > 0 && accountRemaining-accountReserved < minimumTokens {
 		return modelBudgetCapacityDeferred, nil
 	}

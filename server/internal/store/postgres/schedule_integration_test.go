@@ -88,6 +88,7 @@ func TestPostgresScheduleOccurrenceAtomicallyCreatesTaskGraphAndDeduplicatesConc
 	if conversations != 1 || tasks != 1 || messages != 1 || events != 1 || runs != 1 {
 		t.Fatalf("atomic schedule task graph counts = conversations:%d tasks:%d messages:%d events:%d runs:%d", conversations, tasks, messages, events, runs)
 	}
+	requireTaskBudgetScope(t, store, *run.TaskID, value.Budget, value.ID, run.ID, value.Version)
 	var conversationID, messageID string
 	if err := store.pool.QueryRow(ctx, `SELECT c.id, m.id FROM conversations c
 JOIN conversation_messages m ON m.conversation_id=c.id AND m.owner_id=c.owner_id

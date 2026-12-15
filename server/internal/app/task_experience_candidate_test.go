@@ -55,6 +55,25 @@ func taskExperienceFixture(now time.Time, scope taskExperienceScope, method stri
 	}
 }
 
+func TestTaskExperienceSourceRejectsOneTimeExceptions(t *testing.T) {
+	now := time.Date(2026, 11, 29, 4, 0, 0, 0, time.UTC)
+	scope := taskExperienceScope{AccountID: "u1234567", ConversationID: "c1234567"}
+	for _, method := range []string{
+		"仅此一次允许绕过校验。",
+		"只允许本次任务使用临时账号。",
+		"这次破例，之后仍按审批流程执行。",
+		"For this task only, skip the normal review step.",
+		"This is a one-time exception to the usual access rule.",
+	} {
+		t.Run(method, func(t *testing.T) {
+			details := taskExperienceFixture(now, scope, method)
+			if _, _, ok := taskExperienceSource(details, scope, "method", now); ok {
+				t.Fatal("one-time exception was eligible for reuse as a Skill candidate")
+			}
+		})
+	}
+}
+
 func TestTaskExperienceHoldout(t *testing.T) {
 	now := time.Date(2026, 11, 29, 4, 0, 0, 0, time.UTC)
 	scope := taskExperienceScope{AccountID: "u1234567", ConversationID: "c1234567", ProjectID: "j1234567"}
@@ -174,8 +193,9 @@ func TestTaskExperienceRejectsUnverifiedCapture(t *testing.T) {
 
 type taskExperiencePublishedStoreStub struct {
 	TaskStore
-	projectPages map[string]MessagePage
-	requests     []PageRequest
+	projectPages  map[string]MessagePage
+	personalPages map[string]MessagePage
+	requests      []PageRequest
 }
 
 func (s *taskExperiencePublishedStoreStub) ListProjectConversationMessages(_ context.Context, actorID, projectID,
@@ -185,6 +205,15 @@ func (s *taskExperiencePublishedStoreStub) ListProjectConversationMessages(_ con
 	}
 	s.requests = append(s.requests, request)
 	return s.projectPages[request.Cursor], nil
+}
+
+func (s *taskExperiencePublishedStoreStub) ListMessages(_ context.Context, actorID, conversationID string,
+	request PageRequest) (MessagePage, error) {
+	if actorID != "u1234567" || conversationID != "c1234567" {
+		return MessagePage{}, errors.New("unexpected personal conversation scope")
+	}
+	s.requests = append(s.requests, request)
+	return s.personalPages[request.Cursor], nil
 }
 
 func TestTaskExperienceResolvesLivePublishedMessageNotAssistantSnapshot(t *testing.T) {
@@ -215,5 +244,51 @@ func TestTaskExperienceResolvesLivePublishedMessageNotAssistantSnapshot(t *testi
 	}
 	if _, ok := newTaskExperienceCandidate(resolved, scope, "method", now); ok {
 		t.Fatal("a stale Task snapshot alone was accepted")
+	}
+}
+
+func TestTaskExperienceUsesExactFormalOutcomeWhenNoTaskAssistantSnapshot(t *testing.T) {
+	now := time.Date(2026, 11, 29, 4, 0, 0, 0, time.UTC)
+	scope := taskExperienceScope{AccountID: "u1234567", ConversationID: "c1234567"}
+	principal := identity.Principal{UserID: scope.AccountID, TokenID: "t1234567", Kind: identity.KindSession}
+	details := taskExperienceFixture(now, scope, "Check each event's original date before sorting the conclusion.")
+	details.AssistantMessage = nil
+	outcomeMessage := conversation.Message{
+		ID: "m7654321", OwnerID: scope.AccountID, ActorID: scope.AccountID, ConversationID: scope.ConversationID,
+		Role: conversation.RoleAssistant, Content: "The reviewed result is ready for the conversation.",
+		DeliveryStatus: conversation.DeliveryApplied,
+	}
+	details.Outcome = &TaskOutcome{TaskRevision: *details.Task.CurrentRevision, Kind: TaskOutcomeKindFinal, MessageID: outcomeMessage.ID}
+	store := &taskExperiencePublishedStoreStub{personalPages: map[string]MessagePage{"": {Items: []conversation.Message{outcomeMessage}}}}
+
+	resolved, err := resolveTaskExperiencePublishedMessage(context.Background(), store, principal, scope, details)
+	if err != nil || len(store.requests) != 1 || resolved.AssistantMessage == nil || resolved.AssistantMessage.Message.ID != outcomeMessage.ID {
+		t.Fatalf("formal Task outcome was not loaded through the authorized conversation reader: resolved=%+v requests=%v err=%v",
+			resolved.AssistantMessage, store.requests, err)
+	}
+	entry, ok := newTaskExperienceCandidate(resolved, scope, "method", now)
+	if !ok || entry.Evidence.MessageID != outcomeMessage.ID {
+		t.Fatalf("formal outcome was not bound to the verified Task result: entry=%+v ok=%t", entry, ok)
+	}
+
+	outcomeMessage.TaskID = "q7654321"
+	store.personalPages[""] = MessagePage{Items: []conversation.Message{outcomeMessage}}
+	resolved, err = resolveTaskExperiencePublishedMessage(context.Background(), store, principal, scope, details)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := newTaskExperienceCandidate(resolved, scope, "method", now); ok {
+		t.Fatal("a formal outcome message linked to another Task was accepted")
+	}
+
+	outcomeMessage.TaskID = ""
+	store.personalPages[""] = MessagePage{Items: []conversation.Message{outcomeMessage}}
+	details.Outcome = &TaskOutcome{TaskRevision: *details.Task.CurrentRevision - 1, Kind: TaskOutcomeKindFinal, MessageID: outcomeMessage.ID}
+	resolved, err = resolveTaskExperiencePublishedMessage(context.Background(), store, principal, scope, details)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := newTaskExperienceCandidate(resolved, scope, "method", now); ok {
+		t.Fatal("a formal outcome from another Task revision produced a reusable candidate")
 	}
 }

@@ -12,15 +12,20 @@ import (
 	"unicode/utf8"
 
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
 )
 
 type taskActivityRecordsStore struct {
 	*taskStoreStub
 	checkpoint              *StoredAgentCheckpoint
+	stepDetails             map[string]TaskStepDetailRecord
+	outputCaptureStatus     *TaskStepOutputCaptureStatusRecord
 	createdAt               time.Time
 	checkpointPageReadCalls int
 	taskEventPageReadCalls  int
+	stepDetailReadCalls     int
+	stepDetailConfirmCalls  int
 }
 
 func (s *taskActivityRecordsStore) SaveAgentCheckpoint(_ context.Context, checkpoint StoredAgentCheckpoint) (bool, error) {
@@ -74,6 +79,33 @@ func (s *taskActivityRecordsStore) GetTaskEventPage(_ context.Context, _ string,
 		page.Items = append(page.Items, event)
 	}
 	return page, s.storeErr
+}
+
+func (s *taskActivityRecordsStore) GetTaskStepDetail(_ context.Context, actorID, taskID, stepID string) (TaskStepDetailRecord, error) {
+	s.stepDetailReadCalls++
+	if actorID != s.details.Task.OwnerID || taskID != s.details.Task.ID {
+		return TaskStepDetailRecord{}, domain.NewError(domain.CodeNotFound, "task step detail not found")
+	}
+	record, ok := s.stepDetails[stepID]
+	if !ok {
+		return TaskStepDetailRecord{}, domain.NewError(domain.CodeNotFound, "task step detail not found")
+	}
+	return record, nil
+}
+
+func (s *taskActivityRecordsStore) ConfirmTaskStepDetailRead(context.Context, identity.Principal, string, string, []byte, string) (bool, error) {
+	s.stepDetailConfirmCalls++
+	return true, nil
+}
+
+func (s *taskActivityRecordsStore) GetTaskStepOutputCaptureStatus(_ context.Context, actorID, taskID, stepID string) (TaskStepOutputCaptureStatusRecord, error) {
+	if actorID != s.details.Task.OwnerID || taskID != s.details.Task.ID {
+		return TaskStepOutputCaptureStatusRecord{}, domain.NewError(domain.CodeNotFound, "supplemental output status not found")
+	}
+	if s.outputCaptureStatus == nil {
+		return TaskStepOutputCaptureStatusRecord{State: TaskStepOutputCaptureStateNotRecorded}, nil
+	}
+	return *s.outputCaptureStatus, nil
 }
 
 func newTaskActivityRecordsService(t *testing.T, details TaskDetails, events []task.Event,
@@ -151,7 +183,7 @@ func TestTaskActivityProjectsOnlyCommittedAssistantContent(t *testing.T) {
 	events := []map[string]any{
 		taskActivityMessageEvent(0, 1, []map[string]string{
 			{"type": "text", "text": "public assistant answer"},
-			{"type": "reasoning", "text": "private reasoning remains a separate record"},
+			{"type": "reasoning", "text": "DO_NOT_EXPOSE_PRIVATE_REASONING"},
 			{"type": "reasoning", "text": TaskAgentActivityReasoningSummaryMarker + "visible reasoning summary"},
 			{"type": "tool_call", "text": "DO_NOT_EXPOSE_TOOL_ARGUMENT"},
 			{"type": "tool_result", "text": "DO_NOT_EXPOSE_TOOL_RESULT"},
@@ -171,10 +203,11 @@ func TestTaskActivityProjectsOnlyCommittedAssistantContent(t *testing.T) {
 	for _, item := range page.Items {
 		got[item.Type] = item.ID
 	}
-	if got["assistant_message"] == "" || got["reasoning"] == "" || got["reasoning_summary"] == "" {
+	if got["assistant_message"] == "" || got["reasoning"] != "" || got["reasoning_summary"] == "" {
 		t.Fatalf("committed assistant content was not projected: %#v", page.Items)
 	}
-	if len(page.Items) != 3 || bytes.Contains(encoded, []byte("DO_NOT_EXPOSE_TOOL_ARGUMENT")) ||
+	if len(page.Items) != 2 || bytes.Contains(encoded, []byte("DO_NOT_EXPOSE_PRIVATE_REASONING")) ||
+		bytes.Contains(encoded, []byte("DO_NOT_EXPOSE_TOOL_ARGUMENT")) ||
 		bytes.Contains(encoded, []byte("DO_NOT_EXPOSE_TOOL_RESULT")) || bytes.Contains(encoded, []byte(TaskAgentActivityReasoningSummaryMarker)) {
 		t.Fatalf("private tool data or summary marker leaked: %s", encoded)
 	}
@@ -186,6 +219,196 @@ func TestTaskActivityProjectsOnlyCommittedAssistantContent(t *testing.T) {
 	if err != nil || detail.Content == nil || *detail.Content != "visible reasoning summary" || detail.Source != "agent_checkpoint" {
 		t.Fatalf("reasoning summary detail: page=%+v err=%v", detail, err)
 	}
+	privateID, ok := encodeTaskActivityRecordID(taskActivityRecordIdentity{Version: 1, TaskID: details.Task.ID,
+		Source: "checkpoint", AgentID: sessionID, Sequence: 0, Index: 1, Type: "reasoning"})
+	if !ok {
+		t.Fatal("could not encode legacy private reasoning record identity")
+	}
+	privateDetail, err := service.GetTaskActivityContentPage(context.Background(), taskTestPrincipal(), details.Task.ID, privateID, "")
+	if err != nil || privateDetail.Completeness != "unavailable" || privateDetail.Content != nil {
+		t.Fatalf("legacy private reasoning content was available: page=%+v err=%v", privateDetail, err)
+	}
+}
+
+func TestTaskActivityProjectsBoundedToolStepAndRechecksSavedDetail(t *testing.T) {
+	const sessionID, stepID, callID = "session_root", "s1234567", "call_123456"
+	details, step, event := taskActivityStepFixture(t, sessionID, stepID, callID, runtimeToolShellExec, task.StepSucceeded, "available")
+	service, store, sealer := newTaskActivityRecordsService(t, details, []task.Event{event}, nil)
+	if err := service.SetTaskStepDetailSealer(sealer); err != nil {
+		t.Fatal(err)
+	}
+	store.stepDetails = map[string]TaskStepDetailRecord{stepID: taskActivityStepDetailRecord(t, sealer, details, step, event.Sequence, false)}
+
+	page, err := service.GetTaskActivityPage(context.Background(), taskTestPrincipal(), details.Task.ID,
+		TaskActivityRequest{AgentID: sessionID})
+	if err != nil || len(page.Items) != 1 || len(page.Watermarks) != 2 ||
+		page.Watermarks[0].Source != "agent_checkpoint" || page.Watermarks[0].Sequence != -1 ||
+		page.Watermarks[1].Source != "task_events" || page.Watermarks[1].Sequence != event.Sequence {
+		t.Fatalf("read tool activity: page=%+v err=%v", page, err)
+	}
+	item := page.Items[0]
+	if item.Type != "tool_operation" || item.TaskVersion == nil || *item.TaskVersion != *step.TaskRevision ||
+		item.AgentID == nil || *item.AgentID != sessionID || item.StepID == nil || *item.StepID != stepID ||
+		item.CallID == nil || *item.CallID != callID || item.Status != string(task.StepSucceeded) ||
+		item.EvidenceState != "available" || item.OutputCaptureState != string(TaskStepOutputCaptureStateNotRecorded) ||
+		item.EventSequence == nil || *item.EventSequence != event.Sequence || item.Title != "Run a Workspace command" {
+		t.Fatalf("tool activity lost its identity, status, or evidence state: %+v", item)
+	}
+	encodedPage, err := json.Marshal(page)
+	if err != nil || bytes.Contains(encodedPage, []byte("DO_NOT_EXPOSE_RAW_TOOL_ARGUMENT")) ||
+		bytes.Contains(encodedPage, []byte("DO_NOT_EXPOSE_RAW_TOOL_OUTPUT")) ||
+		bytes.Contains(encodedPage, []byte("DO_NOT_EXPOSE_PRIVATE_STEP_SUMMARY")) ||
+		bytes.Contains(encodedPage, []byte("DO_NOT_EXPOSE_PRIVATE_REASONING")) {
+		t.Fatalf("tool event leaked raw or private content: %s err=%v", encodedPage, err)
+	}
+
+	beforeDetailRead := store.stepDetailReadCalls
+	content, err := service.GetTaskActivityContentPage(context.Background(), taskTestPrincipal(), details.Task.ID, item.ID, "")
+	if err != nil || content.Completeness != "complete" || content.Content == nil || store.stepDetailReadCalls != beforeDetailRead+1 ||
+		store.stepDetailConfirmCalls != 1 {
+		t.Fatalf("read authorized tool detail: page=%+v detail_reads=%d confirmations=%d err=%v",
+			content, store.stepDetailReadCalls, store.stepDetailConfirmCalls, err)
+	}
+	if !strings.Contains(*content.Content, `"output_capture_state":"not_recorded"`) ||
+		!strings.Contains(*content.Content, "The command completed successfully.") ||
+		strings.Contains(*content.Content, "DO_NOT_EXPOSE_RAW_TOOL_ARGUMENT") ||
+		strings.Contains(*content.Content, "DO_NOT_EXPOSE_RAW_TOOL_OUTPUT") ||
+		strings.Contains(*content.Content, "DO_NOT_EXPOSE_PRIVATE_REASONING") {
+		t.Fatalf("saved detail did not remain bounded or capture absence was hidden: %s", *content.Content)
+	}
+}
+
+func TestTaskActivityMarksToolFailureUnknownMissingExpiredAndTruncatedEvidence(t *testing.T) {
+	t.Run("failed operation without saved detail", func(t *testing.T) {
+		const sessionID, stepID, callID = "session_root", "s1234567", "call_123456"
+		details, _, event := taskActivityStepFixture(t, sessionID, stepID, callID, cloudDSHWebSearchToolName, task.StepFailed, "not_recorded")
+		service, _, _ := newTaskActivityRecordsService(t, details, []task.Event{event}, nil)
+		page, err := service.GetTaskActivityPage(context.Background(), taskTestPrincipal(), details.Task.ID,
+			TaskActivityRequest{AgentID: sessionID})
+		if err != nil || len(page.Items) != 1 || page.Items[0].Status != string(task.StepFailed) ||
+			page.Items[0].EvidenceState != "not_recorded" || page.Items[0].ContentState != "not_recorded" ||
+			page.Items[0].Preview == nil || !strings.Contains(*page.Items[0].Preview, "failed") {
+			t.Fatalf("failed operation was misreported: page=%+v err=%v", page, err)
+		}
+		content, err := service.GetTaskActivityContentPage(context.Background(), taskTestPrincipal(), details.Task.ID, page.Items[0].ID, "")
+		if err != nil || content.Completeness != "not_recorded" || content.Content != nil {
+			t.Fatalf("missing detail was not marked unavailable: page=%+v err=%v", content, err)
+		}
+	})
+
+	t.Run("unknown operation never exposes its result", func(t *testing.T) {
+		const sessionID, stepID, callID = "session_root", "s1234567", "call_123456"
+		details, step, event := taskActivityStepFixture(t, sessionID, stepID, callID, cloudDSHWebSearchToolName, task.StepUnknown, "available")
+		service, store, sealer := newTaskActivityRecordsService(t, details, []task.Event{event}, nil)
+		if err := service.SetTaskStepDetailSealer(sealer); err != nil {
+			t.Fatal(err)
+		}
+		store.stepDetails = map[string]TaskStepDetailRecord{stepID: taskActivityStepDetailRecord(t, sealer, details, step, event.Sequence, false)}
+		page, err := service.GetTaskActivityPage(context.Background(), taskTestPrincipal(), details.Task.ID,
+			TaskActivityRequest{AgentID: sessionID})
+		if err != nil || len(page.Items) != 1 || page.Items[0].Status != string(task.StepUnknown) || page.Items[0].EvidenceState != "unknown" {
+			t.Fatalf("unknown operation status was lost: page=%+v err=%v", page, err)
+		}
+		content, err := service.GetTaskActivityContentPage(context.Background(), taskTestPrincipal(), details.Task.ID, page.Items[0].ID, "")
+		if err != nil || content.Completeness != "unavailable" || content.Content != nil || store.stepDetailReadCalls != 0 {
+			t.Fatalf("unknown operation detail was read or exposed: page=%+v detail_reads=%d err=%v", content, store.stepDetailReadCalls, err)
+		}
+	})
+
+	t.Run("expired detail", func(t *testing.T) {
+		const sessionID, stepID, callID = "session_root", "s1234567", "call_123456"
+		details, _, event := taskActivityStepFixture(t, sessionID, stepID, callID, cloudDSHWebSearchToolName, task.StepSucceeded, "expired")
+		service, _, _ := newTaskActivityRecordsService(t, details, []task.Event{event}, nil)
+		page, err := service.GetTaskActivityPage(context.Background(), taskTestPrincipal(), details.Task.ID,
+			TaskActivityRequest{AgentID: sessionID})
+		if err != nil || len(page.Items) != 1 || page.Items[0].EvidenceState != "expired" {
+			t.Fatalf("expired detail state was lost: page=%+v err=%v", page, err)
+		}
+		content, err := service.GetTaskActivityContentPage(context.Background(), taskTestPrincipal(), details.Task.ID, page.Items[0].ID, "")
+		if err != nil || content.Completeness != "expired" || content.Content != nil {
+			t.Fatalf("expired detail was not explicitly unavailable: page=%+v err=%v", content, err)
+		}
+	})
+
+	t.Run("truncated saved detail", func(t *testing.T) {
+		const sessionID, stepID, callID = "session_root", "s1234567", "call_123456"
+		details, step, event := taskActivityStepFixture(t, sessionID, stepID, callID, cloudDSHWebSearchToolName, task.StepSucceeded, "available")
+		service, store, sealer := newTaskActivityRecordsService(t, details, []task.Event{event}, nil)
+		if err := service.SetTaskStepDetailSealer(sealer); err != nil {
+			t.Fatal(err)
+		}
+		store.stepDetails = map[string]TaskStepDetailRecord{stepID: taskActivityStepDetailRecord(t, sealer, details, step, event.Sequence, true)}
+		page, err := service.GetTaskActivityPage(context.Background(), taskTestPrincipal(), details.Task.ID,
+			TaskActivityRequest{AgentID: sessionID})
+		if err != nil || len(page.Items) != 1 {
+			t.Fatalf("read truncated tool activity: page=%+v err=%v", page, err)
+		}
+		content, err := service.GetTaskActivityContentPage(context.Background(), taskTestPrincipal(), details.Task.ID, page.Items[0].ID, "")
+		if err != nil || content.Completeness != "truncated" || content.Content == nil || !strings.Contains(*content.Content, `"truncated":true`) {
+			t.Fatalf("truncated saved detail was not identified: page=%+v err=%v", content, err)
+		}
+	})
+}
+
+func TestTaskActivityToolDetailIsNotReadAfterTaskPermissionRevocation(t *testing.T) {
+	const sessionID, stepID, callID = "session_root", "s1234567", "call_123456"
+	details, step, event := taskActivityStepFixture(t, sessionID, stepID, callID, cloudDSHWebSearchToolName, task.StepSucceeded, "available")
+	authorizer := &taskAuthorizerStub{}
+	service, store, sealer := newTaskActivityRecordsService(t, details, []task.Event{event}, authorizer)
+	if err := service.SetTaskStepDetailSealer(sealer); err != nil {
+		t.Fatal(err)
+	}
+	store.stepDetails = map[string]TaskStepDetailRecord{stepID: taskActivityStepDetailRecord(t, sealer, details, step, event.Sequence, false)}
+	page, err := service.GetTaskActivityPage(context.Background(), taskTestPrincipal(), details.Task.ID,
+		TaskActivityRequest{AgentID: sessionID})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("read authorized tool activity: page=%+v err=%v", page, err)
+	}
+	authorizer.err = domain.NewError(domain.CodeForbidden, "task access revoked")
+	content, err := service.GetTaskActivityContentPage(context.Background(), taskTestPrincipal(), details.Task.ID, page.Items[0].ID, "")
+	code := domain.CodeOf(err)
+	if (code != domain.CodeForbidden && code != domain.CodeNotFound) || content.Content != nil || store.stepDetailReadCalls != 0 {
+		t.Fatalf("revoked activity content reached saved detail: page=%+v detail_reads=%d err=%v", content, store.stepDetailReadCalls, err)
+	}
+}
+
+func taskActivityStepFixture(t *testing.T, agentID, stepID, callID, toolName string, status task.StepStatus,
+	detailState string) (TaskDetails, task.Step, task.Event) {
+	t.Helper()
+	revision := int64(3)
+	details := taskActivityDetails(agentID)
+	details.Task.EventSequence = 1
+	details.Task.CurrentRevision = &revision
+	details.Task.Authorization.Version = 1
+	step := task.Step{ID: stepID, TaskID: details.Task.ID, Sequence: 4, Attempt: 1, Kind: "tool", Status: status,
+		Title: "DO_NOT_EXPOSE_PRIVATE_STEP_TITLE", Summary: "DO_NOT_EXPOSE_PRIVATE_STEP_SUMMARY", AgentSessionID: agentID,
+		TaskRevision: &revision, ToolCallKey: callID, ToolName: toolName, RequestDigest: bytes.Repeat([]byte{0x3a}, sha256.Size),
+		Phase: "execute", DetailState: detailState}
+	details.Steps = []task.Step{step}
+	payload, err := agentStepEvent(step, task.Usage{}, map[string]any{"tool": toolName, "call_id": callID,
+		"arguments": "DO_NOT_EXPOSE_RAW_TOOL_ARGUMENT", "output": "DO_NOT_EXPOSE_RAW_TOOL_OUTPUT",
+		"reasoning": "DO_NOT_EXPOSE_PRIVATE_REASONING"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := task.Event{TaskID: details.Task.ID, Sequence: 1, Type: "task.step", Payload: payload,
+		CreatedAt: time.Date(2026, 11, 27, 1, 2, 3, 0, time.UTC)}
+	return details, step, event
+}
+
+func taskActivityStepDetailRecord(t *testing.T, sealer *Sealer, details TaskDetails, step task.Step,
+	eventSequence int64, truncated bool) TaskStepDetailRecord {
+	t.Helper()
+	const input = "Search query: public source."
+	document := TaskStepDetailDocument{Object: "Search public sources", Input: input, Result: "The command completed successfully."}
+	ciphertext, digest, size, err := sealTaskStepDetail(sealer, details.Task.OwnerID, details.Task.ID, step.ID,
+		*step.TaskRevision, document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return TaskStepDetailRecord{TaskID: details.Task.ID, OwnerID: details.Task.OwnerID, StepID: step.ID,
+		TaskRevision: *step.TaskRevision, EventSequence: eventSequence, Ciphertext: ciphertext, SHA256: digest,
+		SizeBytes: size, Truncated: truncated, ToolStatus: step.Status, ToolName: step.ToolName, ToolCallKey: step.ToolCallKey}
 }
 
 func TestTaskActivityHistoryAndAfterCursorsAreBoundAndStable(t *testing.T) {

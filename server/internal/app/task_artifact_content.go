@@ -27,6 +27,14 @@ type TaskArtifactContent struct {
 	Body      io.ReadSeekCloser
 }
 
+// TaskConversationContentUnavailable reports the user-facing consequence of
+// a privacy interruption without disclosing the protected result or evidence.
+func TaskConversationContentUnavailable() error {
+	err := domain.NewError(domain.CodeForbidden, "任务所属的会话已中断，结果暂不可查看。请在新会话中继续。")
+	err.Details["reason"] = "privacy_context_blocked"
+	return err
+}
+
 func (s *TaskService) SetTaskArtifactReader(reader TaskArtifactReader) error {
 	if s == nil || reader == nil {
 		return domain.NewError(domain.CodeInvalidArgument, "task artifact reader is required")
@@ -45,6 +53,9 @@ func (s *TaskService) OpenTaskArtifactContent(ctx context.Context, principal ide
 	details, err := s.Get(ctx, principal, taskID)
 	if err != nil {
 		return TaskArtifactContent{}, err
+	}
+	if details.ConversationDeliveryBlockedReason != "" {
+		return TaskArtifactContent{}, TaskConversationContentUnavailable()
 	}
 	for _, artifact := range details.Artifacts {
 		if artifact.ID != artifactID {
@@ -79,6 +90,16 @@ func (s *TaskService) OpenTaskArtifactContent(ctx context.Context, principal ide
 		}
 		if body == nil {
 			return TaskArtifactContent{}, domain.NewError(domain.CodeInvalidState, "task artifact content is unavailable")
+		}
+		// Opening a workspace body may take time. Recheck the Task after it is
+		// opened so a privacy interruption during that operation cannot return
+		// a newly opened body to the client.
+		latest, err := s.Get(ctx, principal, taskID)
+		if err != nil {
+			return TaskArtifactContent{}, errors.Join(err, body.Close())
+		}
+		if latest.ConversationDeliveryBlockedReason != "" {
+			return TaskArtifactContent{}, errors.Join(TaskConversationContentUnavailable(), body.Close())
 		}
 		return TaskArtifactContent{Filename: path.Base(artifact.Path), MediaType: mediaType,
 			SizeBytes: artifact.SizeBytes, SHA256: artifact.SHA256, Body: body}, nil

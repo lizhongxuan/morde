@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 
 	"morde/server/internal/app"
@@ -129,5 +131,101 @@ func TestNestedAgentSessionsEnforceDepthSubtreeAndCancellation(t *testing.T) {
 	wrongTask.TaskID = "q7654321"
 	if _, err := service.Get(ctx, wrongTask, root, grandchild.SessionID); domain.CodeOf(err) != domain.CodeUnauthenticated {
 		t.Fatalf("other task accessed nested child: %v", err)
+	}
+}
+
+func TestAgentChildSessionSiblingLimitIsDurableAndIdempotent(t *testing.T) {
+	ctx := context.Background()
+	fixture := createS03RunningAgentTask(t, newRouteActionsTestFixture(t), "agent-child-sibling-limit", false)
+	service, err := app.NewAgentChildSessionService(fixture.route.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := fixture.fence.AgentSessionID
+	baseline := rootAgentCheckpointBaselineForTest(t, fixture.route.store, fixture.task.ID, fixture.task.OwnerID, root)
+	create := func(spawnKey string, maxChildren int) (app.AgentChildSession, bool, error) {
+		return service.Create(ctx, app.AgentChildSessionCommand{Fence: fixture.fence, ParentSessionID: root,
+			SpawnKey: spawnKey, RootCheckpointThroughSequence: baseline,
+			Arguments: []byte(`{"objective":"inspect a public news source"}`), Title: "Inspect source",
+			AllowedTools: []string{"workspace_read"}, Background: true, MaxChildren: maxChildren})
+	}
+	first, replayed, err := create("news_source_one", 3)
+	if err != nil || replayed {
+		t.Fatalf("create first news child: replayed=%t err=%v", replayed, err)
+	}
+	second, replayed, err := create("news_source_two", 3)
+	if err != nil || replayed {
+		t.Fatalf("create second news child: replayed=%t err=%v", replayed, err)
+	}
+	third, replayed, err := create("news_source_three", 3)
+	if err != nil || replayed {
+		t.Fatalf("create third news child: replayed=%t err=%v", replayed, err)
+	}
+	if first.SessionID == second.SessionID || second.SessionID == third.SessionID || first.SessionID == third.SessionID {
+		t.Fatal("distinct news sources shared a child session")
+	}
+	if replay, duplicate, err := create("news_source_one", 3); err != nil || !duplicate || replay.SessionID != first.SessionID {
+		t.Fatalf("same spawn replay failed at sibling cap: child=%+v replayed=%t err=%v", replay, duplicate, err)
+	}
+	if _, _, err := create("news_source_four", 3); domain.CodeOf(err) != domain.CodeQuotaExceeded {
+		t.Fatalf("fourth sibling exceeded durable parallel research cap: %v", err)
+	}
+	children, err := service.List(ctx, fixture.fence, root)
+	if err != nil || len(children) != 3 {
+		t.Fatalf("root children after capped creation = %d, err=%v", len(children), err)
+	}
+}
+
+func TestAgentChildSessionSiblingLimitHoldsUnderConcurrentCreates(t *testing.T) {
+	ctx := context.Background()
+	fixture := createS03RunningAgentTask(t, newRouteActionsTestFixture(t), "agent-child-sibling-limit-concurrent", false)
+	service, err := app.NewAgentChildSessionService(fixture.route.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := fixture.fence.AgentSessionID
+	baseline := rootAgentCheckpointBaselineForTest(t, fixture.route.store, fixture.task.ID, fixture.task.OwnerID, root)
+	type createResult struct {
+		child    app.AgentChildSession
+		err      error
+		replayed bool
+	}
+	const callers = 6
+	results := make(chan createResult, callers)
+	var start sync.WaitGroup
+	var workers sync.WaitGroup
+	start.Add(1)
+	workers.Add(callers)
+	for index := 0; index < callers; index++ {
+		go func(index int) {
+			defer workers.Done()
+			start.Wait()
+			child, replayed, err := service.Create(ctx, app.AgentChildSessionCommand{Fence: fixture.fence,
+				ParentSessionID: root, SpawnKey: fmt.Sprintf("news_source_%d", index),
+				RootCheckpointThroughSequence: baseline, Arguments: []byte(fmt.Sprintf(`{"objective":"inspect source %d"}`, index)),
+				Title: "Inspect source", AllowedTools: []string{"workspace_read"}, Background: true, MaxChildren: 3})
+			results <- createResult{child: child, err: err, replayed: replayed}
+		}(index)
+	}
+	start.Done()
+	workers.Wait()
+	close(results)
+	succeeded, rejected := 0, 0
+	seen := make(map[string]struct{}, 3)
+	for result := range results {
+		if result.err == nil && !result.replayed {
+			succeeded++
+			seen[result.child.SessionID] = struct{}{}
+			continue
+		}
+		if domain.CodeOf(result.err) != domain.CodeQuotaExceeded {
+			t.Fatalf("concurrent child create returned unexpected result: replayed=%t child=%+v err=%v", result.replayed, result.child, result.err)
+		}
+		rejected++
+	}
+	children, err := service.List(ctx, fixture.fence, root)
+	if err != nil || succeeded != 3 || rejected != callers-3 || len(seen) != 3 || len(children) != 3 {
+		t.Fatalf("concurrent sibling cap: succeeded=%d rejected=%d unique=%d stored=%d err=%v; want exactly 3 accepted",
+			succeeded, rejected, len(seen), len(children), err)
 	}
 }

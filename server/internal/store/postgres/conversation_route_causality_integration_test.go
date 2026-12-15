@@ -448,6 +448,13 @@ func TestConversationRouteCausalityMigrationPreservesAndProtectsLedger(t *testin
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("restore causal routing migration: %v", err)
 	}
+	prior, found, err := store.ClaimConversationRoute(ctx, "causal-migration-recovery-worker", time.Minute)
+	if err != nil || !found || prior.Message.ID != fixture.Message.ID {
+		t.Fatalf("reclaim in-flight route after execution-version migration: id=%s found=%t err=%v", prior.Message.ID, found, err)
+	}
+	if err := store.FailConversationRoute(ctx, prior, "routing_action_unavailable"); err != nil {
+		t.Fatalf("settle recovered pre-migration route: %v", err)
+	}
 	var phase, state string
 	if err := store.pool.QueryRow(ctx, `SELECT phase,state FROM conversation_route_model_calls WHERE message_id=$1`, fixture.Message.ID).
 		Scan(&phase, &state); err != nil || phase != "normal" || state != "settled" {

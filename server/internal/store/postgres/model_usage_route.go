@@ -18,6 +18,8 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
+	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/project"
 	"morde/server/internal/domain/task"
 )
@@ -179,7 +181,7 @@ func conversationRouteHistoryProjectionMatches(expected, actual []app.Conversati
 	return incomplete || index == len(expected)
 }
 
-func checkConversationRouteModelFence(ctx context.Context, tx pgx.Tx, fence app.ConversationRouteModelFence, modelID string) error {
+func checkConversationRouteModelFence(ctx context.Context, tx pgx.Tx, fence app.ConversationRouteModelFence, modelID string, sealer *app.Sealer) error {
 	claim, value := fence.Claim, fence.Context
 	if value.ActorID != claim.Message.ActorID || value.ReferenceTaskID != claim.Input.ReferenceTaskID ||
 		(value.ContentTruncated && len(value.ContentSources) == 0 && value.CurrentMessageID != claim.Message.ID) ||
@@ -197,12 +199,17 @@ func checkConversationRouteModelFence(ctx context.Context, tx pgx.Tx, fence app.
 	if err != nil || selected != modelID {
 		return domain.NewError(domain.CodeInvalidState, "route model selection changed")
 	}
-	snapshot, err := loadConversationRouteSnapshotInTx(ctx, tx, claim, true)
+	snapshot, err := loadConversationRouteSnapshotInTx(ctx, tx, claim, true, sealer)
 	if err != nil {
 		return err
 	}
 	expected := snapshot.Context
 	expected.ModelID = modelID
+	if err := checkConversationRoutePersonalProjection(ctx, tx, claim, value); err != nil {
+		return err
+	}
+	expected.ConversationID = value.ConversationID
+	expected.PersonalPreferences = value.PersonalPreferences
 	if !conversationRouteModelContentProjectionMatches(&expected, value, claim) {
 		return domain.NewError(domain.CodeConflict, "authorized route message source changed")
 	}
@@ -241,7 +248,16 @@ WHERE message_id=$1 AND actor_id=$2 AND state='settled' AND phase='normal' AND a
 			!bytes.Equal(snapshot.Summary.SourcesSHA256, value.SummarySourcesSHA256) {
 			return domain.NewError(domain.CodeConflict, "authorized route summary changed")
 		}
+		sourceReferences, sourceReferenceCount, sourceReferencesIncomplete, err :=
+			app.ProjectConversationRouteSummarySourceReferences(snapshot.Summary.Sources, snapshot.Summary.SourcesSHA256)
+		if err != nil || !reflect.DeepEqual(sourceReferences, value.SummarySourceRefs) ||
+			sourceReferenceCount != value.SummarySourceRefsCount || sourceReferencesIncomplete != value.SummarySourceRefsIncomplete {
+			return domain.NewError(domain.CodeConflict, "authorized route summary source references changed")
+		}
 		expected.SummaryText = value.SummaryText
+		expected.SummarySourceRefs = sourceReferences
+		expected.SummarySourceRefsCount = sourceReferenceCount
+		expected.SummarySourceRefsIncomplete = sourceReferencesIncomplete
 		expected.History = app.ConversationRouteHistoryWithoutSummarySources(expected.History, snapshot.Summary.Sources)
 	} else {
 		expected.SummaryVersion, expected.SummarySHA256, expected.SummarySourcesSHA256, expected.SummaryText = 0, nil, nil, ""
@@ -313,6 +329,9 @@ WHERE message_id=$1 AND actor_id=$2 AND state='settled' AND phase='normal' AND a
 	expected.Candidates = value.Candidates
 	expected.RequestCandidates = value.RequestCandidates
 	expected.AggregationCandidates = value.AggregationCandidates
+	// This only selects the bounded model-input projection. Candidate identity,
+	// authorization and contents above are still revalidated from the snapshot.
+	expected.CompactPriorRequestPreviews = value.CompactPriorRequestPreviews
 	expected.CandidateSetIncomplete = value.CandidateSetIncomplete
 	expected.TaskCandidateSetIncomplete = value.TaskCandidateSetIncomplete
 	expected.RequestCandidateSetIncomplete = value.RequestCandidateSetIncomplete
@@ -395,6 +414,72 @@ WHERE m.id=$1 FOR SHARE OF m`, item.MessageID, claim.Message.ConversationID, cla
 			string(candidate.Status), candidate.Revision, candidate.Objective).Scan(&valid)
 		if err != nil || !valid {
 			return domain.NewError(domain.CodeConflict, "route candidate changed")
+		}
+	}
+	return nil
+}
+
+// Only the Worker may enrich the database snapshot with personal preferences.
+// Check their exact authorized source under the same transaction before
+// admitting the enriched context as a model input.
+func checkConversationRoutePersonalProjection(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim,
+	value app.ConversationRouteContext) error {
+	preferences := value.PersonalPreferences
+	if value.ConversationID != "" && value.ConversationID != claim.Message.ConversationID {
+		return domain.NewError(domain.CodeConflict, "conversation personal context identity changed")
+	}
+	if preferences == nil {
+		return nil
+	}
+	if claim.Input.ProjectID != "" || claim.Message.ActorID != claim.Message.OwnerID ||
+		value.ConversationID != claim.Message.ConversationID || preferences.OwnerID != claim.Message.OwnerID ||
+		preferences.ConversationID != claim.Message.ConversationID || preferences.TokenID != claim.Authorization.TokenID ||
+		string(preferences.CredentialKind) != claim.Authorization.Kind || preferences.AuthorizationVersion != claim.Authorization.Version ||
+		preferences.SettingsRevision < 0 || preferences.DataWatermark < 0 || len(preferences.Items) > 8 ||
+		(!preferences.MemoryEnabled && len(preferences.Items) != 0) {
+		return domain.NewError(domain.CodeForbidden, "conversation personal context is not authorized")
+	}
+	if err := requireConversationRouteScope(ctx, tx, claim, identity.ScopeTaskRead); err != nil {
+		return errors.Join(app.ErrMainAgentReplyAuthorizationChanged, err)
+	}
+	if len(preferences.Items) == 0 {
+		if _, err := tx.Exec(ctx, `INSERT INTO account_change_counters (service_instance_id,owner_id,last_sequence)
+VALUES ($1::uuid,$2,0) ON CONFLICT (service_instance_id,owner_id) DO NOTHING`, claim.ServiceInstanceID, claim.Message.OwnerID); err != nil {
+			return err
+		}
+		var sequence int64
+		if err := tx.QueryRow(ctx, `SELECT last_sequence FROM account_change_counters WHERE service_instance_id=$1::uuid AND owner_id=$2 FOR SHARE`,
+			claim.ServiceInstanceID, claim.Message.OwnerID).Scan(&sequence); err != nil {
+			return err
+		}
+		enabled, revision, err := conversationRouteMemorySettingInTx(ctx, tx, claim.ServiceInstanceID, claim.Message.OwnerID)
+		if err != nil {
+			return err
+		}
+		if enabled != preferences.MemoryEnabled || revision != preferences.SettingsRevision {
+			return errors.Join(app.ErrMainAgentReplyPrivacyChanged, domain.NewError(domain.CodeConflict, "conversation memory setting changed"))
+		}
+		return nil
+	}
+	if err := lockConversationRoutePersonalPreferences(ctx, tx, claim,
+		app.ConversationRouteSnapshot{Context: app.ConversationRouteContext{PersonalPreferences: preferences}}); err != nil {
+		return mainAgentTurnPrivacyError(err)
+	}
+	for _, item := range preferences.Items {
+		var body []byte
+		err := tx.QueryRow(ctx, `SELECT body FROM personal_objects WHERE service_instance_id=$1::uuid AND owner_id=$2
+ AND object_type=$3 AND object_id=$4`, claim.ServiceInstanceID, claim.Message.OwnerID, personal.ObjectTypeMemory, item.ObjectID).Scan(&body)
+		var saved struct {
+			Content  string  `json:"content"`
+			Category *string `json:"category"`
+		}
+		if err != nil || personal.ValidateObjectBody(personal.ObjectTypeMemory, item.ObjectID, body) != nil ||
+			json.Unmarshal(body, &saved) != nil || saved.Category == nil || *saved.Category != "preference" {
+			return domain.NewError(domain.CodeConflict, "conversation preference source is unavailable")
+		}
+		preview, _ := app.ConversationRouteTextPreview(saved.Content, 512)
+		if preview != item.Content {
+			return domain.NewError(domain.CodeConflict, "conversation preference content changed")
 		}
 	}
 	return nil
@@ -540,7 +625,7 @@ ORDER BY (state IN ('reserved','dispatched')) DESC,(phase=$3 AND attempt=$4) DES
 				unresolved = true
 				return nil
 			}
-			if err := checkModelCaller(ctx, tx, call); err != nil {
+			if err := checkModelCaller(ctx, tx, call, s.operationResultSealer.Load()); err != nil {
 				return err
 			}
 			if legacyPrior && state == "settled" {
@@ -558,7 +643,7 @@ ORDER BY (state IN ('reserved','dispatched')) DESC,(phase=$3 AND attempt=$4) DES
 			if state == "settled" && phase == "normal" && attempt == 0 && priorAttempt == 0 && priorPhase == phase &&
 				strings.HasPrefix(call.CallID, "mdl_") && call.LegacyCallID != "" && priorCall == call.CallID &&
 				priorProject == call.ProjectID && priorModel == call.ModelID && priorVersion.Equal(call.ConnectionVersion) {
-				if err := checkModelCaller(ctx, tx, call); err != nil {
+				if err := checkModelCaller(ctx, tx, call, s.operationResultSealer.Load()); err != nil {
 					return err
 				}
 				var value app.ConversationRouteDecision
@@ -596,7 +681,7 @@ ORDER BY (state IN ('reserved','dispatched')) DESC,(phase=$3 AND attempt=$4) DES
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("find route model call: %w", err)
 		}
-		if err := checkModelCaller(ctx, tx, call); err != nil {
+		if err := checkModelCaller(ctx, tx, call, s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		if call.Route.Claim.Input.ResponseMode == app.ConversationResponseLongForm {
@@ -612,7 +697,7 @@ WHERE message_id=$1 AND actor_id=$2 AND state='processing' AND lease_owner=$3 AN
 		if call.ProjectID != "" && !call.PersonalModel && projectCall == nil {
 			return app.ErrRouteProjectReservationRequired
 		}
-		if err := reserveModelCallInTx(ctx, tx, call, projectCall); err != nil {
+		if err := reserveModelCallInTx(ctx, tx, call, projectCall, s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		args := []any{
@@ -880,7 +965,7 @@ func (s *Store) BeginConversationRouteModelCall(ctx context.Context, call app.Mo
 		if err := lockModelLedgerOwner(ctx, tx, call.OwnerID); err != nil {
 			return err
 		}
-		if err := checkModelCaller(ctx, tx, call); err != nil {
+		if err := checkModelCaller(ctx, tx, call, s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		if call.Route.Claim.Input.ResponseMode == app.ConversationResponseLongForm {
@@ -1228,7 +1313,7 @@ func (s *Store) RecoverConversationCoordinatorModelOutput(ctx context.Context, f
 	var output string
 	stopReason := "stop"
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		if err := checkConversationRouteModelFence(ctx, tx, fence, value.ModelID); err != nil {
+		if err := checkConversationRouteModelFence(ctx, tx, fence, value.ModelID, s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		var state, modelID string

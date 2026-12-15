@@ -11,19 +11,41 @@ func TestBudgetValidate(t *testing.T) {
 	if err := (Budget{ActiveSeconds: 1800, ToolCalls: 100, ModelTokens: DefaultModelTokens}).Validate(); err != nil {
 		t.Fatal(err)
 	}
+	if err := (Budget{ActiveSeconds: MaxCumulativeActiveSeconds, ToolCalls: MaxCumulativeToolCalls, ModelTokens: MaxModelTokens}).Validate(); err != nil {
+		t.Fatalf("valid renewed Task allocation rejected: %v", err)
+	}
 	for _, modelTokens := range []int64{50001, MaxModelTokens} {
 		if err := (Budget{ActiveSeconds: 1800, ToolCalls: 100, ModelTokens: modelTokens}).Validate(); err != nil {
 			t.Errorf("valid Task model token budget %d rejected: %v", modelTokens, err)
 		}
 	}
 	for _, budget := range []Budget{
-		{ActiveSeconds: 1801, ToolCalls: 100, ModelTokens: DefaultModelTokens},
-		{ActiveSeconds: 1, ToolCalls: 101, ModelTokens: DefaultModelTokens},
+		{ActiveSeconds: MaxCumulativeActiveSeconds + 1, ToolCalls: 100, ModelTokens: DefaultModelTokens},
+		{ActiveSeconds: 1, ToolCalls: MaxCumulativeToolCalls + 1, ModelTokens: DefaultModelTokens},
 		{ActiveSeconds: 1, ToolCalls: 1, ModelTokens: MaxModelTokens + 1},
 		{ActiveSeconds: 0, ToolCalls: 1, ModelTokens: 1},
 	} {
 		if err := budget.Validate(); err == nil {
 			t.Errorf("budget %#v accepted", budget)
+		}
+	}
+}
+
+func TestInitialTaskBudgetRetainsLegacyCaps(t *testing.T) {
+	for _, budget := range []Budget{
+		{ActiveSeconds: 1800, ToolCalls: 100, ModelTokens: DefaultModelTokens},
+		{ActiveSeconds: 1, ToolCalls: 1, ModelTokens: MaxModelTokens},
+	} {
+		if err := budget.ValidateInitial(); err != nil {
+			t.Errorf("valid initial Task budget rejected: %v", err)
+		}
+	}
+	for _, budget := range []Budget{
+		{ActiveSeconds: 1801, ToolCalls: 100, ModelTokens: DefaultModelTokens},
+		{ActiveSeconds: 1, ToolCalls: 101, ModelTokens: DefaultModelTokens},
+	} {
+		if err := budget.ValidateInitial(); err == nil {
+			t.Errorf("legacy initial Task budget %#v accepted above its cap", budget)
 		}
 	}
 }
@@ -216,13 +238,27 @@ func TestTaskWaitConsumptionValidatesStableIdentityAndFence(t *testing.T) {
 }
 
 func TestTaskWaitEventValidate(t *testing.T) {
-	valid := TaskWaitEvent{TaskID: "q1234567", TaskRevision: 0, WaitSequence: 2, EventID: "o1234567", EventType: "resource_ready"}
+	valid := TaskWaitEvent{TaskID: "q1234567", OwnerID: "u1234567", TaskRevision: 0, TaskAuthorizationVersion: 1,
+		WaitSequence: 2, EventID: "o1234567", EventType: "resource_ready", SourceKind: TaskWaitEventSourceWebhook,
+		SourceID: "e1234567", SourceAuthorizationVersion: 1}
 	if err := valid.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	valid.EventType = "ResourceReady"
-	if err := valid.Validate(); err == nil {
-		t.Fatal("non-canonical event type was accepted")
+	for name, mutate := range map[string]func(*TaskWaitEvent){
+		"owner":               func(value *TaskWaitEvent) { value.OwnerID = "" },
+		"task auth version":   func(value *TaskWaitEvent) { value.TaskAuthorizationVersion = 0 },
+		"source kind":         func(value *TaskWaitEvent) { value.SourceKind = "untrusted" },
+		"source id":           func(value *TaskWaitEvent) { value.SourceID = "../other" },
+		"source auth version": func(value *TaskWaitEvent) { value.SourceAuthorizationVersion = 0 },
+		"event type":          func(value *TaskWaitEvent) { value.EventType = "ResourceReady" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := valid
+			mutate(&invalid)
+			if err := invalid.Validate(); err == nil {
+				t.Fatal("invalid Task wait event was accepted")
+			}
+		})
 	}
 }
 

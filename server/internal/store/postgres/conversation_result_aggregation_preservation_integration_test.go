@@ -106,6 +106,21 @@ WHERE s.task_id=$1 AND s.state='published'`, value.ID).
 		t.Fatalf("interrupted message sync change missing: before=%d after=%d err=%v", beforeChanges, afterChanges, err)
 	}
 	restarted := New(f.store.pool)
+	if err := restarted.SetOperationResultSealer(f.store.operationResultSealer.Load()); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.EnsureOperationResultSealerIdentity(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.BackfillTaskAssistantOutputs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var protectedSnapshots int
+	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FROM task_assistant_output_records
+WHERE task_id=$1 AND output_kind='assistant_snapshot' AND object_id=$2 AND task_revision=0 AND turn_id=$3 AND state='sealed_v2'`,
+		value.ID, oldMessageID, oldTurnID).Scan(&protectedSnapshots); err != nil || protectedSnapshots != 1 {
+		t.Fatalf("backfilled previous snapshot records=%d err=%v", protectedSnapshots, err)
+	}
 	details, err := restarted.GetTask(ctx, value.ID, f.ownerID)
 	if err != nil || !details.ResultMessagePublished || details.AssistantMessage == nil || details.AssistantMessage.Message.ID != oldMessageID ||
 		details.AssistantMessage.TaskRevision == nil || *details.AssistantMessage.TaskRevision != 0 || details.AssistantMessage.ResultEventSequence != nil {
@@ -114,6 +129,24 @@ WHERE s.task_id=$1 AND s.state='published'`, value.ID).
 	sources, err := restarted.ListConversationResultSources(ctx, f.ownerID, f.conversation.ID, []string{newMessageID})
 	if err != nil || len(sources[newMessageID]) != 1 || sources[newMessageID][0].TaskRevision != 1 || sources[newMessageID][0].EventSequence != value.EventSequence {
 		t.Fatalf("new result source not independently recoverable: %+v err=%v", sources, err)
+	}
+	for _, query := range []string{
+		`UPDATE tasks SET finished_at=clock_timestamp()-interval '100 days',updated_at=clock_timestamp()-interval '100 days',lease_owner='',lease_expires_at=NULL WHERE id=$1`,
+		`UPDATE task_events SET created_at=clock_timestamp()-interval '100 days' WHERE task_id=$1`,
+		`UPDATE task_assistant_output_records SET created_at=clock_timestamp()-interval '100 days',updated_at=clock_timestamp()-interval '100 days' WHERE task_id=$1`,
+		`UPDATE task_outcome_publication_slots SET updated_at=clock_timestamp()-interval '100 days' WHERE task_id=$1`,
+		`UPDATE task_terminal_delivery_outbox SET updated_at=clock_timestamp()-interval '100 days' WHERE task_id=$1`,
+	} {
+		if _, err := f.store.pool.Exec(ctx, query, value.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if expired, err := f.store.ExpireTaskAssistantOutputs(ctx, 10); err != nil || expired == 0 {
+		t.Fatalf("expire old published result bodies = %d, %v; want at least one", expired, err)
+	}
+	projectedSources, err := restarted.ListConversationResultSources(ctx, f.ownerID, f.conversation.ID, []string{newMessageID})
+	if err != nil || len(projectedSources[newMessageID]) != 1 || projectedSources[newMessageID][0].Content != content {
+		t.Fatalf("published result source projection was lost after body expiry: %+v err=%v", projectedSources, err)
 	}
 }
 func TestConversationResultAggregationPreservesDifferentVisibleTurn(t *testing.T) {

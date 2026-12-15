@@ -124,7 +124,7 @@ func TestDSHSearchTasksInSameConversationKeepResultsAndLedgerSeparated(t *testin
 	executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 		SupervisorID: "parallel-search-dsh-worker", AccountRuntimes: accountRuntimes, Instances: instances,
 		Checkpoints: checkpoints, Models: models, ToolCapabilities: cloudDSHTestToolCapability{allowed: true},
-		Tools: broker, Children: children, Completion: broker,
+		Tools: broker, Children: children, SummarySealer: sealer, Completion: broker,
 	})
 	if err != nil {
 		t.Fatalf("create Cloud DSH executor: %v", err)

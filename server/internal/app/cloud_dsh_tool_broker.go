@@ -38,16 +38,19 @@ type CloudDSHToolBroker struct {
 	builtinSearchCache       *cloudDSHBuiltinSearchCache
 	hub                      *HubService
 	personalData             *PersonalMutationService
+	personalSkillImports     *SkillImportService
 	personalFiles            *PersonalAttachmentService
 	workspaceTools           *cloudDSHWorkspaceTools
 	personalSync             cloudDSHPersonalSnapshotReader
 	scheduledPersonalContext cloudDSHScheduledPersonalContextReader
 	goals                    *GoalService
 	schedules                *ScheduleService
+	monitors                 *MonitorService
 	projectContext           *ProjectService
 	stepDetailSealer         *Sealer
 	stepOutputCaptureEnabled bool
 	taskModelRecoveryAuto    bool
+	taskActivityReader       CloudDSHTaskActivityReader
 }
 
 const agentAskUserQuestionToolName = "ask_user_question"
@@ -133,6 +136,19 @@ func (b *CloudDSHToolBroker) SetAgentMessageSourceReader(reader AgentMessageSour
 	return nil
 }
 
+// SetTaskActivityReader configures the authorized Task activity projection used
+// by the on-demand, read-only DSH tool.
+func (b *CloudDSHToolBroker) SetTaskActivityReader(reader CloudDSHTaskActivityReader) error {
+	if b == nil || reader == nil {
+		return domain.NewError(domain.CodeInvalidArgument, "task activity reader is required")
+	}
+	if b.taskActivityReader != nil {
+		return domain.NewError(domain.CodeInvalidState, "task activity reader cannot be replaced")
+	}
+	b.taskActivityReader = reader
+	return nil
+}
+
 // AgentToolCallAdmissionStatus reports whether a DSH call may begin under the
 // current Task inbox fence. Superseded is a successful no-dispatch outcome.
 type AgentToolCallAdmissionStatus string
@@ -140,6 +156,9 @@ type AgentToolCallAdmissionStatus string
 const (
 	AgentToolCallAdmitted   AgentToolCallAdmissionStatus = "admitted"
 	AgentToolCallSuperseded AgentToolCallAdmissionStatus = "superseded"
+	// AgentToolCallQueued means the durable operation is waiting for an
+	// overlapping write claim; the caller may retry admission with the same ID.
+	AgentToolCallQueued AgentToolCallAdmissionStatus = "queued"
 	// AgentToolCallBaselineUnverifiable is terminal for a legacy child Agent
 	// whose root checkpoint baseline predates durable fence evidence. The caller
 	// must settle that child as failed instead of restarting it against an
@@ -163,6 +182,67 @@ type CloudDSHToolCallAdmitter interface {
 // through the Task row lock.
 type AgentToolCallAdmissionStore interface {
 	AdmitAgentToolCall(context.Context, ModelToolCall, bool) (AgentToolCallAdmission, error)
+}
+
+// AgentToolCallUsageState is the durable accounting state for one admitted
+// DSH tool call. Unknown and dispatched calls continue to reserve Task and
+// work-item capacity until a broker receipt reconciles them.
+type AgentToolCallUsageState string
+
+const (
+	AgentToolCallUsageReserved      AgentToolCallUsageState = "reserved"
+	AgentToolCallUsageDispatched    AgentToolCallUsageState = "dispatched"
+	AgentToolCallUsageSettled       AgentToolCallUsageState = "settled"
+	AgentToolCallUsageNotDispatched AgentToolCallUsageState = "not_dispatched"
+	AgentToolCallUsageUnknown       AgentToolCallUsageState = "unknown"
+)
+
+// AgentToolCallUsageEvidence is a bounded, non-sensitive explanation for a
+// state transition. It deliberately excludes call arguments and tool output.
+type AgentToolCallUsageEvidence string
+
+const (
+	AgentToolUsageEvidenceAdmitted            AgentToolCallUsageEvidence = "admitted"
+	AgentToolUsageEvidenceWorkerDispatch      AgentToolCallUsageEvidence = "worker_dispatch"
+	AgentToolUsageEvidenceWorkerResult        AgentToolCallUsageEvidence = "worker_result"
+	AgentToolUsageEvidenceWorkerGuard         AgentToolCallUsageEvidence = "worker_guard"
+	AgentToolUsageEvidenceWorkerCancelled     AgentToolCallUsageEvidence = "worker_cancelled"
+	AgentToolUsageEvidenceBrokerSuperseded    AgentToolCallUsageEvidence = "broker_superseded"
+	AgentToolUsageEvidenceBrokerNotDispatched AgentToolCallUsageEvidence = "broker_not_dispatched"
+	AgentToolUsageEvidenceBrokerError         AgentToolCallUsageEvidence = "broker_error"
+	AgentToolUsageEvidenceOutcomeUnknown      AgentToolCallUsageEvidence = "outcome_unknown"
+	AgentToolUsageEvidenceAdmissionRejected   AgentToolCallUsageEvidence = "admission_rejected"
+)
+
+// AgentToolCallUsageStore is implemented by the durable Store. The Worker
+// crosses the dispatch boundary explicitly and never infers it from recovery.
+type AgentToolCallUsageStore interface {
+	RecordAgentToolCallUsage(context.Context, ModelToolCall, AgentToolCallUsageState, AgentToolCallUsageEvidence) error
+}
+
+// CloudDSHToolCallUsageRecorder exposes the durable accounting boundary to the
+// Worker without changing individual Broker contracts.
+type CloudDSHToolCallUsageRecorder interface {
+	RecordAgentToolCallUsage(context.Context, task.Task, ModelToolCall, AgentToolCallUsageState, AgentToolCallUsageEvidence) error
+}
+
+// TaskWorkItemToolCallUsage is the full Task usage attributed to one explicit
+// project work-item binding. In-flight and unknown calls are broken out so a
+// budget service can reserve capacity without double-counting Task projections.
+type TaskWorkItemToolCallUsage struct {
+	ProjectID  string
+	WorkItemID string
+	Total      int64
+	Settled    int64
+	Reserved   int64
+	Dispatched int64
+	Unknown    int64
+}
+
+// TaskWorkItemToolCallUsageReader is the Store query used by a later budget
+// service to aggregate the entire usage of every bound Task per work item.
+type TaskWorkItemToolCallUsageReader interface {
+	GetTaskWorkItemToolCallUsage(context.Context, string, string, string) (TaskWorkItemToolCallUsage, error)
 }
 
 // ErrTaskInputPending identifies a final dispatch gate that committed a
@@ -203,7 +283,34 @@ func (b *CloudDSHToolBroker) AdmitToolCall(ctx context.Context, claimed task.Tas
 	if b == nil || b.admissionStore == nil {
 		return AgentToolCallAdmission{}, domain.NewError(domain.CodeInvalidState, "task tool-call admission storage is unavailable")
 	}
+	if call.ResourceClaims == nil || *call.ResourceClaims == nil {
+		claims := []AgentToolResourceClaim{{Kind: "task", ResourceID: claimed.ID}}
+		call.ResourceClaims = &claims
+	}
+	claims, err := CanonicalAgentToolResourceClaims(claimed.ID, *call.ResourceClaims)
+	if err != nil {
+		return AgentToolCallAdmission{}, err
+	}
+	call.ResourceClaims = &claims
 	return b.admissionStore.AdmitAgentToolCall(ctx, call, recovering)
+}
+
+// RecordAgentToolCallUsage records the Worker-confirmed dispatch or outcome
+// state against the same idempotent call identity used by admission.
+func (b *CloudDSHToolBroker) RecordAgentToolCallUsage(ctx context.Context, claimed task.Task, call ModelToolCall,
+	state AgentToolCallUsageState, evidence AgentToolCallUsageEvidence) error {
+	if ctx == nil || call.TaskFence == nil || call.TaskFence.TaskID != claimed.ID ||
+		call.TaskFence.OwnerID != claimed.OwnerID || call.TaskFence.InitiatorID != claimed.InitiatorID {
+		return domain.InvalidArgument("tool_call_usage", "dsh tool-call usage identity is invalid")
+	}
+	if b == nil || b.admissionStore == nil {
+		return domain.NewError(domain.CodeInvalidState, "task tool-call usage storage is unavailable")
+	}
+	store, ok := b.admissionStore.(AgentToolCallUsageStore)
+	if !ok {
+		return domain.NewError(domain.CodeUnsupported, "task tool-call usage storage is unavailable")
+	}
+	return store.RecordAgentToolCallUsage(ctx, call, state, evidence)
 }
 
 func (b *CloudDSHToolBroker) SetTaskStepDetailSealer(sealer *Sealer) error {
@@ -214,6 +321,19 @@ func (b *CloudDSHToolBroker) SetTaskStepDetailSealer(sealer *Sealer) error {
 		return domain.NewError(domain.CodeInvalidState, "task step detail sealer cannot be replaced")
 	}
 	b.stepDetailSealer = sealer
+	return nil
+}
+
+// SetPersonalSkillImportService enables read access to exact active Skill
+// versions. The service grants no Task or tool permissions.
+func (b *CloudDSHToolBroker) SetPersonalSkillImportService(service *SkillImportService) error {
+	if b == nil || service == nil {
+		return domain.NewError(domain.CodeInvalidArgument, "personal Skill import service is required")
+	}
+	if b.personalSkillImports != nil && b.personalSkillImports != service {
+		return domain.NewError(domain.CodeInvalidState, "personal Skill import service cannot be replaced")
+	}
+	b.personalSkillImports = service
 	return nil
 }
 
@@ -259,6 +379,105 @@ func (b *CloudDSHToolBroker) SetHistorySearchCursorSigning(serviceInstanceID str
 	return nil
 }
 
+type CloudDSHTaskOutcomeKind string
+
+const (
+	CloudDSHTaskOutcomeCompleted CloudDSHTaskOutcomeKind = "completed"
+	CloudDSHTaskOutcomePartial   CloudDSHTaskOutcomeKind = "partial"
+	CloudDSHTaskOutcomeFailed    CloudDSHTaskOutcomeKind = "failed"
+)
+
+const (
+	CloudDSHTerminalOutcomeSchema       = "morde.task_terminal_outcome.v1"
+	cloudDSHTerminalFailureReasonMaxLen = 1024
+)
+
+type CloudDSHTerminalOutcomeReport struct {
+	Schema           string                  `json:"schema"`
+	Outcome          CloudDSHTaskOutcomeKind `json:"outcome"`
+	FailureReason    string                  `json:"failure_reason"`
+	Summary          string                  `json:"summary"`
+	CompletedStepIDs []string                `json:"completed_step_ids,omitempty"`
+	BlockedStepIDs   []string                `json:"blocked_step_ids,omitempty"`
+	ArtifactIDs      []string                `json:"artifact_ids,omitempty"`
+}
+
+func ParseCloudDSHTerminalOutcomeReport(raw string) (CloudDSHTerminalOutcomeReport, bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return CloudDSHTerminalOutcomeReport{}, false, nil
+	}
+	var envelope struct {
+		Schema string `json:"schema"`
+	}
+	if json.Unmarshal([]byte(trimmed), &envelope) != nil || envelope.Schema != CloudDSHTerminalOutcomeSchema {
+		return CloudDSHTerminalOutcomeReport{}, false, nil
+	}
+	var report CloudDSHTerminalOutcomeReport
+	if err := decodeStrictRuntimeResult([]byte(trimmed), &report); err != nil {
+		return CloudDSHTerminalOutcomeReport{}, true, domain.InvalidArgument("dsh_completion.terminal_outcome", "terminal outcome report JSON is invalid")
+	}
+	if report.Outcome != CloudDSHTaskOutcomeFailed && report.Outcome != CloudDSHTaskOutcomePartial {
+		return CloudDSHTerminalOutcomeReport{}, true, domain.InvalidArgument("dsh_completion.outcome", "terminal outcome report must specify failed or partial")
+	}
+	report.FailureReason = strings.TrimSpace(report.FailureReason)
+	if report.FailureReason == "" || len(report.FailureReason) > cloudDSHTerminalFailureReasonMaxLen || !validUTF8(report.FailureReason) {
+		return CloudDSHTerminalOutcomeReport{}, true, domain.InvalidArgument("dsh_completion.failure_reason", "terminal outcome report requires a valid failure_reason")
+	}
+	report.Summary = strings.TrimSpace(report.Summary)
+	if report.Summary == "" || len(report.Summary) > agentUserVisibleResultBytes || !validUTF8(report.Summary) {
+		return CloudDSHTerminalOutcomeReport{}, true, domain.InvalidArgument("dsh_completion.summary", "terminal outcome report requires a valid summary")
+	}
+	completed, err := normalizeCloudDSHTerminalOutcomeIDs(report.CompletedStepIDs, false)
+	if err != nil {
+		return CloudDSHTerminalOutcomeReport{}, true, err
+	}
+	blocked, err := normalizeCloudDSHTerminalOutcomeIDs(report.BlockedStepIDs, false)
+	if err != nil {
+		return CloudDSHTerminalOutcomeReport{}, true, err
+	}
+	completedSet := make(map[string]struct{}, len(completed))
+	for _, id := range completed {
+		completedSet[id] = struct{}{}
+	}
+	for _, id := range blocked {
+		if _, overlap := completedSet[id]; overlap {
+			return CloudDSHTerminalOutcomeReport{}, true, domain.InvalidArgument("dsh_completion.blocked_step_ids", "step cannot be both completed and blocked")
+		}
+	}
+	artifacts, err := normalizeCloudDSHTerminalOutcomeIDs(report.ArtifactIDs, true)
+	if err != nil {
+		return CloudDSHTerminalOutcomeReport{}, true, err
+	}
+	report.CompletedStepIDs = completed
+	report.BlockedStepIDs = blocked
+	report.ArtifactIDs = artifacts
+	return report, true, nil
+}
+
+func normalizeCloudDSHTerminalOutcomeIDs(values []string, artifactIDs bool) ([]string, error) {
+	if len(values) > 64 {
+		return nil, domain.InvalidArgument("dsh_completion", "terminal outcome list exceeds limit")
+	}
+	normalized := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		value := strings.TrimSpace(raw)
+		if value == "" || len(value) > 128 || !validUTF8(value) {
+			return nil, domain.InvalidArgument("dsh_completion", "terminal outcome identifier is invalid")
+		}
+		if artifactIDs && !domain.ValidArtifactID(value) {
+			return nil, domain.InvalidArgument("dsh_completion.artifact_ids", "terminal outcome artifact_id is invalid")
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		normalized = append(normalized, value)
+	}
+	return normalized, nil
+}
+
 type CloudDSHTaskCompletion struct {
 	AgentInstanceID           string
 	AgentGeneration           int64
@@ -271,6 +490,10 @@ type CloudDSHTaskCompletion struct {
 	ValidationClaims          []TaskResultClaim
 	StreamMessageID           string
 	StreamTurnID              string
+	OutcomeKind               CloudDSHTaskOutcomeKind
+	FailureReason             string
+	CompletedStepIDs          []string
+	BlockedStepIDs            []string
 }
 
 func NewCloudDSHToolBroker(store CloudDSHToolBrokerStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider, mcpClient MCPConnectorToolClient, hubs ...*HubService) (*CloudDSHToolBroker, error) {
@@ -425,6 +648,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 	var selectedMCP []AgentToolDefinition
 	var optionalRange *AgentToolDefinition
 	var addWaitWhenAvailable bool
+	var strictDAG bool
 	if !goalFollowupReadOnly {
 		selectedMCP = b.selectedMCPDefinitions(claimed)
 	}
@@ -443,6 +667,25 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		}
 		if !goalFollowupReadOnly {
 			definitions = append(definitions, cloudDSHTaskPlanDefinition())
+			// A plan can be created during the current Task turn, so the
+			// completion tool must be present before a plan exists.
+			if reader, ok := b.store.(TaskPlanDAGContractReader); ok {
+				version, err := reader.ReadTaskPlanDAGContract(ctx, claimed)
+				if err != nil {
+					return nil, err
+				}
+				switch version {
+				case 0:
+				case 1:
+					if _, ok := b.store.(TaskPlanNodeSettlementStore); !ok {
+						return nil, domain.NewError(domain.CodeInvalidState, "strict Task plan settlement is unavailable")
+					}
+					strictDAG = true
+					definitions = append(definitions, cloudDSHTaskPlanStepCompleteDefinition())
+				default:
+					return nil, domain.NewError(domain.CodeUnsupported, "Task plan contract version is unsupported")
+				}
+			}
 			if _, ok := b.store.(CloudDSHTaskWaitStore); ok {
 				// Preserve the old catalog layout when wait was already present in a pinned session.
 				if details.RequirementManifestConfirmation != nil && details.Plan != nil &&
@@ -453,7 +696,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 				}
 			}
 		}
-		if details.Plan != nil {
+		if details.Plan != nil && !strictDAG {
 			definitions, err = addPlanStepArgumentToHostTools(definitions, details.Plan.Revision)
 			if err != nil {
 				return nil, err
@@ -489,7 +732,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		}
 		if !goalFollowupReadOnly && b.builtinSearch != nil && b.authorizeBuiltinSearch(ctx, details.Task) == nil {
 			definitions = append(definitions, cloudDSHBuiltinSearchDefinitions()...)
-			if details.Plan != nil {
+			if details.Plan != nil && !strictDAG {
 				definitions, err = addPlanStepArgumentToMCPTools(definitions, details.Plan.Revision)
 				if err != nil {
 					return nil, err
@@ -498,7 +741,31 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		}
 		if b.authorizeSkillTask(ctx, details.Task) == nil {
 			hostAvailable := domain.ValidHostID(claimed.HostID) || routed && !target.Unavailable && domain.ValidHostID(target.HostID)
-			definitions = append(definitions, cloudDSHSkillReadDefinition(hostAvailable))
+			var importedSkills []SkillImportView
+			var sharedSkills []SharedSkillAccessView
+			if b.personalSkillImports != nil && cloudDSHPersonalContextEligible(details.Task) {
+				principal, ok := cloudDSHPersonalPrincipal(details.Task)
+				if ok {
+					importedSkills, err = b.personalSkillImports.ListActive(ctx, principal)
+					if err != nil {
+						return nil, err
+					}
+					if len(importedSkills) > maxCloudDSHPersonalSkillsInDefinition {
+						return nil, domain.NewError(domain.CodeResultTooLarge, "too many active personal Skills for the dsh tool definition")
+					}
+				}
+			}
+			if b.personalSkillImports != nil && details.Task.ProjectID != "" && details.Task.ConversationContext != nil &&
+				details.Task.ConversationContext.Scope == "project" {
+				sharedSkills, err = b.personalSkillImports.ListSharedForTask(ctx, details.Task)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if len(importedSkills)+len(sharedSkills) > maxCloudDSHPersonalSkillsInDefinition {
+				return nil, domain.NewError(domain.CodeResultTooLarge, "too many active Skills for the dsh tool definition")
+			}
+			definitions = append(definitions, cloudDSHSkillReadDefinitionWithAccess(hostAvailable, importedSkills, sharedSkills))
 		}
 		if b.personalData != nil && cloudDSHPersonalContextEligible(details.Task) {
 			definitions = append(definitions, cloudDSHPersonalUpdateDefinition())
@@ -520,6 +787,9 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		if b.schedules != nil && cloudDSHScheduleContextEligible(details.Task) {
 			definitions = append(definitions, cloudDSHScheduleToolDefinitions()...)
 		}
+		if b.monitors != nil && cloudDSHPersonalContextEligible(details.Task) {
+			definitions = append(definitions, cloudDSHMonitorToolDefinitions()...)
+		}
 		attachments, err := b.currentTaskAttachments(ctx, details.Task)
 		if err != nil {
 			return nil, err
@@ -533,7 +803,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 			if err != nil {
 				return nil, err
 			}
-			if details.Plan != nil {
+			if details.Plan != nil && !strictDAG {
 				hubDefinitions, err = addPlanStepArgumentToHubOperationTools(hubDefinitions, details.Plan.Revision)
 				if err != nil {
 					return nil, err
@@ -547,7 +817,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 				definitions = append(definitions, hubDefinitions[:min(len(hubDefinitions), available)]...)
 			}
 		}
-		if details.Plan != nil {
+		if details.Plan != nil && !strictDAG {
 			definitions, err = addPlanStepArgumentToDirectReadTools(definitions, details.Plan.Revision)
 			if err != nil {
 				return nil, err
@@ -557,6 +827,20 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 	if goalFollowupReadOnly {
 		definitions = filterGoalFollowupReadOnlyTools(definitions)
 	}
+	if claimed.ExecutionLocation == "server" {
+		available := maxCloudDSHToolDefinitions - len(definitions) - len(selectedMCP) - 2
+		if available > 0 {
+			if definition, ok := b.taskActivityToolDefinition(ctx, claimed); ok {
+				definitions = append(definitions, definition)
+				available--
+			}
+		}
+		if available > 0 {
+			if definition, ok := b.taskProgressMessageToolDefinition(ctx, claimed); ok {
+				definitions = append(definitions, definition)
+			}
+		}
+	}
 	definitions, err = b.appendSelectedMCPDefinitionsWithinLimit(ctx, claimed, definitions, selectedMCP)
 	if err != nil {
 		return nil, err
@@ -565,6 +849,21 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		definitions = projected
 	}
 	definitions = appendCloudDSHOptionalWorkspaceRange(definitions, optionalRange)
+	if strictDAG {
+		// The catalog is pinned before the Agent can create a plan. Keep these
+		// selectors optional and stable across plan creation/revisions; the
+		// Broker and Store enforce their presence and current authorization
+		// once a plan is active.
+		for _, add := range []func([]AgentToolDefinition, int64, ...bool) ([]AgentToolDefinition, error){
+			addPlanStepArgumentToHostTools, addPlanStepArgumentToMCPTools,
+			addPlanStepArgumentToDirectReadTools, addPlanStepArgumentToHubOperationTools,
+		} {
+			definitions, err = add(definitions, 0, true)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	if _, ok := b.store.(CloudDSHPlanVerificationReader); ok && !goalFollowupReadOnly &&
 		claimed.ExecutionLocation == "server" && (claimed.HostID != "" || target.HostID != "") &&
 		len(definitions)+2 < maxCloudDSHToolDefinitions && b.authorizeSkillTask(ctx, claimed) == nil {
@@ -586,10 +885,42 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		}
 		seen[definition.Name] = struct{}{}
 	}
-	if goalFollowupReadOnly {
+	if !goalFollowupReadOnly {
+		definitions = append(definitions, CloudDSHAskUserToolDefinition())
+	}
+	definitions, err = b.applyTaskSubmissionSourceToolCeiling(ctx, claimed, definitions)
+	if err != nil {
+		return nil, err
+	}
+	return definitions, nil
+}
+
+func (b *CloudDSHToolBroker) applyTaskSubmissionSourceToolCeiling(ctx context.Context, claimed task.Task,
+	definitions []AgentToolDefinition) ([]AgentToolDefinition, error) {
+	if b == nil || b.store == nil {
+		return nil, domain.NewError(domain.CodeInvalidState, "Task source authorization storage is unavailable")
+	}
+	reader, ok := b.store.(TaskSubmissionSourceTaskReader)
+	if !ok {
 		return definitions, nil
 	}
-	return append(definitions, CloudDSHAskUserToolDefinition()), nil
+	source, found, err := reader.GetTaskSubmissionSourceByTask(ctx, claimed.OwnerID, claimed.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return definitions, nil
+	}
+	if err := source.ValidateStored(claimed); err != nil {
+		return nil, domain.NewError(domain.CodeInvalidState, "Task source authorization record is invalid")
+	}
+	filtered := make([]AgentToolDefinition, 0, len(definitions))
+	for _, definition := range definitions {
+		if source.AllowsToolDefinition(claimed, definition.Name) {
+			filtered = append(filtered, definition)
+		}
+	}
+	return filtered, nil
 }
 
 // harnessBindingResolver is the optional store capability S01 added: the
@@ -725,8 +1056,28 @@ func (b *CloudDSHToolBroker) appendSelectedMCPDefinitionsWithinLimit(ctx context
 	return definitions, nil
 }
 
-func addPlanStepArgumentToHostTools(definitions []AgentToolDefinition, planRevision int64) ([]AgentToolDefinition, error) {
-	if planRevision < 1 {
+// Older checkpoints pin the full description. Preserve it exactly whenever
+// the existing appended text fits the Worker's tool-definition bound.
+func appendCloudDSHPlanStepDescription(description, suffix string) string {
+	if len(description)+len(suffix) > 2048 {
+		return description
+	}
+	return description + suffix
+}
+
+func cloudDSHPlanRevisionSchema(planRevision int64, stable bool) ([]byte, error) {
+	fields := map[string]any{"type": "integer", "description": "Current persisted plan revision; copy the provided value exactly."}
+	if stable {
+		fields["minimum"] = 1
+	} else {
+		fields["enum"] = []int64{planRevision}
+	}
+	return json.Marshal(fields)
+}
+
+func addPlanStepArgumentToHostTools(definitions []AgentToolDefinition, planRevision int64, stable ...bool) ([]AgentToolDefinition, error) {
+	fixed := len(stable) == 1 && stable[0]
+	if planRevision < 1 && !fixed {
 		return nil, domain.NewError(domain.CodeInvalidState, "Host tool plan revision is invalid")
 	}
 	for index := range definitions {
@@ -743,8 +1094,7 @@ func addPlanStepArgumentToHostTools(definitions []AgentToolDefinition, planRevis
 			return nil, domain.NewError(domain.CodeInvalidState, "Host tool schema properties are invalid")
 		}
 		properties[cloudDSHPlanStepIDArgumentName] = json.RawMessage(`{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$","description":"ID of the current persisted plan step this operation performs."}`)
-		encodedRevision, err := json.Marshal(map[string]any{"type": "integer", "enum": []int64{planRevision},
-			"description": "Current persisted plan revision; copy the provided value exactly."})
+		encodedRevision, err := cloudDSHPlanRevisionSchema(planRevision, fixed)
 		if err != nil {
 			return nil, fmt.Errorf("encode Host tool plan revision schema: %w", err)
 		}
@@ -765,10 +1115,10 @@ func addPlanStepArgumentToHostTools(definitions []AgentToolDefinition, planRevis
 			foundStepID = foundStepID || value == cloudDSHPlanStepIDArgumentName
 			foundRevision = foundRevision || value == cloudDSHPlanRevisionArgumentName
 		}
-		if !foundStepID {
+		if !fixed && !foundStepID {
 			required = append(required, cloudDSHPlanStepIDArgumentName)
 		}
-		if !foundRevision {
+		if !fixed && !foundRevision {
 			required = append(required, cloudDSHPlanRevisionArgumentName)
 		}
 		encodedRequired, err := json.Marshal(required)
@@ -781,13 +1131,15 @@ func addPlanStepArgumentToHostTools(definitions []AgentToolDefinition, planRevis
 			return nil, fmt.Errorf("encode Host tool plan metadata schema: %w", err)
 		}
 		definitions[index].Parameters = encodedSchema
-		definitions[index].Description += " Include morde_plan_step_id for the current plan step that owns this operation and copy morde_plan_revision exactly from the current plan."
+		definitions[index].Description = appendCloudDSHPlanStepDescription(definitions[index].Description,
+			" Include morde_plan_step_id for the current plan step that owns this operation and copy morde_plan_revision exactly from the current plan.")
 	}
 	return definitions, nil
 }
 
-func addPlanStepArgumentToMCPTools(definitions []AgentToolDefinition, planRevision int64) ([]AgentToolDefinition, error) {
-	if planRevision < 1 {
+func addPlanStepArgumentToMCPTools(definitions []AgentToolDefinition, planRevision int64, stable ...bool) ([]AgentToolDefinition, error) {
+	fixed := len(stable) == 1 && stable[0]
+	if planRevision < 1 && !fixed {
 		return nil, domain.NewError(domain.CodeInvalidState, "MCP tool plan revision is invalid")
 	}
 	for index := range definitions {
@@ -805,8 +1157,7 @@ func addPlanStepArgumentToMCPTools(definitions []AgentToolDefinition, planRevisi
 			return nil, domain.NewError(domain.CodeInvalidState, "MCP tool schema properties are invalid")
 		}
 		properties[cloudDSHPlanStepIDArgumentName] = json.RawMessage(`{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$","description":"ID of the current persisted plan step this operation performs."}`)
-		encodedRevision, err := json.Marshal(map[string]any{"type": "integer", "enum": []int64{planRevision},
-			"description": "Current persisted plan revision; copy the provided value exactly."})
+		encodedRevision, err := cloudDSHPlanRevisionSchema(planRevision, fixed)
 		if err != nil {
 			return nil, fmt.Errorf("encode MCP tool plan revision schema: %w", err)
 		}
@@ -825,7 +1176,7 @@ func addPlanStepArgumentToMCPTools(definitions []AgentToolDefinition, planRevisi
 			hasRequired[name] = true
 		}
 		for _, reserved := range []string{cloudDSHPlanStepIDArgumentName, cloudDSHPlanRevisionArgumentName} {
-			if !hasRequired[reserved] {
+			if !fixed && !hasRequired[reserved] {
 				required = append(required, reserved)
 				hasRequired[reserved] = true
 			}
@@ -840,13 +1191,15 @@ func addPlanStepArgumentToMCPTools(definitions []AgentToolDefinition, planRevisi
 			return nil, fmt.Errorf("encode MCP tool plan metadata schema: %w", err)
 		}
 		definitions[index].Parameters = encodedSchema
-		definitions[index].Description += " Include morde_plan_step_id for the current plan step that owns this operation and copy morde_plan_revision exactly from the current plan."
+		definitions[index].Description = appendCloudDSHPlanStepDescription(definitions[index].Description,
+			" Include morde_plan_step_id for the current plan step that owns this operation and copy morde_plan_revision exactly from the current plan.")
 	}
 	return definitions, nil
 }
 
-func addPlanStepArgumentToDirectReadTools(definitions []AgentToolDefinition, planRevision int64) ([]AgentToolDefinition, error) {
-	if planRevision < 1 {
+func addPlanStepArgumentToDirectReadTools(definitions []AgentToolDefinition, planRevision int64, stable ...bool) ([]AgentToolDefinition, error) {
+	fixed := len(stable) == 1 && stable[0]
+	if planRevision < 1 && !fixed {
 		return nil, domain.NewError(domain.CodeInvalidState, "direct read tool plan revision is invalid")
 	}
 	for index := range definitions {
@@ -862,8 +1215,7 @@ func addPlanStepArgumentToDirectReadTools(definitions []AgentToolDefinition, pla
 			return nil, domain.NewError(domain.CodeInvalidState, "direct read tool schema properties are invalid")
 		}
 		properties[cloudDSHPlanStepIDArgumentName] = json.RawMessage(`{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$","description":"ID of the current persisted plan step this read supports."}`)
-		revision, err := json.Marshal(map[string]any{"type": "integer", "enum": []int64{planRevision},
-			"description": "Current persisted plan revision; copy the provided value exactly."})
+		revision, err := cloudDSHPlanRevisionSchema(planRevision, fixed)
 		if err != nil {
 			return nil, fmt.Errorf("encode direct read plan revision schema: %w", err)
 		}
@@ -882,7 +1234,7 @@ func addPlanStepArgumentToDirectReadTools(definitions []AgentToolDefinition, pla
 			for _, existing := range required {
 				found = found || existing == name
 			}
-			if !found {
+			if !fixed && !found {
 				required = append(required, name)
 			}
 		}
@@ -896,7 +1248,8 @@ func addPlanStepArgumentToDirectReadTools(definitions []AgentToolDefinition, pla
 			return nil, fmt.Errorf("encode direct read tool schema: %w", err)
 		}
 		definitions[index].Parameters = encodedSchema
-		definitions[index].Description += " Include morde_plan_step_id for the current persisted plan step that owns this read and copy morde_plan_revision exactly from the current plan."
+		definitions[index].Description = appendCloudDSHPlanStepDescription(definitions[index].Description,
+			" Include morde_plan_step_id for the current persisted plan step that owns this read and copy morde_plan_revision exactly from the current plan.")
 	}
 	return definitions, nil
 }
@@ -930,8 +1283,9 @@ func cloudDSHPlanStepOperationTool(name string) bool {
 	return ok && tool.action == hub.ActionCommand
 }
 
-func addPlanStepArgumentToHubOperationTools(definitions []AgentToolDefinition, planRevision int64) ([]AgentToolDefinition, error) {
-	if planRevision < 1 {
+func addPlanStepArgumentToHubOperationTools(definitions []AgentToolDefinition, planRevision int64, stable ...bool) ([]AgentToolDefinition, error) {
+	fixed := len(stable) == 1 && stable[0]
+	if planRevision < 1 && !fixed {
 		return nil, domain.NewError(domain.CodeInvalidState, "Hub operation tool plan revision is invalid")
 	}
 	for index := range definitions {
@@ -947,8 +1301,7 @@ func addPlanStepArgumentToHubOperationTools(definitions []AgentToolDefinition, p
 			return nil, domain.NewError(domain.CodeInvalidState, "Hub operation tool schema properties are invalid")
 		}
 		properties[cloudDSHPlanStepIDArgumentName] = json.RawMessage(`{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$","description":"ID of the current persisted plan step this operation performs."}`)
-		revision, err := json.Marshal(map[string]any{"type": "integer", "enum": []int64{planRevision},
-			"description": "Current persisted plan revision; copy the provided value exactly."})
+		revision, err := cloudDSHPlanRevisionSchema(planRevision, fixed)
 		if err != nil {
 			return nil, fmt.Errorf("encode Hub operation plan revision schema: %w", err)
 		}
@@ -967,7 +1320,7 @@ func addPlanStepArgumentToHubOperationTools(definitions []AgentToolDefinition, p
 			for _, existing := range required {
 				found = found || existing == name
 			}
-			if !found {
+			if !fixed && !found {
 				required = append(required, name)
 			}
 		}
@@ -981,7 +1334,8 @@ func addPlanStepArgumentToHubOperationTools(definitions []AgentToolDefinition, p
 			return nil, fmt.Errorf("encode Hub operation tool schema: %w", err)
 		}
 		definitions[index].Parameters = encodedSchema
-		definitions[index].Description += " Include morde_plan_step_id for the current persisted plan step that owns this command and copy morde_plan_revision exactly from the current plan."
+		definitions[index].Description = appendCloudDSHPlanStepDescription(definitions[index].Description,
+			" Include morde_plan_step_id for the current persisted plan step that owns this command and copy morde_plan_revision exactly from the current plan.")
 	}
 	return definitions, nil
 }
@@ -1171,6 +1525,57 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		completion.StreamMessageID != "" && (!domain.ValidMessageID(completion.StreamMessageID) || !domain.ValidStepID(completion.StreamTurnID)) {
 		return domain.InvalidArgument("dsh_completion", "cloud dsh completion evidence is invalid")
 	}
+	switch completion.OutcomeKind {
+	case "", CloudDSHTaskOutcomeCompleted:
+		if strings.TrimSpace(completion.FailureReason) != "" || len(completion.BlockedStepIDs) > 0 {
+			return domain.InvalidArgument("dsh_completion", "failed or partial task outcome cannot be committed as completed")
+		}
+		report, isReport, reportErr := ParseCloudDSHTerminalOutcomeReport(completion.Result)
+		if reportErr != nil {
+			return reportErr
+		}
+		if isReport {
+			if completion.OutcomeKind == CloudDSHTaskOutcomeCompleted {
+				return domain.InvalidArgument("dsh_completion", "failed or partial terminal outcome report cannot be committed as completed")
+			}
+			completion.OutcomeKind = report.Outcome
+			completion.FailureReason = report.FailureReason
+			completion.Result = report.Summary
+			completion.CompletedStepIDs = report.CompletedStepIDs
+			completion.BlockedStepIDs = report.BlockedStepIDs
+			completion.StreamMessageID, completion.StreamTurnID = "", ""
+		}
+	case CloudDSHTaskOutcomePartial, CloudDSHTaskOutcomeFailed:
+		completion.FailureReason = strings.TrimSpace(completion.FailureReason)
+		if completion.FailureReason == "" || len(completion.FailureReason) > cloudDSHTerminalFailureReasonMaxLen || !validUTF8(completion.FailureReason) {
+			return domain.InvalidArgument("dsh_completion.failure_reason", "failed or partial task outcome requires a valid failure_reason")
+		}
+		if strings.TrimSpace(completion.Result) == "" || !validUTF8(completion.Result) {
+			return domain.InvalidArgument("dsh_completion.result", "failed or partial task outcome requires a user-visible summary")
+		}
+		completedIDs, err := normalizeCloudDSHTerminalOutcomeIDs(completion.CompletedStepIDs, false)
+		if err != nil {
+			return err
+		}
+		blockedIDs, err := normalizeCloudDSHTerminalOutcomeIDs(completion.BlockedStepIDs, false)
+		if err != nil {
+			return err
+		}
+		completedSet := make(map[string]struct{}, len(completedIDs))
+		for _, id := range completedIDs {
+			completedSet[id] = struct{}{}
+		}
+		for _, id := range blockedIDs {
+			if _, overlap := completedSet[id]; overlap {
+				return domain.InvalidArgument("dsh_completion.blocked_step_ids", "step cannot be both completed and blocked")
+			}
+		}
+		completion.CompletedStepIDs = completedIDs
+		completion.BlockedStepIDs = blockedIDs
+		completion.ValidationClaims = nil
+	default:
+		return domain.InvalidArgument("dsh_completion.outcome_kind", "cloud dsh completion outcome_kind is invalid")
+	}
 	if len(completion.ValidationClaims) > 0 && ValidateTaskResultClaims(completion.Result, completion.ValidationClaims) != nil {
 		completion.ValidationClaims = nil
 	}
@@ -1265,6 +1670,9 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		useCloudDSHStreamResultStep(&step, details, completion)
 		return b.pauseCompletion(ctx, current, step, "output_verification_pending",
 			"The completion belongs to an older DSH checkpoint. Resume from the current checkpoint before delivering a result.")
+	}
+	if completion.OutcomeKind == CloudDSHTaskOutcomePartial || completion.OutcomeKind == CloudDSHTaskOutcomeFailed {
+		return b.completeFailureOrPartialOutcome(ctx, details, completion, completionFence)
 	}
 	fileIntent := current.FileDeliveryIntent
 	if current.HostID == "" {
@@ -1591,7 +1999,7 @@ func (b *CloudDSHToolBroker) completeWithRecordCapture(ctx context.Context, curr
 	if len(result) > agentUserVisibleResultBytes || !validUTF8(result) {
 		step.Status = task.StepFailed
 		step.Summary = "The cloud task returned invalid text output."
-		usage = boundedTaskUsage(current, usage)
+		usage = taskUsageForCommit(usage)
 		payload, err := agentStepEvent(step, usage, map[string]any{"error": "invalid_model_output"})
 		if err != nil {
 			return err
@@ -1609,7 +2017,7 @@ func (b *CloudDSHToolBroker) completeWithRecordCapture(ctx context.Context, curr
 			step.Summary = TaskUnfixedWorkspaceCandidateSummary
 		}
 	}
-	usage = boundedTaskUsage(current, usage)
+	usage = taskUsageForCommit(usage)
 	payload, err := agentStepEvent(step, usage, detail)
 	if err != nil {
 		return err
@@ -1637,6 +2045,117 @@ func (b *CloudDSHToolBroker) completeWithRecordCapture(ctx context.Context, curr
 	}
 	b.captureCompletedTurn(ctx, current, result)
 	return nil
+}
+
+func (b *CloudDSHToolBroker) completeFailureOrPartialOutcome(ctx context.Context, details TaskDetails,
+	completion CloudDSHTaskCompletion, completionFence *TaskAgentCompletionFence) error {
+	current := details.Task
+	if completion.OutcomeKind != CloudDSHTaskOutcomePartial && completion.OutcomeKind != CloudDSHTaskOutcomeFailed {
+		return domain.InvalidArgument("dsh_completion.outcome_kind", "terminal failure outcome kind is invalid")
+	}
+	failureReason := strings.TrimSpace(completion.FailureReason)
+	if failureReason == "" || !validUTF8(failureReason) {
+		return domain.InvalidArgument("dsh_completion.failure_reason", "terminal failure outcome requires a failure reason")
+	}
+	if len(completion.Result) > agentUserVisibleResultBytes || strings.TrimSpace(completion.Result) == "" || !validUTF8(completion.Result) {
+		return domain.InvalidArgument("dsh_completion.result", "terminal failure outcome summary is invalid")
+	}
+	var artifacts []task.Artifact
+	preservedArtifactIDs := make([]string, 0)
+	seenArtifactIDs := make(map[string]struct{})
+	addArtifactID := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, exists := seenArtifactIDs[id]; exists {
+			return
+		}
+		seenArtifactIDs[id] = struct{}{}
+		preservedArtifactIDs = append(preservedArtifactIDs, id)
+	}
+	for _, existing := range details.Artifacts {
+		addArtifactID(existing.ID)
+	}
+	stepTitle := "Publish failed task outcome"
+	if completion.OutcomeKind == CloudDSHTaskOutcomePartial {
+		stepTitle = "Publish partial task outcome"
+	}
+	step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "result", task.StepFailed,
+		stepTitle, safeStepSummary(failureReason, "Task stopped before completing all steps."))
+	if err != nil {
+		return err
+	}
+	artifactsVerificationSkipped := false
+	if current.HostID == "" {
+		if cloudDSHHasHostToolHistory(completion.Inputs) {
+			return domain.NewError(domain.CodeInvalidState, "hostless dsh task contains computer tool history")
+		}
+		verifiedArtifacts, _, changedPaths, verifyErr := b.verifyHostlessWorkspaceToolHistory(ctx, current, completion.Inputs)
+		if verifyErr != nil {
+			artifactsVerificationSkipped = true
+		} else if len(minimalDiffOutOfScopeFiles(details.Plan, changedPaths)) == 0 && len(verifiedArtifacts) > 0 {
+			prepared, prepErr := prepareCloudDSHVerifiedArtifacts(details, step, verifiedArtifacts)
+			if prepErr != nil {
+				return prepErr
+			}
+			artifacts = prepared
+			for _, artifact := range artifacts {
+				addArtifactID(artifact.ID)
+			}
+		} else if len(minimalDiffOutOfScopeFiles(details.Plan, changedPaths)) > 0 {
+			artifactsVerificationSkipped = true
+		}
+	}
+	preservedStepIDs := make([]string, 0)
+	seenStepIDs := make(map[string]struct{})
+	for _, existing := range details.Steps {
+		if existing.Status == task.StepSucceeded && existing.ID != "" {
+			if _, exists := seenStepIDs[existing.ID]; !exists {
+				seenStepIDs[existing.ID] = struct{}{}
+				preservedStepIDs = append(preservedStepIDs, existing.ID)
+			}
+		}
+	}
+	completedStepIDs := completion.CompletedStepIDs
+	if completedStepIDs == nil {
+		completedStepIDs = make([]string, 0)
+	}
+	blockedStepIDs := completion.BlockedStepIDs
+	if blockedStepIDs == nil {
+		blockedStepIDs = make([]string, 0)
+	}
+	detail := map[string]any{
+		"source":                 "cloud_dsh",
+		"outcome_kind":           string(completion.OutcomeKind),
+		"failure_reason":         failureReason,
+		"completed_step_ids":     completedStepIDs,
+		"blocked_step_ids":       blockedStepIDs,
+		"preserved_step_ids":     preservedStepIDs,
+		"preserved_artifact_ids": preservedArtifactIDs,
+	}
+	if artifactsVerificationSkipped {
+		detail["artifacts_verification_skipped"] = true
+	}
+	usage := taskUsageForCommit(current.Usage)
+	payload, err := agentStepEvent(step, usage, detail)
+	if err != nil {
+		return err
+	}
+	_, err = b.store.CommitTaskProgress(ctx, TaskProgress{
+		TaskID:               current.ID,
+		LeaseOwner:           current.Lease.Owner,
+		LeaseVersion:         current.Lease.Version,
+		Status:               task.StatusFailed,
+		CurrentStep:          step.ID,
+		Result:               completion.Result,
+		Usage:                usage,
+		PublishResultMessage: true,
+		Steps:                []task.Step{step},
+		Artifacts:            artifacts,
+		AgentCompletionFence: completionFence,
+		Event:                task.Event{TaskID: current.ID, Type: "task.result", Payload: payload},
+	})
+	return err
 }
 
 func (b *CloudDSHToolBroker) captureCompletedTurn(ctx context.Context, current task.Task, result string) {
@@ -1859,7 +2378,8 @@ func mapTaskInputPendingResult(result AgentToolResult, err error) (AgentToolResu
 func (b *CloudDSHToolBroker) designReviewOnlyToolAllowed(ctx context.Context, details TaskDetails, call ModelToolCall,
 	metadata cloudDSHPlanStepArguments) bool {
 	switch call.Name {
-	case agentAskUserToolName, cloudDSHMCPDiscoverToolName, cloudDSHWebSearchToolName, cloudDSHWebReadToolName:
+	case agentAskUserToolName, cloudDSHMCPDiscoverToolName, cloudDSHWebSearchToolName, cloudDSHWebReadToolName,
+		cloudDSHTaskActivityToolName:
 		return true
 	case cloudDSHMCPCallToolName:
 		return b.designReviewOnlyMCPCallAllowed(ctx, details.Task, call.Arguments)
@@ -1988,11 +2508,20 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	if call.Name == agentAskUserQuestionToolName {
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "upstream clarification tools are not available through Morde tasks")
 	}
+	if call.Name == cloudDSHReportProgressToolName {
+		return b.executeReportProgress(ctx, claimed, call, recovering, checkpointOutput)
+	}
 	if call.Name == CloudDSHTaskWaitToolName {
 		if err := b.enforceDesignReviewOnlyPlan(ctx, claimed, call, cloudDSHPlanStepArguments{}); err != nil {
 			return AgentToolResult{}, err
 		}
 		return b.executeTaskWait(ctx, claimed, call, recovering, checkpointOutput)
+	}
+	if call.Name == cloudDSHTaskActivityToolName {
+		if err := b.enforceDesignReviewOnlyPlan(ctx, claimed, call, cloudDSHPlanStepArguments{}); err != nil {
+			return AgentToolResult{}, err
+		}
+		return b.executeTaskActivityTool(ctx, claimed, call, recovering, checkpointOutput)
 	}
 	originalCall := call
 	var planStepMetadata cloudDSHPlanStepArguments
@@ -2041,6 +2570,9 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	}
 	if call.Name == cloudDSHTaskPlanToolName {
 		return b.executeTaskPlan(ctx, claimed, call, recovering, checkpointOutput)
+	}
+	if call.Name == cloudDSHTaskPlanStepCompleteToolName {
+		return b.executeTaskPlanStepComplete(ctx, claimed, call, recovering, checkpointOutput)
 	}
 	if call.Name == CloudDSHPlanVerificationToolName {
 		return b.executePlanVerificationRead(ctx, claimed, call, recovering, checkpointOutput)
@@ -2171,6 +2703,9 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 			})
 		}
 		return b.executeGoalScheduleTool(ctx, claimed, call, recovering, checkpointOutput)
+	}
+	if cloudDSHMonitorToolName(call.Name) {
+		return b.executeMonitorTool(ctx, claimed, call, recovering, checkpointOutput)
 	}
 	if call.Name == cloudDSHTaskAttachmentReadToolName {
 		return b.executePlanStepRead(ctx, claimed, call, planStepMetadata, func() (AgentToolResult, error) {
@@ -2672,8 +3207,14 @@ func cloudDSHToolCallProgress(ctx context.Context, current task.Task, call Model
 		return TaskToolCallProgress{}, domain.NewError(domain.CodeInvalidState, "DSH tool call identity is unavailable")
 	}
 	fence := activity.call.TaskFence
+	rootSession := fence.AgentRootSessionID
+	// Older root calls did not populate the redundant root-session field.
+	// A child call must always carry the server-selected root explicitly.
+	if rootSession == "" && fence.AgentSessionID == current.AgentSessionID {
+		rootSession = current.AgentSessionID
+	}
 	if activity.current.CurrentRevision == nil || fence.TaskID != current.ID || fence.OwnerID != current.OwnerID ||
-		fence.AgentSessionID != current.AgentSessionID || fence.AuthorizationVersion != current.Authorization.Version {
+		fence.AgentSessionID == "" || rootSession != current.AgentSessionID || fence.AuthorizationVersion != current.Authorization.Version {
 		return TaskToolCallProgress{}, domain.NewError(domain.CodeInvalidState, "DSH tool call fence changed")
 	}
 	return TaskToolCallProgress{
@@ -4067,6 +4608,12 @@ func (b *CloudDSHToolBroker) pauseForApproval(ctx context.Context, current task.
 		if ok {
 			deferredToolName, deferredHash = activity.call.Name, activity.digest
 		}
+	} else if strings.HasPrefix(request.Call.Name, "morde_hub_command_") {
+		activity, ok := cloudDSHToolActivityFromContext(ctx)
+		if !ok || activity.call.CallID != request.Call.CallID || activity.call.Name != request.Call.Name || len(activity.digest) != sha256.Size {
+			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "Hub command approval has no exact DSH tool call")
+		}
+		deferredToolName, deferredHash = activity.call.Name, activity.digest
 	}
 	step.Status, step.Summary = task.StepWaitingUser, preparation.Approval.Content
 	if !strings.HasPrefix(step.Title, "Run cloud dsh MCP tool: ") {

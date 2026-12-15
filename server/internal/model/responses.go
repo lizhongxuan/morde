@@ -52,6 +52,7 @@ var (
 	providerRetryAfterMsRE      = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
 	providerRemainingRE         = regexp.MustCompile(`^-?\d+(?:\.\d+)?$`)
 	providerQuotaResetSegmentRE = regexp.MustCompile(`(\d+(?:\.\d+)?)(ms|s|m|h)`)
+	providerParameterPathRE     = regexp.MustCompile(`^(?:model|input|instructions|max_output_tokens|tools|tool_choice|parallel_tool_calls|stream|temperature|top_p|text|reasoning)(?:\[[0-9]{1,3}\])?(?:\.[A-Za-z_][A-Za-z0-9_]{0,63}(?:\[[0-9]{1,3}\])?){0,8}$`)
 	errResponseTooLarge         = errors.New("model provider response exceeds size limit")
 	errResponseRead             = errors.New("could not read model provider response")
 )
@@ -836,8 +837,10 @@ func readStreamingResponse(body io.Reader, onTextDelta func(string) error, captu
 func providerStatusError(status int, body []byte, apiKey string, zai bool, retryAfterHeaders http.Header, receivedAt time.Time) error {
 	var parsed struct {
 		Error struct {
-			Code string `json:"code"`
-			Type string `json:"type"`
+			Code      string `json:"code"`
+			Type      string `json:"type"`
+			Param     string `json:"param"`
+			Parameter string `json:"parameter"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(body, &parsed)
@@ -850,6 +853,10 @@ func providerStatusError(status int, body []byte, apiKey string, zai bool, retry
 	}
 	if strings.Contains(code, apiKey) {
 		code = ""
+	}
+	parameter := safeProviderParameter(parsed.Error.Param)
+	if parameter == "" {
+		parameter = safeProviderParameter(parsed.Error.Parameter)
 	}
 	var kind app.ModelClientErrorKind
 	switch {
@@ -868,7 +875,7 @@ func providerStatusError(status int, body []byte, apiKey string, zai bool, retry
 	default:
 		kind = app.ModelErrorInvalidResponse
 	}
-	err := &app.ModelClientError{Kind: kind, Stage: "provider_status", ProviderCode: code,
+	err := &app.ModelClientError{Kind: kind, Stage: "provider_status", ProviderCode: code, ProviderParameter: parameter,
 		ConfirmedNoUsage: status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable}
 	if kind == app.ModelErrorRateLimited {
 		err.RetryAfter, _, err.RetryAfterExceedsDurableHorizon = parseProviderRetryAfterHeaders(status, retryAfterHeaders, receivedAt)
@@ -1158,6 +1165,14 @@ func safeProviderCode(value string) string {
 		return value
 	}
 	return ""
+}
+
+func safeProviderParameter(value string) string {
+	value = strings.TrimSpace(value)
+	if len(value) == 0 || len(value) > 128 || !providerParameterPathRE.MatchString(value) {
+		return ""
+	}
+	return value
 }
 
 func estimateRequestBytes(request app.ModelRequest) int64 {

@@ -92,7 +92,7 @@ func runNestedWorkerFailureScenario(t *testing.T, category, expectedSummary, alt
 	executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 		SupervisorID: supervisorID, AccountRuntimes: runtimes, Instances: instances, Checkpoints: checkpoints,
 		Models: model, ToolCapabilities: cloudDSHTestToolCapability{allowed: true}, Tools: &nestedE2ETools{},
-		Children: children, Completion: &parentSiblingCancelCompletion{store: store},
+		Children: children, SummarySealer: sealer, Completion: &parentSiblingCancelCompletion{store: store},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -132,8 +132,11 @@ func runNestedWorkerFailureScenario(t *testing.T, category, expectedSummary, alt
 		t.Fatalf("actual worker status was not persisted: %#v", workers)
 	}
 	for _, worker := range workers {
-		if worker.Step.Title == "failure-beta" && worker.Step.Summary != model.failureSummary() {
-			t.Fatalf("failed summary was changed: %#v", worker)
+		if worker.Step.Title == "failure-beta" {
+			failureCode, _ := cloudDSHChildModelFailureCode(nestedFailureError{category: category})
+			if cloudDSHJobFailureSummary(worker) != model.failureSummary() || !strings.Contains(worker.Step.Summary, failureCode) {
+				t.Fatalf("failed status reason was not retained and projected safely: %#v", worker)
+			}
 		}
 	}
 	if !model.failureChecked() || !strings.Contains(model.failureSummary(), expectedSummary) && !strings.Contains(model.failureSummary(), alternativeSummary) {
@@ -243,29 +246,43 @@ WHERE s.task_id=$1 AND s.owner_id=$2 AND s.session_id=$3`, call.Task.TaskID, cal
 			return response(
 				app.ModelToolCall{CallID: "failure-alpha-output", Name: cloudDSHJobOutputToolName, Arguments: fmt.Sprintf(`{"job_id":%q,"after_seq":-1}`, alpha)},
 				app.ModelToolCall{CallID: "failure-beta-output", Name: cloudDSHJobOutputToolName, Arguments: fmt.Sprintf(`{"job_id":%q,"after_seq":-1}`, beta)},
+				app.ModelToolCall{CallID: "failure-alpha-get", Name: cloudDSHJobGetToolName, Arguments: fmt.Sprintf(`{"job_id":%q}`, alpha)},
 				app.ModelToolCall{CallID: "failure-beta-get", Name: cloudDSHJobGetToolName, Arguments: fmt.Sprintf(`{"job_id":%q}`, beta)},
 			), nil
 		case 3:
 			alpha, okA := f01ToolResult(call.RawRequest, "failure-alpha-output")
 			beta, okB := f01ToolResult(call.RawRequest, "failure-beta-output")
+			alphaDetails, okAlphaDetails := f01ToolResult(call.RawRequest, "failure-alpha-get")
 			betaDetails, okDetails := f01ToolResult(call.RawRequest, "failure-beta-get")
 			var a, b struct {
 				Status string `json:"status"`
 				Output string `json:"output"`
 			}
 			var details struct {
-				Status  string `json:"status"`
-				Summary string `json:"summary"`
+				Status         string `json:"status"`
+				FailureSummary string `json:"failure_summary"`
 			}
-			if !okA || !okB || !okDetails || json.Unmarshal([]byte(alpha), &a) != nil || json.Unmarshal([]byte(beta), &b) != nil || json.Unmarshal([]byte(betaDetails), &details) != nil ||
-				a.Status != "succeeded" || a.Output != "alpha-result" || b.Status != "failed" || details.Status != "failed" || details.Summary == "" {
-				return app.ModelResponse{}, fmt.Errorf("coordinator received invalid worker outcomes: alpha=%q beta=%q details=%q", alpha, beta, betaDetails)
+			var alphaResult struct {
+				Status          string `json:"status"`
+				ResultAvailable bool   `json:"result_available"`
+			}
+			var alphaOutput struct {
+				Conclusion string `json:"conclusion"`
+			}
+			if !okA || !okB || !okAlphaDetails || !okDetails || json.Unmarshal([]byte(alpha), &a) != nil ||
+				json.Unmarshal([]byte(beta), &b) != nil || json.Unmarshal([]byte(alphaDetails), &alphaResult) != nil ||
+				json.Unmarshal([]byte(betaDetails), &details) != nil || json.Unmarshal([]byte(a.Output), &alphaOutput) != nil ||
+				a.Status != "succeeded" || alphaOutput.Conclusion != "alpha-result" ||
+				b.Status != "failed" || alphaResult.Status != "succeeded" || !alphaResult.ResultAvailable ||
+				details.Status != "failed" || details.FailureSummary == "" {
+				return app.ModelResponse{}, fmt.Errorf("coordinator received invalid worker outcomes: alpha=%q beta=%q alpha_details=%q beta_details=%q",
+					alpha, beta, alphaDetails, betaDetails)
 			}
 			m.mu.Lock()
 			m.checkedFailure = true
-			m.summary = details.Summary
+			m.summary = details.FailureSummary
 			m.mu.Unlock()
-			return app.ModelResponse{Text: "alpha-result; beta failed: " + details.Summary, StopReason: "stop", Usage: usage}, nil
+			return app.ModelResponse{Text: "alpha-result; beta failed: " + details.FailureSummary, StopReason: "stop", Usage: usage}, nil
 		case 4:
 			handoff, err := nestedModelHandoff(call.RawRequest)
 			if err != nil {
@@ -286,9 +303,15 @@ WHERE s.task_id=$1 AND s.owner_id=$2 AND s.session_id=$3`, call.Task.TaskID, cal
 				return app.ModelResponse{}, fmt.Errorf("coordinator review contained %d jobs, want 2", len(jobs))
 			}
 			seenSuccess, seenFailure := false, false
+			failureCode, classified := cloudDSHChildModelFailureCode(nestedFailureError{category: m.category})
 			for _, job := range jobs {
-				seenSuccess = seenSuccess || job.Status == "succeeded" && job.Output == "alpha-result"
-				seenFailure = seenFailure || job.Status == "failed" && job.Output == m.failureSummary()
+				var result struct {
+					Conclusion string `json:"conclusion"`
+				}
+				if job.Status == "succeeded" && json.Unmarshal([]byte(job.Output), &result) == nil && result.Conclusion == "alpha-result" {
+					seenSuccess = true
+				}
+				seenFailure = seenFailure || classified && job.Status == "failed" && strings.Contains(job.Output, failureCode)
 			}
 			if !seenSuccess || !seenFailure {
 				return app.ModelResponse{}, fmt.Errorf("coordinator review omitted actual worker outcomes: %q", handoff)
@@ -301,7 +324,7 @@ WHERE s.task_id=$1 AND s.owner_id=$2 AND s.session_id=$3`, call.Task.TaskID, cal
 		return app.ModelResponse{}, fmt.Errorf("unexpected worker turn %d", turn)
 	}
 	if title == "failure-alpha" {
-		return app.ModelResponse{Text: "alpha-result", StopReason: "stop", Usage: usage}, nil
+		return app.ModelResponse{Text: nestedE2EStructuredResult("alpha-result"), StopReason: "stop", Usage: usage}, nil
 	}
 	if title == "failure-beta" {
 		return app.ModelResponse{}, nestedFailureError{category: m.category}

@@ -41,6 +41,11 @@ const projectSharedHistoryEvidenceSQL = `EXISTS (
   LEFT JOIN tasks project_task ON project_task.id=project_result.task_id
     AND project_task.owner_id=project_result.owner_id AND project_task.conversation_id=project_result.conversation_id
     AND project_task.initiator_id=project_result.actor_id AND project_task.project_id=project_scope.project_id
+  LEFT JOIN task_assistant_output_records project_output ON project_output.task_id=project_result.task_id
+    AND project_output.owner_id=project_result.owner_id AND project_output.conversation_id=project_result.conversation_id
+    AND project_output.output_kind='assistant_message' AND project_output.object_id=project_result.id
+    AND project_output.task_revision=project_result.output_task_revision
+    AND project_output.state IN ('sealed_v2','expired_v1')
   LEFT JOIN conversation_result_batches project_batch ON project_batch.message_id=project_result.id
     AND project_batch.published_message_id=project_result.id AND project_batch.state='published'
     AND project_batch.owner_id=project_result.owner_id AND project_batch.actor_id=project_result.actor_id
@@ -65,7 +70,8 @@ const projectSharedHistoryEvidenceSQL = `EXISTS (
         SELECT 1 FROM task_events project_event WHERE project_event.task_id=project_task.id
           AND project_event.sequence=project_result.output_result_event_sequence
           AND project_event.task_revision=project_result.output_task_revision AND project_event.event_type='task.result'
-          AND project_event.result_content_sha256=sha256(convert_to(project_result.content,'UTF8'))
+          AND project_event.result_content_sha256=project_output.output_sha256
+          AND project_output.projection_sha256=sha256(convert_to(project_result.content,'UTF8'))
       )) OR (project_result.output_status IS NULL AND project_batch.message_id IS NOT NULL
       AND project_batch.service_instance_id=(SELECT instance_id FROM service_identity WHERE singleton=true)
       AND EXISTS (SELECT 1 FROM conversation_result_sources project_source
@@ -84,6 +90,25 @@ const projectSharedHistoryEvidenceSQL = `EXISTS (
             OR project_source_task.auth_version IS DISTINCT FROM project_source.authorization_version
             OR project_source.authorization_version IS DISTINCT FROM project_batch.authorization_version
             OR project_source.payload_sha256 IS DISTINCT FROM sha256(convert_to(project_source.content,'UTF8'))))
+      OR (project_result.output_status IS NULL AND EXISTS (
+        SELECT 1 FROM main_agent_reply_stage_deliveries project_delivery
+        JOIN main_agent_reply_stages project_stage ON project_stage.stage_id=project_delivery.stage_id
+          AND project_stage.state='delivered'
+        JOIN conversation_messages project_request ON project_request.id=project_stage.message_id
+          AND project_request.owner_id=project_stage.owner_id AND project_request.actor_id=project_stage.actor_id
+          AND project_request.conversation_id=project_stage.conversation_id AND project_request.role='user'
+          AND project_request.delivery_status='applied'
+        JOIN conversation_message_routes project_route ON project_route.message_id=project_request.id
+          AND project_route.service_instance_id=project_stage.service_instance_id
+          AND project_route.owner_id=project_request.owner_id AND project_route.actor_id=project_request.actor_id
+          AND project_route.conversation_id=project_request.conversation_id AND project_route.state='routed'
+        JOIN service_identity project_instance ON project_instance.singleton=true
+          AND project_instance.instance_id=project_stage.service_instance_id
+        WHERE project_delivery.message_id=project_result.id
+          AND project_stage.owner_id=project_result.owner_id AND project_stage.actor_id=project_result.actor_id
+          AND project_stage.conversation_id=project_result.conversation_id
+          AND project_stage.project_id=project_scope.project_id
+      ))
     ))
 )`
 
@@ -112,13 +137,23 @@ type taskConversationContextManifest struct {
 	CurrentMessageSource      *task.ConversationMessageSource  `json:"current_message_source,omitempty"`
 }
 
-func captureTaskConversationContext(ctx context.Context, tx pgx.Tx, ownerID, conversationID string) (task.ConversationContext, taskConversationContextManifest, error) {
+func captureTaskConversationContext(ctx context.Context, tx pgx.Tx, ownerID, conversationID string, sealer ...*app.Sealer) (task.ConversationContext, taskConversationContextManifest, error) {
 	return captureTaskConversationContextForTask(ctx, tx, task.Task{
 		OwnerID: ownerID, InitiatorID: ownerID, ConversationID: conversationID,
-	})
+	}, sealer...)
 }
 
-func captureTaskConversationContextForTask(ctx context.Context, tx pgx.Tx, value task.Task) (task.ConversationContext, taskConversationContextManifest, error) {
+// The caller holds the conversation row lock so a privacy interruption cannot
+// race a new snapshot or a resumed snapshot read in this transaction.
+func taskConversationPrivacyBlocked(ctx context.Context, tx pgx.Tx, value task.Task) (bool, error) {
+	blocked, err := conversationPrivacyContextBlockedForActorInTx(ctx, tx, value.OwnerID, value.InitiatorID, value.ConversationID)
+	if err != nil {
+		return false, fmt.Errorf("check Task conversation privacy context: %w", err)
+	}
+	return blocked, nil
+}
+
+func captureTaskConversationContextForTask(ctx context.Context, tx pgx.Tx, value task.Task, sealer ...*app.Sealer) (task.ConversationContext, taskConversationContextManifest, error) {
 	if value.ProjectID == "" {
 		if value.InitiatorID != value.OwnerID {
 			return task.ConversationContext{}, taskConversationContextManifest{}, domain.InvalidArgument("task.initiator_id", "personal context must use the conversation owner")
@@ -139,13 +174,21 @@ func captureTaskConversationContextForTask(ctx context.Context, tx pgx.Tx, value
 	if err != nil {
 		return task.ConversationContext{}, taskConversationContextManifest{}, fmt.Errorf("verify conversation context scope: %w", err)
 	}
+	blocked, err := taskConversationPrivacyBlocked(ctx, tx, value)
+	if err != nil {
+		return task.ConversationContext{}, taskConversationContextManifest{}, err
+	}
+	if blocked {
+		return task.ConversationContext{}, taskConversationContextManifest{}, domain.NewError(domain.CodeConflict,
+			"conversation requires a new privacy context")
+	}
 	var through int64
 	err = tx.QueryRow(ctx, `SELECT COALESCE(MAX(sequence),0) FROM conversation_messages
 	WHERE owner_id=$1 AND conversation_id=$2 AND source_kind<>'task_result_review'`, value.OwnerID, value.ConversationID).Scan(&through)
 	if err != nil {
 		return task.ConversationContext{}, taskConversationContextManifest{}, fmt.Errorf("read conversation history boundary: %w", err)
 	}
-	messages, err := readTaskConversationContextMessages(ctx, tx, value.OwnerID, value.ConversationID, through, nil, true)
+	messages, err := readTaskConversationContextMessages(ctx, tx, value.OwnerID, value.ConversationID, through, nil, true, sealer...)
 	if err != nil {
 		return task.ConversationContext{}, taskConversationContextManifest{}, err
 	}
@@ -169,8 +212,8 @@ func captureTaskConversationContextForTask(ctx context.Context, tx pgx.Tx, value
 	return contextValue, manifest, nil
 }
 
-func readTaskConversationContext(ctx context.Context, tx pgx.Tx, value task.Task) (*task.ConversationContext, error) {
-	return readTaskConversationContextWithProjectLock(ctx, tx, value, false)
+func readTaskConversationContext(ctx context.Context, tx pgx.Tx, value task.Task, sealer ...*app.Sealer) (*task.ConversationContext, error) {
+	return readTaskConversationContextWithProjectLock(ctx, tx, value, false, sealer...)
 }
 
 func (s *Store) ValidateTaskConversationSummary(ctx context.Context, value task.Task) error {
@@ -181,7 +224,7 @@ func (s *Store) ValidateTaskConversationSummary(ctx context.Context, value task.
 		return nil
 	}
 	return s.WithTx(ctx, func(tx pgx.Tx) error {
-		current, err := readTaskConversationContext(ctx, tx, value)
+		current, err := readTaskConversationContext(ctx, tx, value, s.operationResultSealer.Load())
 		if err != nil {
 			return err
 		}
@@ -194,7 +237,7 @@ func (s *Store) ValidateTaskConversationSummary(ctx context.Context, value task.
 
 // The recovery transaction already holds the project membership lock before
 // locking the Task. Reusing that lock avoids a lock upgrade after the Task.
-func readTaskConversationContextWithProjectLock(ctx context.Context, tx pgx.Tx, value task.Task, projectLocked bool) (*task.ConversationContext, error) {
+func readTaskConversationContextWithProjectLock(ctx context.Context, tx pgx.Tx, value task.Task, projectLocked bool, sealer ...*app.Sealer) (*task.ConversationContext, error) {
 	var initialPayload []byte
 	err := tx.QueryRow(ctx, `SELECT payload FROM task_events WHERE task_id=$1 AND sequence=1`, value.ID).Scan(&initialPayload)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -230,6 +273,25 @@ func readTaskConversationContextWithProjectLock(ctx context.Context, tx pgx.Tx, 
 			return nil, fmt.Errorf("read Task project membership version: %w", err)
 		}
 	}
+	var conversationProjectID string
+	// Task claiming may already hold the Task row while a conversation action
+	// locks in the opposite order. Do not wait while holding that Task lock;
+	// a busy conversation rolls back the claim and can be retried safely.
+	err = tx.QueryRow(ctx, `SELECT COALESCE(project_id,'') FROM conversations WHERE id=$1 AND owner_id=$2 FOR SHARE NOWAIT`,
+		value.ConversationID, value.OwnerID).Scan(&conversationProjectID)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && conversationProjectID != value.ProjectID {
+		return nil, taskContextSnapshotError("Task conversation context scope changed")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read Task conversation context scope: %w", err)
+	}
+	blocked, err := taskConversationPrivacyBlocked(ctx, tx, value)
+	if err != nil {
+		return nil, err
+	}
+	if blocked {
+		return nil, taskContextSnapshotError("Task conversation requires a new privacy context")
+	}
 	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
 		return nil, taskContextSnapshotError("Task conversation context metadata is invalid")
 	}
@@ -260,14 +322,6 @@ func readTaskConversationContextWithProjectLock(ctx context.Context, tx pgx.Tx, 
 		}
 		seen[id] = struct{}{}
 	}
-	var conversationProjectID string
-	err = tx.QueryRow(ctx, `SELECT COALESCE(project_id,'') FROM conversations WHERE id=$1 AND owner_id=$2`, value.ConversationID, value.OwnerID).Scan(&conversationProjectID)
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && conversationProjectID != value.ProjectID {
-		return nil, taskContextSnapshotError("Task conversation context scope changed")
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read Task conversation context scope: %w", err)
-	}
 	expectedDigest, err := hex.DecodeString(manifest.DigestSHA256)
 	if err != nil || len(expectedDigest) != sha256.Size {
 		return nil, taskContextSnapshotError("Task conversation context digest is invalid")
@@ -295,7 +349,7 @@ func readTaskConversationContextWithProjectLock(ctx context.Context, tx pgx.Tx, 
 	if err := verifyTaskConversationOriginMessage(ctx, tx, value, manifest, firstTaskMessageSequence.Int64); err != nil {
 		return nil, err
 	}
-	messages, err := readTaskConversationContextMessages(ctx, tx, value.OwnerID, value.ConversationID, manifest.ThroughSequence, manifest.MessageIDs, false)
+	messages, err := readTaskConversationContextMessages(ctx, tx, value.OwnerID, value.ConversationID, manifest.ThroughSequence, manifest.MessageIDs, false, sealer...)
 	if err != nil {
 		return nil, err
 	}
@@ -543,18 +597,39 @@ func taskConversationContextWithoutSummarySources(messages []task.ConversationCo
 	return uncovered
 }
 
-func readTaskConversationContextMessages(ctx context.Context, tx pgx.Tx, ownerID, conversationID string, through int64, messageIDs []string, completedOnly bool) ([]task.ConversationContextMessage, error) {
-	rows, err := tx.Query(ctx, `SELECT m.id,m.sequence,m.role,COALESCE(m.message_kind,''),m.content,COALESCE(m.task_id,''),
-COALESCE(m.output_task_revision,0),COALESCE(m.output_result_event_sequence,0),
+func readTaskConversationContextMessages(ctx context.Context, tx pgx.Tx, ownerID, conversationID string, through int64, messageIDs []string, completedOnly bool, sealer ...*app.Sealer) ([]task.ConversationContextMessage, error) {
+	rows, err := tx.Query(ctx, `SELECT m.id,m.sequence,m.role,COALESCE(m.message_kind,''),m.content,COALESCE(m.task_id,''),m.source_kind,
+COALESCE(m.output_task_revision,protected.task_revision,
+ (SELECT result.task_revision FROM task_events result WHERE result.task_id=m.task_id
+   AND result.sequence=m.output_result_event_sequence AND result.event_type='task.result'),
+ (SELECT snapshot.task_revision FROM task_assistant_message_snapshots snapshot
+   WHERE snapshot.task_id=m.task_id AND snapshot.message_id=m.id AND snapshot.task_revision IS NOT NULL),
+ (SELECT current_task.current_revision FROM tasks current_task WHERE current_task.id=m.task_id),0),
+COALESCE(m.output_result_event_sequence,0),
 COALESCE((SELECT jsonb_agg(jsonb_build_object('task_id',source.task_id,'task_revision',source.task_revision,
   'event_sequence',source.event_sequence) ORDER BY source.source_order)::text
   FROM conversation_result_sources source JOIN conversation_result_batches batch
     ON batch.message_id=source.batch_message_id AND batch.state='published'
    AND batch.published_message_id=m.id AND batch.service_instance_id=(SELECT instance_id FROM service_identity WHERE singleton=true)
-  WHERE source.batch_message_id=m.id AND source.state='published'), '[]')
+  WHERE source.batch_message_id=m.id AND source.state='published'), '[]'),
+protected.state,protected.turn_id,protected.output_ciphertext,protected.output_sha256,protected.projection_sha256,protected.task_revision,
+COALESCE(fork_output.source_message_id,''),COALESCE(fork_output.source_sequence,0),
+COALESCE(fork_output.source_variant_group_id,''),COALESCE(fork_output.source_variant_version,0),
+COALESCE(fork_output.output_ciphertext,decode('','hex')),COALESCE(fork_output.output_sha256,decode('','hex'))
 FROM conversation_messages m
+LEFT JOIN LATERAL (
+  SELECT record.state,record.turn_id,record.output_ciphertext,record.output_sha256,record.projection_sha256,record.task_revision
+  FROM task_assistant_output_records record
+  WHERE record.task_id=m.task_id AND record.owner_id=m.owner_id AND record.conversation_id=m.conversation_id
+    AND record.output_kind='assistant_message' AND record.object_id=m.id
+    AND (m.output_task_revision IS NULL OR record.task_revision=m.output_task_revision)
+  ORDER BY record.task_revision DESC LIMIT 1
+) protected ON true
+LEFT JOIN conversation_fork_message_contents fork_output
+ ON fork_output.branch_message_id=m.id AND fork_output.branch_owner_id=m.owner_id AND fork_output.branch_conversation_id=m.conversation_id
 WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.sequence <= $3
   AND m.source_kind<>'task_result_review'
+  AND m.source_kind<>'event_trigger'
   AND ($5::text[] IS NULL OR m.id=ANY($5::text[]))
   AND EXISTS (SELECT 1 FROM conversations scoped WHERE scoped.id=m.conversation_id AND scoped.owner_id=m.owner_id
     AND (scoped.project_id IS NOT NULL OR m.actor_id=scoped.owner_id))
@@ -568,7 +643,8 @@ WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.sequence <= $3
   AND (
     m.role='user'
     OR (m.role='assistant' AND ((m.output_status IS NULL AND (
-      (m.task_id IS NULL AND m.source_kind IN ('history_import','legacy_instant'))
+      m.source_kind='conversation_fork_context'
+      OR (m.task_id IS NULL AND m.source_kind IN ('history_import','legacy_instant'))
       OR (m.task_id IS NULL AND EXISTS (
         SELECT 1 FROM conversation_result_batches b
         JOIN conversation_result_sources source ON source.batch_message_id=b.message_id
@@ -578,19 +654,36 @@ WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.sequence <= $3
         WHERE b.state='published' AND b.message_id=m.id AND b.published_message_id=m.id
           AND b.owner_id=m.owner_id AND b.actor_id=m.actor_id AND b.conversation_id=m.conversation_id
       ))
+      OR (m.task_id IS NULL AND m.source_kind='conversation' AND EXISTS (
+        SELECT 1 FROM main_agent_reply_stage_deliveries delivery
+        JOIN main_agent_reply_stages stage ON stage.stage_id=delivery.stage_id AND stage.state='delivered'
+        JOIN conversation_messages request ON request.id=stage.message_id
+          AND request.owner_id=stage.owner_id AND request.actor_id=stage.actor_id
+          AND request.conversation_id=stage.conversation_id AND request.role='user'
+          AND request.delivery_status='applied'
+        JOIN conversation_message_routes route ON route.message_id=request.id
+          AND route.service_instance_id=stage.service_instance_id AND route.owner_id=request.owner_id
+          AND route.actor_id=request.actor_id AND route.conversation_id=request.conversation_id AND route.state='routed'
+        JOIN service_identity instance ON instance.singleton=true AND instance.instance_id=stage.service_instance_id
+        JOIN conversations scope ON scope.id=m.conversation_id AND scope.owner_id=m.owner_id
+        WHERE delivery.message_id=m.id AND stage.owner_id=m.owner_id AND stage.actor_id=m.actor_id
+          AND stage.conversation_id=m.conversation_id AND stage.project_id IS NOT DISTINCT FROM scope.project_id
+      ))
       OR (m.task_id IS NOT NULL AND EXISTS (
         SELECT 1 FROM task_assistant_message_snapshots s
         JOIN tasks t ON t.id=s.task_id
         WHERE t.owner_id=m.owner_id AND t.conversation_id=m.conversation_id
           AND s.task_id=m.task_id AND s.message_id=m.id AND s.message_sequence=m.sequence
           AND s.content=m.content AND s.status='completed'
+          AND protected.projection_sha256=sha256(convert_to(m.content,'UTF8'))
       ))
     )) OR (m.output_status='completed' AND EXISTS (
       SELECT 1 FROM tasks t JOIN task_events result ON result.task_id=t.id
       WHERE t.id=m.task_id AND t.owner_id=m.owner_id AND t.conversation_id=m.conversation_id
         AND t.initiator_id=m.actor_id AND result.sequence=m.output_result_event_sequence
         AND result.task_revision=m.output_task_revision AND result.event_type='task.result'
-        AND result.result_content_sha256=sha256(convert_to(m.content,'UTF8'))
+        AND result.result_content_sha256=COALESCE(protected.output_sha256,sha256(convert_to(m.content,'UTF8')))
+        AND protected.projection_sha256=sha256(convert_to(m.content,'UTF8'))
     ))))
   )
 ORDER BY m.sequence DESC LIMIT $4`, ownerID, conversationID, through, taskConversationContextQueryLimit, messageIDs, completedOnly)
@@ -599,11 +692,36 @@ ORDER BY m.sequence DESC LIMIT $4`, ownerID, conversationID, through, taskConver
 	}
 	defer rows.Close()
 	messages := make([]task.ConversationContextMessage, 0)
+	type protectedAssistantOutput struct {
+		state            pgtype.Text
+		turnID           pgtype.Text
+		ciphertext       []byte
+		digest           []byte
+		projectionDigest []byte
+		revision         pgtype.Int8
+	}
+	type protectedForkOutput struct {
+		sourceMessageID      string
+		sourceSequence       int64
+		sourceVariantGroupID string
+		sourceVariantVersion int64
+		ciphertext           []byte
+		digest               []byte
+	}
+	protectedOutputs := make([]protectedAssistantOutput, 0)
+	forkOutputs := make([]protectedForkOutput, 0)
+	sourceKinds := make([]string, 0)
 	for rows.Next() {
 		var message task.ConversationContextMessage
 		var taskResultsJSON string
+		var sourceKind string
+		var protected protectedAssistantOutput
+		var forkOutput protectedForkOutput
 		if err := rows.Scan(&message.ID, &message.Sequence, &message.Role, &message.MessageKind, &message.Content, &message.TaskID,
-			&message.TaskRevision, &message.EventSequence, &taskResultsJSON); err != nil {
+			&sourceKind, &message.TaskRevision, &message.EventSequence, &taskResultsJSON, &protected.state, &protected.turnID,
+			&protected.ciphertext, &protected.digest, &protected.projectionDigest, &protected.revision,
+			&forkOutput.sourceMessageID, &forkOutput.sourceSequence, &forkOutput.sourceVariantGroupID,
+			&forkOutput.sourceVariantVersion, &forkOutput.ciphertext, &forkOutput.digest); err != nil {
 			return nil, fmt.Errorf("scan authorized conversation history: %w", err)
 		}
 		if err := json.Unmarshal([]byte(taskResultsJSON), &message.TaskResults); err != nil {
@@ -614,9 +732,68 @@ ORDER BY m.sequence DESC LIMIT $4`, ownerID, conversationID, through, taskConver
 			return nil, taskContextSnapshotError("conversation history contains an invalid message")
 		}
 		messages = append(messages, message)
+		protectedOutputs = append(protectedOutputs, protected)
+		forkOutputs = append(forkOutputs, forkOutput)
+		sourceKinds = append(sourceKinds, sourceKind)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate authorized conversation history: %w", err)
+	}
+	rows.Close()
+	for index := range messages {
+		message := &messages[index]
+		if message.Role != string(conversation.RoleAssistant) {
+			continue
+		}
+		if sourceKinds[index] == conversationForkSourceKind {
+			if len(sealer) == 0 || sealer[0] == nil {
+				return nil, taskContextSnapshotError("protected conversation fork history is unavailable")
+			}
+			forkOutput := forkOutputs[index]
+			opened, err := openConversationForkOutput(sealer[0], ownerID, conversationID, message.ID, conversationForkOutput{
+				SourceMessageID: forkOutput.sourceMessageID, SourceSequence: forkOutput.sourceSequence,
+				SourceVariantGroupID: forkOutput.sourceVariantGroupID, SourceVariantVersion: forkOutput.sourceVariantVersion,
+				Ciphertext: forkOutput.ciphertext, SHA256: forkOutput.digest,
+			})
+			if err != nil {
+				return nil, taskContextSnapshotError("protected conversation fork history could not be authenticated")
+			}
+			message.Content = opened
+			continue
+		}
+		if len(sealer) == 0 || sealer[0] == nil || message.TaskID == "" {
+			continue
+		}
+		protected := protectedOutputs[index]
+		if !protected.state.Valid || !protected.turnID.Valid || !protected.revision.Valid {
+			return nil, taskContextSnapshotError("protected assistant conversation history is unavailable")
+		}
+		if protected.revision.Int64 != message.TaskRevision {
+			return nil, taskContextSnapshotError("protected assistant conversation history identity changed")
+		}
+		identity := app.TaskAssistantOutputIdentity{Kind: "assistant_message", OwnerID: ownerID,
+			TaskID: message.TaskID, ConversationID: conversationID, MessageID: message.ID,
+			TurnID: protected.turnID.String, TaskRevision: message.TaskRevision}
+		switch protected.state.String {
+		case taskAssistantOutputStateSealed:
+			opened, err := app.OpenTaskAssistantOutput(sealer[0], identity, app.TaskAssistantOutputRecord{
+				Projection: message.Content, Ciphertext: protected.ciphertext, SHA256: protected.digest,
+				ProjectionSHA256: protected.projectionDigest,
+			})
+			if err != nil {
+				return nil, taskContextSnapshotError("protected assistant conversation history could not be authenticated")
+			}
+			message.Content = opened
+		case "expired_v1":
+			projectionHash := sha256.Sum256([]byte(message.Content))
+			if !bytes.Equal(projectionHash[:], protected.projectionDigest) ||
+				app.VerifyTaskAssistantOutputExpiryProof(sealer[0], identity, protected.ciphertext,
+					protected.digest, protected.projectionDigest) != nil {
+				return nil, taskContextSnapshotError("expired assistant conversation projection could not be authenticated")
+			}
+		default:
+			return nil, taskContextSnapshotError("protected assistant conversation history state is invalid")
+		}
 	}
 	for left, right := 0, len(messages)-1; left < right; left, right = left+1, right-1 {
 		messages[left], messages[right] = messages[right], messages[left]

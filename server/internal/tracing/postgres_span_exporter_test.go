@@ -44,6 +44,13 @@ func TestMakeSpanRecordStoresOnlyAllowlistedMetadata(t *testing.T) {
 			attribute.String("exception.type", "timeout"),
 			attribute.String("exception.message", "private response"),
 		))
+		span.AddEvent("builtin_web_tool_stage", trace.WithAttributes(
+			attribute.String("morde.phase", "upstream_call"),
+			attribute.String("morde.tool_name", "morde_web_read"),
+			attribute.String("morde.status", "failed"),
+			attribute.Int64("morde.web.duration_ms", 1842),
+			attribute.String("url.full", "https://private.example/path?token=secret"),
+		))
 		span.SetStatus(codes.Error, "sensitive error description")
 	})
 
@@ -65,7 +72,8 @@ func TestMakeSpanRecordStoresOnlyAllowlistedMetadata(t *testing.T) {
 	if err := json.Unmarshal(record.events, &events); err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 1 || string(events[0].Attributes) != `{"exception.type":"timeout"}` {
+	if len(events) != 2 || string(events[0].Attributes) != `{"exception.type":"timeout"}` ||
+		string(events[1].Attributes) != `{"morde.phase":"upstream_call","morde.status":"failed","morde.tool_name":"morde_web_read","morde.web.duration_ms":1842}` {
 		t.Fatalf("stored events = %#v", events)
 	}
 	for _, payload := range [][]byte{record.attributes, record.resource, record.links, record.events} {
@@ -99,6 +107,16 @@ func TestMakeSpanRecordPreservesBoundedModelBudgetShadowEvents(t *testing.T) {
 			attribute.String("morde.budget.stop_reason", "stop"),
 			attribute.String("morde.budget.failure_class", "none"),
 		))
+		span.AddEvent("model_budget_stage_denied", trace.WithAttributes(
+			attribute.String("morde.budget.stage", "model_call_reservation"),
+			attribute.String("morde.budget.outcome", "denied"),
+			attribute.String("morde.budget.block_reason", "model_budget_below_stage_minimum"),
+			attribute.StringSlice("morde.budget.limiting_dimensions", []string{"account"}),
+			attribute.Int64("morde.budget.request_input_reserved_tokens", 12000),
+			attribute.Int64("morde.budget.available_output_tokens", 12),
+			attribute.Int64("morde.budget.minimum_output_tokens", 64),
+			attribute.String("morde.provider_key", "must be filtered"),
+		))
 	})
 
 	record, err := makeSpanRecord(span)
@@ -109,7 +127,7 @@ func TestMakeSpanRecordPreservesBoundedModelBudgetShadowEvents(t *testing.T) {
 	if err := json.Unmarshal(record.events, &events); err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 2 || len(events[0].Attributes) > maxNestedAttrsBytes {
+	if len(events) != 3 || len(events[0].Attributes) > maxNestedAttrsBytes || len(events[2].Attributes) > maxNestedAttrsBytes {
 		t.Fatalf("model budget shadow events = %d, plan payload bytes=%d", len(events), len(events[0].Attributes))
 	}
 	var plan map[string]any
@@ -122,6 +140,15 @@ func TestMakeSpanRecordPreservesBoundedModelBudgetShadowEvents(t *testing.T) {
 		if _, ok := plan[key]; !ok {
 			t.Fatalf("model budget shadow plan did not preserve %q: %s", key, events[0].Attributes)
 		}
+	}
+	var denial map[string]any
+	if err := json.Unmarshal(events[2].Attributes, &denial); err != nil {
+		t.Fatal(err)
+	}
+	if denial["morde.budget.available_output_tokens"] != float64(12) ||
+		denial["morde.budget.minimum_output_tokens"] != float64(64) ||
+		!strings.Contains(string(events[2].Attributes), `"morde.budget.limiting_dimensions":["account"]`) {
+		t.Fatalf("budget denial did not preserve bounded capacity facts: %s", events[2].Attributes)
 	}
 	if strings.Contains(string(record.events), "private-provider") || strings.Contains(string(record.events), "must be filtered") {
 		t.Fatalf("shadow trace persisted raw route or prompt: %s", record.events)

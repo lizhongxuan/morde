@@ -45,11 +45,11 @@ test('Portal preload exposes project and restricted local recovery operations', 
   assert.equal(bridge.exposed.name, 'morde');
   assert.equal(bridge.exposed.value.voiceWaveformEnabled, false);
   assert.deepEqual(Object.keys(bridge.exposed.value).sort(), [
-    'beginVoiceRecording', 'cancelVoiceRecognition', 'closeHostWorkbenchEmbed', 'codexAddProfile', 'codexAuthorizeProfile', 'codexAuthorizeThread', 'codexListThreads', 'codexRevoke', 'codexRevokeProfile', 'codexSelectProfile', 'codexState', 'codexUpdateScopes',
+    'beginVoiceRecording', 'cancelVoiceRecognition', 'clearAssistantQueryCache', 'closeHostWorkbenchEmbed', 'codexAddProfile', 'codexAuthorizeProfile', 'codexAuthorizeThread', 'codexListThreads', 'codexRevoke', 'codexRevokeProfile', 'codexSelectProfile', 'codexState', 'codexUpdateScopes',
     'deletePreserved', 'desktopNotificationSettings', 'endVoiceRecording',
     'legacyDiscardSync', 'legacyPauseSync', 'legacyResumeSync', 'legacyStopLiveSync', 'legacyStopSync', 'legacySyncState',
-    'onCodexState', 'onHostWorkbenchMessage', 'onState', 'onSync', 'onVoiceRecognitionEvent', 'openHostWorkbenchEmbed', 'preserved', 'projectLocalStatus', 'projectUploadTargets',
-    'restorePreserved', 'selectProjectDirectory', 'sendHostWorkbenchCommand', 'setDesktopNotificationsEnabled', 'setHostWorkbenchBounds', 'startVoiceRecognition', 'state', 'stopProjectSync', 'stopVoiceRecognition', 'uploadProject', 'voiceRecognitionAvailable', 'voiceWaveformEnabled',
+    'onCodexState', 'onHostWorkbenchMessage', 'onPortalSessionState', 'onState', 'onSync', 'onVoiceRecognitionEvent', 'openHostWorkbenchEmbed', 'portalSessionState', 'preserved', 'projectLocalStatus', 'projectUploadTargets', 'readAssistantQueryCache',
+    'restorePreserved', 'selectProjectDirectory', 'sendHostWorkbenchCommand', 'setDesktopNotificationsEnabled', 'setHostWorkbenchBounds', 'startVoiceRecognition', 'state', 'stopProjectSync', 'stopVoiceRecognition', 'uploadProject', 'voiceRecognitionAvailable', 'voiceWaveformEnabled', 'writeAssistantQueryCache',
   ]);
   await bridge.exposed.value.beginVoiceRecording();
   await bridge.exposed.value.endVoiceRecording('voice-token');
@@ -65,6 +65,10 @@ test('Portal preload exposes project and restricted local recovery operations', 
   await bridge.exposed.value.desktopNotificationSettings();
   await bridge.exposed.value.setDesktopNotificationsEnabled(true);
   await bridge.exposed.value.state();
+  await bridge.exposed.value.portalSessionState();
+  await bridge.exposed.value.readAssistantQueryCache();
+  await bridge.exposed.value.writeAssistantQueryCache('local-cache');
+  await bridge.exposed.value.clearAssistantQueryCache();
   await bridge.exposed.value.legacySyncState();
   await bridge.exposed.value.restorePreserved('w1234567', 'a'.repeat(32));
   await bridge.exposed.value.codexAuthorizeProfile('profile-a', ['read', 'live']);
@@ -95,6 +99,10 @@ test('Portal preload exposes project and restricted local recovery operations', 
     ['morde:desktop-notification-settings'],
     ['morde:desktop-notification-toggle', true],
     ['morde:portal-state'],
+    ['morde:portal-session-state'],
+    ['morde:portal-assistant-cache-read'],
+    ['morde:portal-assistant-cache-write', 'local-cache'],
+    ['morde:portal-assistant-cache-clear'],
     ['morde:portal-legacy-state'],
     ['morde:portal-preserved-restore', 'w1234567', 'a'.repeat(32)],
     ['morde:codex-authorize-profile', 'profile-a', ['read', 'live']],
@@ -132,6 +140,12 @@ test('Portal preload exposes project and restricted local recovery operations', 
   assert.deepEqual(workbenchMessages, [workbenchMessage]);
   unsubscribeWorkbench();
   assert.equal(bridge.removed.at(-1)[0], 'morde:portal-workbench-message');
+  const sessionEvents = [];
+  const unsubscribeSession = bridge.exposed.value.onPortalSessionState((value) => sessionEvents.push(value));
+  bridge.listeners.get('morde:portal-session-state')({}, { connected: false });
+  assert.deepEqual(sessionEvents, [{ connected: false }]);
+  unsubscribeSession();
+  assert.equal(bridge.removed.at(-1)[0], 'morde:portal-session-state');
 });
 
 test('Portal preload enables waveform capture only with the explicit local setting', async () => {
